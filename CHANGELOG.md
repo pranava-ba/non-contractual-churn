@@ -15,18 +15,22 @@ All notable changes to this project are documented here. The format is based on
   `interval_method` (what was actually produced, null for `none`) and `interval_note`. The upload
   page has a "CLV range" selector (hidden without an `amount` column) and the job page shows a
   "Calibrated" or "Model-based" badge plus any note.
-- **Method.** A C++ simulator draws `kIntervalDraws = 500` predictive (r, alpha, s, beta) samples per
-  customer; CLV bands are quantiles of simulated future purchases times expected spend (`parametric`).
+- **Method.** A C++ simulator takes the population parameters (r, alpha, s, beta) as plug-in point
+  estimates and, per customer, draws `kIntervalDraws = 500` replicates of (alive, lambda, mu, life, N);
+  CLV bands are quantiles of simulated future purchase counts times expected spend (`parametric`).
   `conformal` first runs a temporal backtest on the upload itself (fit on an early window with the
   fast estimator, score the later one), turns the resulting PITs into a monotone warp of the quantile
   levels, and applies the warp to the final forecast so the 90% band is calibrated on the user's own
-  history.
+  history. The pooled warp gives marginal (population-wide), not per-customer, coverage; the
+  simulator counts transactions while the backtest outcome counts distinct purchase days; and
+  calibration only covers customers acquired more than one horizon before the as-of date.
+  Cohorts with no `amount` column (or no fittable spend model) get no interval at all.
 - **Fallbacks.** `auto` uses `conformal` when the history allows and otherwise falls back to
-  `parametric` with an `interval_note` (e.g. history not longer than 26 weeks, or too few
-  customers with pre-backtest history; the `kMinCalibrationCustomers = 100` threshold is taken from
-  the constants and was not exercised live); explicit `conformal` falls back the same way; above
+  `parametric` with an `interval_note` (e.g. history not longer than 26 weeks, or fewer than
+  `kMinCalibrationCustomers = 100` customers with pre-backtest history); explicit `conformal` falls back the same way; above
   `kIntervalMaxCustomers = 100000` no interval is fitted.
-- **Limits.** Spend uncertainty is excluded (expected spend is a point value); the backtest always
+- **Limits.** Spend uncertainty is excluded (expected spend is a point value), and so is parameter
+  uncertainty (population parameters are plug-in point estimates); the backtest always
   uses the fast estimator, so with `fit_mode=mcmc` the warp is approximate for the MCMC-fitted
   forecasts; the backtest PITs could later feed the deferred PIT diagnostic.
 - **Measured** (live stack; ad-hoc runs outside `smoke.mjs`, wall-clock upload to done).
@@ -39,8 +43,10 @@ All notable changes to this project are documented here. The format is based on
   interval stage adds roughly 0-1 s over `none`, within run-to-run noise, and `kIntervalDraws = 500`
   stays; the ~9 s is the fast fit/job pipeline itself at this size (a 50-customer job takes 0.5 s). The
   default `fit_mode=auto` picks MCMC here (`fit_method=mcmc`, 15.9 s with `interval_mode=none`).
-  A 50-customer ad-hoc upload (`conformal`) hit the too-few-customers fallback: giving `parametric` with "too few customers (50) had history before the
-  26-week backtest window", 0.5 s. Suite: C++ 109 test cases / 9564 assertions, frontend 76 tests;
+  A 50-customer ad-hoc upload (`conformal`) hit the `kMinCalibrationCustomers` check (fewer than 100 customers with history before the backtest
+  window): `parametric` with "too few customers (50) had history before the 26-week backtest window",
+  0.5 s. That branch is now also covered by a unit test; the sibling "too few scorable customers"
+  branch (after PIT filtering) is not exercised. Suite: C++ 109 test cases / 9564 assertions, frontend 76 tests;
   `smoke.mjs` gained a parametric-interval leg and a bogus `interval_mode` 400 leg.
 
 ### 2026-10-02 — C++ SaaS app: spec phase 6, high-precision MCMC path

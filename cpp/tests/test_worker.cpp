@@ -451,3 +451,23 @@ TEST_CASE("interval_mode=none keeps lower == upper == point and records no metho
         "FROM forecast_results WHERE job_id=$1::uuid", job_id);
     REQUIRE(r[0]["moved"].as<long>() == 0);
 }
+
+TEST_CASE("an upload without an amount column gets no interval method (no CLV to range)",
+          "[worker][interval]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/interval-noamount.csv",
+                "customer_id,transaction_date\n"
+                "A,2024-01-01\nA,2024-01-08\nA,2024-01-22\nB,2024-01-01\nC,2024-01-15\nC,2024-01-29\n");
+    std::string job_id = InsertJobWithIntervalMode(db, "uploads/interval-noamount.csv", "auto");
+
+    pareto_nbd::ProcessOneJob(job_id, db, storage);
+
+    auto j = db->execSqlSync(
+        "SELECT status, interval_method, interval_note FROM jobs WHERE id=$1::uuid", job_id);
+    REQUIRE(j[0]["status"].as<std::string>() == "done");
+    REQUIRE(j[0]["interval_method"].isNull());
+    REQUIRE(j[0]["interval_note"].isNull());
+}

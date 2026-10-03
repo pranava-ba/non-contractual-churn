@@ -27,7 +27,7 @@
     busy = true;
     serverError = '';
     try {
-      const { job_id } = await api.uploadCsv(file, fitMode, intervalMode);
+      const { job_id } = await api.uploadCsv(file, fitMode, hasAmount ? intervalMode : 'none');
       await goto(`/jobs/${job_id}`);
     } catch (e) {
       serverError = e instanceof ApiError ? e.message : 'Upload failed';

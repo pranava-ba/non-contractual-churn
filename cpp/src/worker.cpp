@@ -262,8 +262,23 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
         params = fit_amortized(cohort);
     }
 
-    const CountIntervals intervals = ComputeCountIntervals(
-        interval_mode, csv_path, cohort, params, fit_amortized, kForecastHorizonWeeks);
+    // Intervals only make sense for a CLV figure: skip them (and their simulations) when the
+    // cohort has no monetary column, or when the spend model cannot be fitted.
+    IntervalMode effective_mode = interval_mode;
+    std::string no_clv_note;
+    if (!cohort.has_monetary) {
+        effective_mode = IntervalMode::None;
+    } else if (effective_mode != IntervalMode::None) {
+        try {
+            (void)fit_gamma_gamma(cohort.x, cohort.m_bar);
+        } catch (const std::exception&) {
+            effective_mode = IntervalMode::None;
+            no_clv_note = "No CLV figures (spend model could not be fitted) - no CLV range.";
+        }
+    }
+    CountIntervals intervals = ComputeCountIntervals(
+        effective_mode, csv_path, cohort, params, fit_amortized, kForecastHorizonWeeks);
+    if (!no_clv_note.empty()) intervals.note = no_clv_note;
     ScoreCohortAndWriteResults(job_id, db, cohort, params, &intervals);
 
     db->execSqlSync(

@@ -90,8 +90,13 @@ std::optional<std::vector<double>> BacktestPits(const std::string& csv_path,
     try {
         cal = ingest_csv(csv_path, ShiftIsoDate(cohort.as_of_date, -horizon_days));
     } catch (const IngestError& e) {
-        why = "the upload does not contain more than " + std::to_string(static_cast<int>(horizon)) +
-              " weeks of history";
+        const std::string what = e.what();
+        if (what.find("no transactions on or before") != std::string::npos) {
+            why = "the upload does not contain more than " +
+                  std::to_string(static_cast<int>(horizon)) + " weeks of history";
+        } else {
+            why = "the backtest window could not be ingested (" + what + ")";
+        }
         return std::nullopt;
     }
     if (cal.x.size() < kMinCalibrationCustomers) {
@@ -192,6 +197,8 @@ CountIntervals ComputeCountIntervals(IntervalMode mode, const std::string& csv_p
                 }
             } catch (const std::exception& e) {
                 fallback_reason = std::string("the calibration backtest failed (") + e.what() + ")";
+            } catch (...) {
+                fallback_reason = "the calibration backtest failed";
             }
         }
         CountIntervals r = Quantiles(params, cohort, horizon_weeks, seed, nullptr,
@@ -204,6 +211,9 @@ CountIntervals ComputeCountIntervals(IntervalMode mode, const std::string& csv_p
     } catch (const std::exception& e) {
         none.note = std::string("CLV range could not be computed (") + e.what() +
                     ") - showing point estimates only.";
+        return none;
+    } catch (...) {
+        none.note = "CLV range could not be computed - showing point estimates only.";
         return none;
     }
 }
