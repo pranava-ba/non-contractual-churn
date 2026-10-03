@@ -8,7 +8,9 @@
 #include <arrow/io/api.h>
 #include <arrow/util/value_parsing.h>  // arrow::TimestampParser (not re-exported by csv/api.h)
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <iomanip>
 #include <map>
@@ -171,7 +173,20 @@ int64_t ParseIsoDateToDays(const std::string& iso_date) {
     return static_cast<int64_t>(t) / kSecondsPerDay;
 }
 
+std::string DaysToIsoDate(int64_t days) {
+    using namespace std::chrono;
+    const year_month_day ymd{sys_days{std::chrono::days{days}}};
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%04d-%02u-%02u", static_cast<int>(ymd.year()),
+                  static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
+    return buf;
+}
+
 }  // namespace
+
+std::string ShiftIsoDate(const std::string& iso, int days) {
+    return DaysToIsoDate(ParseIsoDateToDays(iso) + days);
+}
 
 CustomerFeatures ingest_csv(const std::string& path,
                              std::optional<std::string> as_of_iso_date) {
@@ -195,6 +210,7 @@ CustomerFeatures ingest_csv(const std::string& path,
 
     CustomerFeatures result;
     result.has_monetary = raw.has_monetary;
+    result.as_of_date = DaysToIsoDate(as_of_day);
 
     size_t i = 0;
     while (i < rows.size()) {

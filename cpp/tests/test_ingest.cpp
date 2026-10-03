@@ -129,3 +129,22 @@ TEST_CASE("ingest_csv matches the Python golden file (no amount column)", "[inge
         REQUIRE(features.T_cal[i] == Catch::Approx(c["T_cal"].get<double>()).epsilon(1e-9));
     }
 }
+
+TEST_CASE("ShiftIsoDate moves a date by whole days across month and year ends", "[ingest]") {
+    REQUIRE(pareto_nbd::ShiftIsoDate("2024-03-01", -1) == "2024-02-29");
+    REQUIRE(pareto_nbd::ShiftIsoDate("2023-12-31", 1) == "2024-01-01");
+    REQUIRE(pareto_nbd::ShiftIsoDate("2024-03-01", -182) == "2023-09-01");
+    REQUIRE_THROWS_AS(pareto_nbd::ShiftIsoDate("not-a-date", 1), pareto_nbd::IngestError);
+}
+
+TEST_CASE("ingest_csv records the as-of date used", "[ingest]") {
+    const std::string path = "ingest_as_of_date_tmp.csv";
+    {
+        std::ofstream f(path);
+        f << "customer_id,transaction_date\nA,2024-01-01\nA,2024-01-29\n";
+    }
+    auto features = pareto_nbd::ingest_csv(path);
+    REQUIRE(features.as_of_date == "2024-01-29");
+    REQUIRE(pareto_nbd::ingest_csv(path, "2024-01-10").as_of_date == "2024-01-10");
+    std::remove(path.c_str());
+}
