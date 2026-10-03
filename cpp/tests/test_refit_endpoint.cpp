@@ -17,10 +17,12 @@ drogon::HttpResponsePtr PostRefit(const std::string& id) {
     REQUIRE(result == drogon::ReqResult::Ok);
     return response;
 }
-std::string InsertJob(drogon::orm::DbClientPtr db, const std::string& status) {
+std::string InsertJob(drogon::orm::DbClientPtr db, const std::string& status,
+                      const std::string& interval_mode = "auto") {
     return db->execSqlSync(
-        "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, $2, 'uploads/x.csv') RETURNING id",
-        pareto_nbd::kDefaultBusinessId, status)[0]["id"].as<std::string>();
+        "INSERT INTO jobs (business_id, status, upload_path, interval_mode) "
+        "VALUES ($1::uuid, $2, 'uploads/x.csv', $3) RETURNING id",
+        pareto_nbd::kDefaultBusinessId, status, interval_mode)[0]["id"].as<std::string>();
 }
 }  // namespace
 
@@ -28,7 +30,7 @@ TEST_CASE("POST /jobs/{id}/refit queues an mcmc job linked to the source", "[api
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
-    std::string src = InsertJob(db, "done");
+    std::string src = InsertJob(db, "done", "parametric");
 
     auto resp = PostRefit(src);
     if (resp->getStatusCode() == drogon::k503ServiceUnavailable) { SKIP("Redis not reachable"); }
@@ -37,9 +39,10 @@ TEST_CASE("POST /jobs/{id}/refit queues an mcmc job linked to the source", "[api
     REQUIRE(new_id != src);
 
     auto row = db->execSqlSync(
-        "SELECT status, fit_mode, source_job_id::text AS src, upload_path FROM jobs WHERE id=$1::uuid", new_id);
+        "SELECT status, fit_mode, interval_mode, source_job_id::text AS src, upload_path FROM jobs WHERE id=$1::uuid", new_id);
     REQUIRE(row[0]["status"].as<std::string>() == "queued");
     REQUIRE(row[0]["fit_mode"].as<std::string>() == "mcmc");
+    REQUIRE(row[0]["interval_mode"].as<std::string>() == "parametric");
     REQUIRE(row[0]["src"].as<std::string>() == src);
     REQUIRE(row[0]["upload_path"].as<std::string>() == "uploads/x.csv");
 

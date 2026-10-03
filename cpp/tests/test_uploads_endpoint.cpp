@@ -207,3 +207,52 @@ TEST_CASE("POST /uploads rejects an unknown fit_mode", "[api][uploads]") {
     REQUIRE(nlohmann::json::parse(response->getBody())["error"] ==
             "fit_mode must be one of: auto, fast, mcmc");
 }
+
+TEST_CASE("POST /uploads stores the requested interval_mode and defaults to auto",
+          "[api][uploads]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    const std::string csv =
+        "customer_id,transaction_date,amount\n"
+        "A,2024-01-01,10.0\n"
+        "A,2024-01-08,5.0\n";
+
+    auto param = PostUpload(csv, "?interval_mode=parametric");
+    REQUIRE(param->getStatusCode() == drogon::k200OK);
+    auto r1 = db->execSqlSync("SELECT interval_mode FROM jobs WHERE id = $1::uuid",
+                              nlohmann::json::parse(param->getBody())["job_id"].get<std::string>());
+    REQUIRE(r1[0]["interval_mode"].as<std::string>() == "parametric");
+
+    auto none = PostUpload(csv, "?interval_mode=none");
+    REQUIRE(none->getStatusCode() == drogon::k200OK);
+    auto r2 = db->execSqlSync("SELECT interval_mode FROM jobs WHERE id = $1::uuid",
+                              nlohmann::json::parse(none->getBody())["job_id"].get<std::string>());
+    REQUIRE(r2[0]["interval_mode"].as<std::string>() == "none");
+
+    auto dflt = PostUpload(csv);
+    REQUIRE(dflt->getStatusCode() == drogon::k200OK);
+    auto r3 = db->execSqlSync("SELECT interval_mode FROM jobs WHERE id = $1::uuid",
+                              nlohmann::json::parse(dflt->getBody())["job_id"].get<std::string>());
+    REQUIRE(r3[0]["interval_mode"].as<std::string>() == "auto");
+
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey).has_value());
+    }
+}
+
+TEST_CASE("POST /uploads rejects an unknown interval_mode", "[api][uploads]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    auto response = PostUpload("customer_id,transaction_date\n"
+                               "A,2024-01-01\n",
+                               "?interval_mode=bogus");
+
+    REQUIRE(response->getStatusCode() == drogon::k400BadRequest);
+    REQUIRE(nlohmann::json::parse(response->getBody())["error"] ==
+            "interval_mode must be one of: auto, conformal, parametric, none");
+}

@@ -11,6 +11,7 @@
 
 #include "pareto_nbd/fit_policy.hpp"
 #include "pareto_nbd/ingest.hpp"
+#include "pareto_nbd/interval.hpp"
 
 namespace pareto_nbd {
 
@@ -196,6 +197,16 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
 
+            std::string imode_str = req->getParameter("interval_mode");
+            if (imode_str.empty()) imode_str = "auto";
+            auto imode = pareto_nbd::ParseIntervalMode(imode_str);
+            if (!imode) {
+                callback(JsonResponse(
+                    {{"error", "interval_mode must be one of: auto, conformal, parametric, none"}},
+                    drogon::k400BadRequest));
+                return;
+            }
+
             // Server-generated key -- the only caller-controlled input is the raw CSV bytes
             // stored *at* this key, never the key itself.
             std::string key = "uploads/" + drogon::utils::getUuid() + ".csv";
@@ -210,9 +221,10 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             }
 
             auto rows = db->execSqlSync(
-                "INSERT INTO jobs (business_id, status, upload_path, fit_mode) "
-                "VALUES ($1::uuid, 'queued', $2, $3) RETURNING id",
-                pareto_nbd::kDefaultBusinessId, key, pareto_nbd::ToString(*mode));
+                "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode) "
+                "VALUES ($1::uuid, 'queued', $2, $3, $4) RETURNING id",
+                pareto_nbd::kDefaultBusinessId, key, pareto_nbd::ToString(*mode),
+                pareto_nbd::ToString(*imode));
             std::string job_id = rows[0]["id"].as<std::string>();
 
             // If the push to Redis fails, no worker will ever see this job: see
@@ -243,7 +255,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             }
             auto rows = db->execSqlSync(
                 "SELECT status, error_reason, fit_mode, fit_method, fit_note, "
-                "source_job_id::text AS source_job_id FROM jobs WHERE id = $1::uuid", id);
+                "interval_mode, interval_method, interval_note, source_job_id::text AS source_job_id FROM jobs WHERE id = $1::uuid", id);
             if (rows.empty()) {
                 callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
                 return;
@@ -259,6 +271,9 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             body["fit_mode"] = rows[0]["fit_mode"].as<std::string>();
             body["fit_method"] = nullable("fit_method");
             body["fit_note"] = nullable("fit_note");
+            body["interval_mode"] = rows[0]["interval_mode"].as<std::string>();
+            body["interval_method"] = nullable("interval_method");
+            body["interval_note"] = nullable("interval_note");
             body["source_job_id"] = nullable("source_job_id");
             callback(JsonResponse(body, drogon::k200OK));
         },
@@ -278,7 +293,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
             auto rows = db->execSqlSync(
-                "SELECT status, upload_path, fit_method FROM jobs WHERE id = $1::uuid", id);
+                "SELECT status, upload_path, fit_method, interval_mode FROM jobs WHERE id = $1::uuid", id);
             if (rows.empty()) {
                 callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
                 return;
@@ -305,9 +320,10 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
             auto ins = db->execSqlSync(
-                "INSERT INTO jobs (business_id, status, upload_path, fit_mode, source_job_id) "
-                "VALUES ($1::uuid, 'queued', $2, 'mcmc', $3::uuid) RETURNING id",
-                pareto_nbd::kDefaultBusinessId, rows[0]["upload_path"].as<std::string>(), id);
+                "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode, source_job_id) "
+                "VALUES ($1::uuid, 'queued', $2, 'mcmc', $3, $4::uuid) RETURNING id",
+                pareto_nbd::kDefaultBusinessId, rows[0]["upload_path"].as<std::string>(),
+                rows[0]["interval_mode"].as<std::string>(), id);
             std::string new_id = ins[0]["id"].as<std::string>();
             if (auto fail = EnqueueOrFailResponse(db, redis, queue_key, new_id)) {
                 callback(fail);
