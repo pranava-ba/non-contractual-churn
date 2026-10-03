@@ -47,6 +47,7 @@ add_library(amortized_inference
     src/queue.cpp
     src/forecast.cpp
     src/predictive.cpp
+    src/interval.cpp
     src/fit_policy.cpp
     src/subprocess.cpp
     src/mcmc_fit.cpp
@@ -108,6 +109,7 @@ add_executable(unit_tests
     tests/test_export_endpoint.cpp
     tests/test_forecast.cpp
     tests/test_predictive.cpp
+    tests/test_interval.cpp
     tests/test_fit_policy.cpp
     tests/test_subprocess.cpp
     tests/test_mcmc_fit.cpp
