@@ -21,7 +21,7 @@
     }
   });
 
-  const hasClv = $derived((summary?.quality_counts.ok ?? 0) > 0);
+  const clvHistogram = $derived(summary?.has_clv ? (summary.histograms.clv_point ?? null) : null);
   const qualities = $derived(Object.keys(summary?.quality_counts ?? {}) as DataQuality[]);
 </script>
 
@@ -57,12 +57,12 @@
         })}
       />
     </section>
-    {#if hasClv}
+    {#if clvHistogram}
       <section>
         <h3>Customer lifetime value</h3>
         <Chart
           label="Distribution of customer lifetime value"
-          option={histogramOption(summary.histograms.clv_point, {
+          option={histogramOption(clvHistogram, {
             title: 'Distribution of customer lifetime value',
             seriesName: 'Customers',
             xLabel: 'CLV',
@@ -72,7 +72,12 @@
       </section>
     {/if}
   </div>
-  <CustomerTable {jobId} hasClvInterval={summary.has_clv_interval} {qualities} />
+  <CustomerTable
+    {jobId}
+    hasClv={summary.has_clv}
+    hasClvInterval={summary.has_clv && summary.has_clv_interval}
+    {qualities}
+  />
 {/if}
 
 <style>

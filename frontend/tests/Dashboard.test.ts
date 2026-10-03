@@ -26,6 +26,7 @@ const summary = {
   quality_counts: { ok: 3 },
   mean_p_alive: 0.5,
   total_expected_purchases: 6,
+  has_clv: true,
   total_clv: 100,
   has_clv_interval: false,
   histograms: { p_alive: hist(10), expected_purchases: hist(20), clv_point: hist(20) }
@@ -45,11 +46,28 @@ describe('Dashboard', () => {
     expect(getSummary).toHaveBeenCalledWith('j');
   });
 
-  it('hides the CLV chart when no customer has a valid CLV', async () => {
-    getSummary.mockResolvedValue({ ...summary, quality_counts: { insufficient_history: 3 }, total_clv: 0 });
+  it('hides the CLV chart and the CLV columns when the job has no CLV', async () => {
+    getSummary.mockResolvedValue({
+      ...summary,
+      has_clv: false,
+      total_clv: null,
+      histograms: { ...summary.histograms, clv_point: null }
+    });
     render(Dashboard, { props: { jobId: 'j' } });
     await screen.findByLabelText('Distribution of P(alive)');
     expect(screen.queryByLabelText('Distribution of customer lifetime value')).not.toBeInTheDocument();
+    expect(screen.queryByText(/total clv/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/no spend data in this upload/i)).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: /clv/i })).not.toBeInTheDocument();
+  });
+
+  it('shows the CLV chart, tile and column when the job has CLV', async () => {
+    getSummary.mockResolvedValue({ ...summary, has_clv_interval: true });
+    render(Dashboard, { props: { jobId: 'j' } });
+    expect(await screen.findByLabelText('Distribution of customer lifetime value')).toBeInTheDocument();
+    expect(screen.getByText('Total CLV (repeat customers)')).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: /^clv$/i })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: /clv range/i })).toBeInTheDocument();
   });
 
   it('shows an error when the summary cannot be loaded', async () => {

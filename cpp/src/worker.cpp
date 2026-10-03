@@ -340,6 +340,7 @@ CohortForecast ComputeCohortForecast(const CustomerFeatures& cohort, const Paret
         model_params["gamma_gamma"] = {{"p", gg.p}, {"q", gg.q}, {"v", gg.v}};
     }
     out.model_params_json = model_params.dump();
+    out.has_clv = have_clv;
     out.rows.reserve(cohort.customer_id.size());
 
     for (size_t i = 0; i < cohort.customer_id.size(); ++i) {
@@ -390,14 +391,21 @@ CohortForecast ComputeCohortForecast(const CustomerFeatures& cohort, const Paret
             data_quality = "ok";
         }
 
-        double clv_point = (scored && have_clv) ? nu[i] * expected_purchases_value : 0.0;
+        // A repeat customer whose mean spend is <= 0 (refund-heavy) was excluded from the
+        // Gamma-Gamma fit, yet posterior_mean_nu would still return a (possibly negative) number
+        // for it from the raw m_bar. Never use that number: placeholders and 'clv_unavailable'.
+        const bool non_positive_spend =
+            have_clv && cohort.x[i] > 0.0 && !(cohort.m_bar[i] > 0.0);
+
+        double clv_point =
+            (scored && have_clv && !non_positive_spend) ? nu[i] * expected_purchases_value : 0.0;
         // Without an interval (mode none, or it could not be computed) lower/upper collapse to
         // the point. Otherwise the range is the count band scaled by the posterior-mean spend nu,
         // widened to contain the point estimate (E[N] can sit above a skewed count's upper
         // quantile).
         double clv_lower = clv_point;
         double clv_upper = clv_point;
-        if (scored && have_clv && intervals != nullptr &&
+        if (scored && have_clv && !non_positive_spend && intervals != nullptr &&
             intervals->method != IntervalMethod::None) {
             clv_lower = (std::min)(nu[i] * intervals->lower[i], clv_point);
             clv_upper = (std::max)(nu[i] * intervals->upper[i], clv_point);
@@ -411,7 +419,8 @@ CohortForecast ComputeCohortForecast(const CustomerFeatures& cohort, const Paret
         // placeholders instead and flag the row 'clv_unavailable' -- but only when it would
         // otherwise be 'ok': 'insufficient_history'/'forecast_unavailable' are more specific
         // reasons (and already tell the client not to trust the row), so they are kept.
-        if (!std::isfinite(clv_point) || !std::isfinite(clv_lower) || !std::isfinite(clv_upper)) {
+        if (non_positive_spend || !std::isfinite(clv_point) || !std::isfinite(clv_lower) ||
+            !std::isfinite(clv_upper)) {
             clv_point = 0.0;
             clv_lower = 0.0;
             clv_upper = 0.0;
@@ -560,9 +569,10 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
             // were written, while a heartbeat during the write would carry a later time.
             "UPDATE jobs SET status = 'done', completed_at = clock_timestamp(), fit_method = $2, "
             "fit_note = NULLIF($3, ''), mcmc_draws_path = NULLIF($4, ''), "
-            "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, '') "
+            "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, ''), has_clv = $7 "
             "WHERE id = $1::uuid AND status = 'running'",
-            job_id, fit_method, fit_note, draws_key, ToString(intervals.method), intervals.note);
+            job_id, fit_method, fit_note, draws_key, ToString(intervals.method), intervals.note,
+            forecast.has_clv);
         if (updated.affectedRows() == 0) {
             throw JobNoLongerRunning("job is no longer running (reaped after its lease expired); "
                                      "results discarded");

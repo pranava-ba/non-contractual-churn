@@ -147,4 +147,12 @@ describe('CustomerTable', () => {
     render(CustomerTable, { props });
     expect(await screen.findByText(/no customers match/i)).toBeInTheDocument();
   });
+
+  it('hides the CLV and CLV-range columns when the job has no CLV', async () => {
+    render(CustomerTable, { props: { ...props, hasClvInterval: true, hasClv: false } });
+    await screen.findByText('C1');
+    expect(screen.queryByRole('columnheader', { name: /clv/i })).not.toBeInTheDocument();
+    expect(screen.queryByText('120.50')).not.toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: /p\(alive\)/i })).toBeInTheDocument();
+  });
 });

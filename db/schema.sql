@@ -108,3 +108,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_pending_refit ON jobs(source_job_id)
 -- because the API died between INSERT and RPUSH, or wiped by a Redis restart). It rate-limits
 -- the sweep to one push per job per requeue interval.
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS requeued_at TIMESTAMPTZ;
+
+-- has_clv is whether the job produced real CLV figures (Gamma-Gamma fitted and the upload had an
+-- amount column). The worker sets it in the same transaction that flips the job to done, so a
+-- rolled-back job never has it. NULL for jobs finished before this column existed and for jobs
+-- not done yet. The API treats a NULL on a done job as quality_counts.ok > 0.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS has_clv BOOLEAN;

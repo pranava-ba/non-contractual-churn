@@ -13,7 +13,8 @@ const job = (status: JobInfo['status'], error_reason: string | null = null): Job
   interval_mode: 'auto',
   interval_method: null,
   interval_note: null,
-  source_job_id: null
+  source_job_id: null,
+  has_clv: null
 });
 
 describe('pollJob', () => {

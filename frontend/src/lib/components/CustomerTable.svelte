@@ -8,8 +8,9 @@
   let {
     jobId,
     hasClvInterval,
-    qualities
-  }: { jobId: string; hasClvInterval: boolean; qualities: readonly DataQuality[] } = $props();
+    qualities,
+    hasClv: jobHasClv = true
+  }: { jobId: string; hasClvInterval: boolean; qualities: readonly DataQuality[]; hasClv?: boolean } = $props();
 
   const PAGE_SIZE = 50;
   let sort = $state<SortKey>('customer_id');
@@ -82,12 +83,15 @@
     r.data_quality !== 'clv_unavailable' &&
     (r.data_quality !== 'insufficient_history' || r.clv_point > 0);
 
-  const COLS: { key: SortKey; label: string }[] = [
+  const ALL_COLS: { key: SortKey; label: string }[] = [
     { key: 'customer_id', label: 'Customer' },
     { key: 'expected_purchases', label: 'Expected purchases' },
     { key: 'p_alive', label: 'P(alive)' },
     { key: 'clv_point', label: 'CLV' }
   ];
+  // A job without spend data has no CLV figures at all: no CLV column, no CLV range column.
+  const COLS = $derived(jobHasClv ? ALL_COLS : ALL_COLS.filter((c) => c.key !== 'clv_point'));
+  const showRange = $derived(jobHasClv && hasClvInterval);
   const arrow = (key: SortKey) => (sort === key ? (order === 'asc' ? ' ▲' : ' ▼') : '');
 </script>
 
@@ -118,7 +122,7 @@
                 <button onclick={() => sortBy(c.key)}>{c.label}{arrow(c.key)}</button>
               </th>
             {/each}
-            {#if hasClvInterval}<th scope="col">CLV range</th>{/if}
+            {#if showRange}<th scope="col">CLV range</th>{/if}
             <th scope="col" aria-sort={ariaSort('data_quality')}>
               <button onclick={() => sortBy('data_quality')}>Data quality{arrow('data_quality')}</button>
             </th>
@@ -130,8 +134,10 @@
               <td>{r.customer_id}</td>
               <td class="num">{hasForecast(r) ? formatNum(r.expected_purchases) : '—'}</td>
               <td class="num">{hasForecast(r) ? formatPct(r.p_alive) : '—'}</td>
-              <td class="num">{hasClv(r) ? formatMoney(r.clv_point) : '—'}</td>
-              {#if hasClvInterval}
+              {#if jobHasClv}
+                <td class="num">{hasClv(r) ? formatMoney(r.clv_point) : '—'}</td>
+              {/if}
+              {#if showRange}
                 <td class="num"
                   >{hasClv(r) ? `${formatMoney(r.clv_lower)} – ${formatMoney(r.clv_upper)}` : '—'}</td
                 >

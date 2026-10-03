@@ -192,6 +192,15 @@ std::string FormatDouble(double value) {
     return std::string(buf, ptr);
 }
 
+// Whether a job's CLV columns are real figures, as SQL over a jobs row aliased `j`. NULL until the
+// job is done. A done job normally has the worker's stored jobs.has_clv. LEGACY rows (finished
+// before the column existed, has_clv NULL) fall back to "at least one row is data_quality 'ok'",
+// which is exactly what the frontend used to infer.
+constexpr const char* kHasClvSql =
+    "CASE WHEN j.status <> 'done' THEN NULL ELSE COALESCE(j.has_clv, "
+    "EXISTS (SELECT 1 FROM forecast_results lr WHERE lr.job_id = j.id "
+    "AND lr.data_quality = 'ok')) END";
+
 // Builds {"edges": [...], "counts": [...]} for one forecast_results column of one job.
 // `column` and `quality_clause` are TRUSTED string literals supplied by this file's own call
 // sites below -- never request data -- so concatenating them into the SQL is safe; the job id
@@ -492,7 +501,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             auto rows = db->execSqlSync(
                 "SELECT j.status, j.error_reason, j.fit_mode, j.fit_method, j.fit_note, "
                 "j.interval_mode, j.interval_method, j.interval_note, "
-                "j.source_job_id::text AS source_job_id, j.n_customers, "
+                "j.source_job_id::text AS source_job_id, j.n_customers, " +
+                std::string(kHasClvSql) + " AS has_clv, "
                 "EXISTS (SELECT 1 FROM jobs r WHERE r.source_job_id = j.id "
                 "        AND r.status IN ('queued','running')) AS refit_pending "
                 "FROM jobs j WHERE j.id = $1::uuid",
@@ -516,6 +526,10 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             body["interval_method"] = nullable("interval_method");
             body["interval_note"] = nullable("interval_note");
             body["source_job_id"] = nullable("source_job_id");
+            // Additive: whether the CLV figures are real. null while the job is not done.
+            body["has_clv"] = rows[0]["has_clv"].isNull()
+                                  ? nlohmann::json(nullptr)
+                                  : nlohmann::json(rows[0]["has_clv"].as<bool>());
             // n_customers is NULL for jobs created before it was stored; such a job is treated as
             // within the MCMC size limit (the refit handler does the same).
             const bool has_size = !rows[0]["n_customers"].isNull();
@@ -755,7 +769,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // frontend). Computed in SQL so the browser never has to download every customer row.
     // Same id validation and 404-until-done gate as /results. Placeholder rows (see
     // data_quality in worker.cpp) are excluded from every statistic they would corrupt:
-    // forecast statistics use ok + insufficient_history rows, CLV statistics use ok rows only.
+    // forecast statistics use every row except forecast_unavailable, CLV statistics use ok rows only
+    // and are null when the job has no CLV (has_clv false).
     drogon::app().registerHandler(
         "/jobs/{id}/summary",
         [db](const drogon::HttpRequestPtr&,
@@ -766,15 +781,24 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                     JsonResponse({{"error", "invalid job id format"}}, drogon::k400BadRequest));
                 return;
             }
-            auto job_rows = db->execSqlSync("SELECT status FROM jobs WHERE id = $1::uuid", id);
+            auto job_rows = db->execSqlSync(
+                "SELECT j.status, " + std::string(kHasClvSql) +
+                    " AS has_clv FROM jobs j WHERE j.id = $1::uuid",
+                id);
             if (job_rows.empty() || job_rows[0]["status"].as<std::string>() != "done") {
                 callback(
                     JsonResponse({{"error", "job not found or not done"}}, drogon::k404NotFound));
                 return;
             }
+            // Done, so has_clv is never NULL here (kHasClvSql falls back for legacy rows).
+            const bool has_clv = job_rows[0]["has_clv"].as<bool>();
 
+            // A row's forecast (P(alive), expected purchases) is real for everything except
+            // forecast_unavailable: clv_unavailable only means the spend side is undefined.
+            // The CLV total and histogram count 'ok' rows only (repeat customers with a usable
+            // spend estimate), so one-time buyers' CLV is deliberately not in that total.
             const std::string kValidForecast =
-                "fr.data_quality IN ('ok','insufficient_history')";
+                "fr.data_quality IN ('ok','insufficient_history','clv_unavailable')";
             const std::string kValidClv = "fr.data_quality = 'ok'";
 
             auto agg = db->execSqlSync(
@@ -805,13 +829,17 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 {"quality_counts", quality_counts},
                 {"mean_p_alive", agg[0]["mean_p"].as<double>()},
                 {"total_expected_purchases", agg[0]["sum_ep"].as<double>()},
-                {"total_clv", agg[0]["sum_clv"].as<double>()},
+                {"has_clv", has_clv},
+                // Without CLV the figures are 0.0 placeholders, not a real $0: null, not 0.
+                {"total_clv", has_clv ? nlohmann::json(agg[0]["sum_clv"].as<double>())
+                                      : nlohmann::json(nullptr)},
                 {"has_clv_interval", agg[0]["has_interval"].as<bool>()},
                 {"histograms",
                  {{"p_alive", BuildHistogram(db, id, "p_alive", kValidForecast, 10, &p_alive_hi)},
                   {"expected_purchases",
                    BuildHistogram(db, id, "expected_purchases", kValidForecast, 20, nullptr)},
-                  {"clv_point", BuildHistogram(db, id, "clv_point", kValidClv, 20, nullptr)}}}};
+                  {"clv_point", has_clv ? BuildHistogram(db, id, "clv_point", kValidClv, 20, nullptr)
+                                        : nlohmann::json(nullptr)}}}};
             callback(JsonResponse(body, drogon::k200OK));
         },
         {drogon::Get});

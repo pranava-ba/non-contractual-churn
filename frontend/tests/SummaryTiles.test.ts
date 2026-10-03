@@ -10,6 +10,7 @@ const base: JobSummary = {
   quality_counts: { ok: 1200, insufficient_history: 34 },
   mean_p_alive: 0.6234,
   total_expected_purchases: 4567.8,
+  has_clv: true,
   total_clv: 98765.4321,
   has_clv_interval: false,
   histograms: { p_alive: hist, expected_purchases: hist, clv_point: hist }
@@ -23,15 +24,57 @@ describe('SummaryTiles', () => {
     expect(screen.getByText('98,765.43')).toBeInTheDocument();
   });
 
-  it('summarises non-OK data quality', () => {
+  it('labels the CLV tile as covering repeat customers only', () => {
     render(SummaryTiles, { props: { summary: base } });
-    expect(screen.getByText(/34 customers have limited data/i)).toBeInTheDocument();
+    expect(screen.getByText('Total CLV (repeat customers)')).toBeInTheDocument();
   });
 
-  it('omits the CLV tile when no customer has a CLV (no amount column)', () => {
+  it('states what each statistic leaves out, per statistic', () => {
     render(SummaryTiles, {
-      props: { summary: { ...base, quality_counts: { insufficient_history: 1234 }, total_clv: 0 } }
+      props: {
+        summary: {
+          ...base,
+          n_customers: 100,
+          quality_counts: { ok: 60, insufficient_history: 30, clv_unavailable: 6, forecast_unavailable: 4 }
+        }
+      }
+    });
+    // Forecast statistics drop only customers whose forecast could not be computed.
+    expect(
+      screen.getByText(/Mean P\(alive\) and expected purchases exclude 4 customers whose forecast could not be computed/i)
+    ).toBeInTheDocument();
+    // The CLV total covers only the 60 repeat customers with a usable spend estimate.
+    const clv = screen.getByText(/Total CLV covers 60 of 100 customers/i);
+    expect(clv).toHaveTextContent(/30 one-time buyers/i);
+    expect(clv).toHaveTextContent(/6 repeat customers without a usable spend estimate/i);
+    expect(clv).toHaveTextContent(/4 without a forecast/i);
+  });
+
+  it('adds no caption when nothing is excluded', () => {
+    render(SummaryTiles, {
+      props: { summary: { ...base, n_customers: 5, quality_counts: { ok: 5 } } }
+    });
+    expect(screen.queryByText(/exclude/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Total CLV covers/i)).not.toBeInTheDocument();
+  });
+
+  it('without CLV hides the tile and explains why in one line', () => {
+    render(SummaryTiles, {
+      props: {
+        summary: {
+          ...base,
+          has_clv: false,
+          total_clv: null,
+          quality_counts: { ok: 1200, insufficient_history: 34 },
+          histograms: { p_alive: hist, expected_purchases: hist, clv_point: null }
+        }
+      }
     });
     expect(screen.queryByText(/total clv/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByText('No spend data in this upload, so no lifetime-value figures.')
+    ).toBeInTheDocument();
+    // The forecast tiles are unaffected.
+    expect(screen.getByText('62.3%')).toBeInTheDocument();
   });
 });

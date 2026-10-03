@@ -143,6 +143,9 @@ struct ForecastRow {
 struct CohortForecast {
     std::vector<ForecastRow> rows;
     std::string model_params_json;
+    // True only when the cohort has an amount column AND the Gamma-Gamma spend model fitted, i.e.
+    // the CLV columns are real figures. Persisted as jobs.has_clv with the done flip.
+    bool has_clv = false;
 };
 
 // The pure per-customer scoring step (no database access). For every customer: P(alive) and

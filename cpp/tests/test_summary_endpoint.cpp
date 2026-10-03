@@ -154,3 +154,78 @@ TEST_CASE("summary returns 404 for unknown/not-done jobs and 400 for a malformed
 
     REQUIRE(GetSummary("not-a-valid-uuid")->getStatusCode() == drogon::k400BadRequest);
 }
+
+TEST_CASE("summary of a job without CLV has has_clv=false, null total_clv and null CLV histogram",
+          "[api][summary][i6]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    std::string job_id = MakeDoneJob(db);
+    db->execSqlSync("UPDATE jobs SET has_clv = false WHERE id = $1::uuid", job_id);
+    // The worker leaves such rows 'ok' with 0.0 CLV placeholders.
+    AddRow(db, job_id, 0, 1.0, 0.55, 0.0, 0.0, 0.0, "ok");
+    AddRow(db, job_id, 1, 3.0, 0.9, 0.0, 0.0, 0.0, "ok");
+
+    auto response = GetSummary(job_id);
+    REQUIRE(response->getStatusCode() == drogon::k200OK);
+    auto body = nlohmann::json::parse(response->getBody());
+    REQUIRE(body["has_clv"] == false);
+    REQUIRE(body["total_clv"].is_null());
+    REQUIRE(body["histograms"]["clv_point"].is_null());
+    // Everything else is unchanged.
+    REQUIRE(body["quality_counts"]["ok"] == 2);
+    REQUIRE(body["total_expected_purchases"].get<double>() == Catch::Approx(4.0));
+    REQUIRE(body["histograms"]["p_alive"]["counts"].size() == 10);
+}
+
+TEST_CASE("summary of a CLV job keeps its field names and adds has_clv=true", "[api][summary][i6]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    std::string job_id = MakeDoneJob(db);
+    db->execSqlSync("UPDATE jobs SET has_clv = true WHERE id = $1::uuid", job_id);
+    AddRow(db, job_id, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
+    auto body = nlohmann::json::parse(GetSummary(job_id)->getBody());
+    REQUIRE(body["has_clv"] == true);
+    REQUIRE(body["total_clv"].get<double>() == Catch::Approx(10.0));
+    REQUIRE(body["histograms"]["clv_point"]["counts"].size() == 20);
+}
+
+TEST_CASE("summary of a legacy job (has_clv NULL) treats CLV as present iff an ok row exists",
+          "[api][summary][i6]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    std::string with_ok = MakeDoneJob(db);
+    AddRow(db, with_ok, 0, 1.0, 0.5, 10.0, 10.0, 10.0, "ok");
+    auto b1 = nlohmann::json::parse(GetSummary(with_ok)->getBody());
+    REQUIRE(b1["has_clv"] == true);
+    REQUIRE(b1["total_clv"].get<double>() == Catch::Approx(10.0));
+
+    std::string without_ok = MakeDoneJob(db);
+    AddRow(db, without_ok, 0, 0.5, 0.25, 0.0, 0.0, 0.0, "insufficient_history");
+    auto b2 = nlohmann::json::parse(GetSummary(without_ok)->getBody());
+    REQUIRE(b2["has_clv"] == false);
+    REQUIRE(b2["total_clv"].is_null());
+    REQUIRE(b2["histograms"]["clv_point"].is_null());
+}
+
+TEST_CASE("summary forecast statistics include clv_unavailable rows (their forecast is real)",
+          "[api][summary][m7]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    std::string job_id = MakeDoneJob(db);
+    db->execSqlSync("UPDATE jobs SET has_clv = true WHERE id = $1::uuid", job_id);
+    AddRow(db, job_id, 0, 1.0, 0.8, 10.0, 10.0, 10.0, "ok");
+    AddRow(db, job_id, 1, 2.0, 0.4, 0.0, 0.0, 0.0, "clv_unavailable");
+    AddRow(db, job_id, 2, 0.0, 0.0, 0.0, 0.0, 0.0, "forecast_unavailable");
+    auto body = nlohmann::json::parse(GetSummary(job_id)->getBody());
+    REQUIRE(body["mean_p_alive"].get<double>() == Catch::Approx(0.6));
+    REQUIRE(body["total_expected_purchases"].get<double>() == Catch::Approx(3.0));
+    REQUIRE(body["total_clv"].get<double>() == Catch::Approx(10.0));
+}

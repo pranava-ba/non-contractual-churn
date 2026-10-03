@@ -25,5 +25,5 @@ export const QUALITY_HELP: Record<DataQuality, string> = {
   forecast_unavailable:
     'The forecast could not be computed for this customer. Values are shown as 0 and are not predictions.',
   clv_unavailable:
-    'The forecast is fine, but spend per order is too uncertain to estimate CLV. CLV is shown as 0 and is not a prediction.'
+    'The forecast is fine, but spend per order is too uncertain, or average spend is zero or negative (for example refunds), so CLV cannot be estimated. CLV is shown as 0 and is not a prediction.'
 };

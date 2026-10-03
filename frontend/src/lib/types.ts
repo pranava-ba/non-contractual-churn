@@ -18,6 +18,8 @@ export interface JobInfo {
   interval_method: IntervalMethod | null;
   interval_note: string | null;
   source_job_id: string | null;
+  /** Whether the CLV figures are real. null until the job is done. */
+  has_clv: boolean | null;
 }
 
 export interface CustomerRow {
@@ -60,7 +62,10 @@ export interface JobSummary {
   quality_counts: Partial<Record<DataQuality, number>>;
   mean_p_alive: number;
   total_expected_purchases: number;
-  total_clv: number;
+  /** False when the upload had no usable spend data: every clv_* is a 0.0 placeholder. */
+  has_clv: boolean;
+  /** null when has_clv is false. */
+  total_clv: number | null;
   has_clv_interval: boolean;
-  histograms: { p_alive: Histogram; expected_purchases: Histogram; clv_point: Histogram };
+  histograms: { p_alive: Histogram; expected_purchases: Histogram; clv_point: Histogram | null };
 }

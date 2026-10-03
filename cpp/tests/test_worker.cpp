@@ -1210,3 +1210,172 @@ TEST_CASE("schema dedupe keeps a running pending refit over an older queued one"
     REQUIRE(idx[0]["n"].as<int>() == 1);
     db->execSqlSync("UPDATE jobs SET status = 'failed' WHERE id = $1::uuid", newer_running);
 }
+
+// ---- Task 4 (audit I3-worker, I6): non-positive spend and job-level has_clv ----
+
+namespace {
+// Positive-spend repeat customers that give the Gamma-Gamma fit enough signal, plus whatever the
+// caller appends.
+pareto_nbd::CustomerFeatures PositiveSpendCohort(const std::string& prefix) {
+    pareto_nbd::CustomerFeatures cohort;
+    cohort.has_monetary = true;
+    const std::vector<double> spends = {12.0, 18.0, 25.0, 31.0, 40.0, 22.0, 55.0, 15.0, 33.0, 47.0};
+    for (size_t i = 0; i < spends.size(); ++i) {
+        cohort.customer_id.push_back(prefix + "pos-" + std::to_string(i));
+        cohort.x.push_back(1.0 + static_cast<double>(i % 4));
+        cohort.t_x.push_back(10.0 + static_cast<double>(i));
+        cohort.T_cal.push_back(30.0);
+        cohort.m_bar.push_back(spends[i]);
+    }
+    return cohort;
+}
+}  // namespace
+
+TEST_CASE("a repeat customer with non-positive mean spend is clv_unavailable, never a negative ok CLV",
+          "[worker][clv][i3]") {
+    const pareto_nbd::ParetoNbdParams params{0.7, 10.0, 0.6, 10.0};
+    pareto_nbd::CustomerFeatures cohort = PositiveSpendCohort("i3-");
+    // Audit scenario: customer A spent 50, -80, 10 -> mean over 3 purchases is negative.
+    cohort.customer_id.push_back("i3-A");
+    cohort.x.push_back(2.0);
+    cohort.t_x.push_back(20.0);
+    cohort.T_cal.push_back(30.0);
+    cohort.m_bar.push_back((50.0 - 80.0 + 10.0) / 3.0);
+    // Exactly zero mean spend is also non-positive.
+    cohort.customer_id.push_back("i3-zero");
+    cohort.x.push_back(3.0);
+    cohort.t_x.push_back(22.0);
+    cohort.T_cal.push_back(30.0);
+    cohort.m_bar.push_back(0.0);
+
+    const auto forecast = pareto_nbd::ComputeCohortForecast(cohort, params);
+    REQUIRE(forecast.has_clv);
+    const size_t n = cohort.customer_id.size();
+    REQUIRE(forecast.rows.size() == n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& row = forecast.rows[i];
+        INFO("customer " << cohort.customer_id[i]);
+        if (cohort.customer_id[i] == "i3-A" || cohort.customer_id[i] == "i3-zero") {
+            REQUIRE(row.data_quality == "clv_unavailable");
+            REQUIRE(row.clv_point == 0.0);
+            REQUIRE(row.clv_lower == 0.0);
+            REQUIRE(row.clv_upper == 0.0);
+            REQUIRE(row.p_alive > 0.0);  // the forecast itself is still real
+        } else {
+            REQUIRE(row.data_quality == "ok");
+            REQUIRE(row.clv_point > 0.0);
+        }
+    }
+}
+
+TEST_CASE("a non-positive-spend customer gets 0.0 placeholders even when intervals are present",
+          "[worker][clv][i3]") {
+    const pareto_nbd::ParetoNbdParams params{0.7, 10.0, 0.6, 10.0};
+    pareto_nbd::CustomerFeatures cohort = PositiveSpendCohort("i3b-");
+    cohort.customer_id.push_back("i3b-neg");
+    cohort.x.push_back(2.0);
+    cohort.t_x.push_back(20.0);
+    cohort.T_cal.push_back(30.0);
+    cohort.m_bar.push_back(-5.0);
+    pareto_nbd::CountIntervals intervals;
+    intervals.method = pareto_nbd::IntervalMethod::Parametric;
+    intervals.lower.assign(cohort.customer_id.size(), 0.5);
+    intervals.upper.assign(cohort.customer_id.size(), 2.0);
+    const auto forecast = pareto_nbd::ComputeCohortForecast(cohort, params, &intervals);
+    const auto& row = forecast.rows.back();
+    REQUIRE(row.data_quality == "clv_unavailable");
+    REQUIRE(row.clv_point == 0.0);
+    REQUIRE(row.clv_lower == 0.0);
+    REQUIRE(row.clv_upper == 0.0);
+}
+
+TEST_CASE("ComputeCohortForecast reports has_clv only when Gamma-Gamma was fitted",
+          "[worker][clv][i6]") {
+    const pareto_nbd::ParetoNbdParams params{0.7, 10.0, 0.6, 10.0};
+    SECTION("no amount column") {
+        pareto_nbd::CustomerFeatures cohort;
+        cohort.has_monetary = false;
+        cohort.customer_id = {"a", "b"};
+        cohort.x = {2.0, 0.0};
+        cohort.t_x = {20.0, 0.0};
+        cohort.T_cal = {30.0, 30.0};
+        REQUIRE_FALSE(pareto_nbd::ComputeCohortForecast(cohort, params).has_clv);
+    }
+    SECTION("amount column but every repeat customer spent nothing") {
+        pareto_nbd::CustomerFeatures cohort;
+        cohort.has_monetary = true;
+        cohort.customer_id = {"a", "b"};
+        cohort.x = {2.0, 1.0};
+        cohort.t_x = {20.0, 10.0};
+        cohort.T_cal = {30.0, 30.0};
+        cohort.m_bar = {0.0, 0.0};
+        REQUIRE_FALSE(pareto_nbd::ComputeCohortForecast(cohort, params).has_clv);
+    }
+    SECTION("fitted") {
+        REQUIRE(pareto_nbd::ComputeCohortForecast(PositiveSpendCohort("hc-"), params).has_clv);
+    }
+}
+
+TEST_CASE("ProcessOneJob persists jobs.has_clv in the same transaction as the done flip",
+          "[worker][clv][i6]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads_clv");
+
+    auto run = [&](const std::string& key, const std::string& csv) {
+        storage.Put(key, csv);
+        auto rows = db->execSqlSync(
+            "INSERT INTO jobs (business_id, status, upload_path) "
+            "VALUES ($1::uuid, 'queued', $2) RETURNING id",
+            pareto_nbd::kDefaultBusinessId, key);
+        const std::string id = rows[0]["id"].as<std::string>();
+        pareto_nbd::ProcessOneJob(id, db, storage);
+        return db->execSqlSync("SELECT status, has_clv FROM jobs WHERE id = $1::uuid", id);
+    };
+
+    SECTION("spend data present -> true") {
+        auto r = run("uploads/hasclv-yes.csv",
+                     "customer_id,transaction_date,amount\n"
+                     "A,2024-01-01,10\nA,2024-01-08,15\nA,2024-01-22,12\n"
+                     "B,2024-01-01,30\nB,2024-01-15,25\n"
+                     "C,2024-01-03,8\nC,2024-01-20,9\nC,2024-02-01,11\n"
+                     "D,2024-01-01,4\n");
+        REQUIRE(r[0]["status"].as<std::string>() == "done");
+        REQUIRE_FALSE(r[0]["has_clv"].isNull());
+        REQUIRE(r[0]["has_clv"].as<bool>() == true);
+    }
+    SECTION("no amount column -> false") {
+        auto r = run("uploads/hasclv-noamount.csv",
+                     "customer_id,transaction_date\n"
+                     "A,2024-01-01\nA,2024-01-08\nA,2024-01-22\nB,2024-01-01\nC,2024-01-15\nC,2024-01-29\n");
+        REQUIRE(r[0]["status"].as<std::string>() == "done");
+        REQUIRE_FALSE(r[0]["has_clv"].isNull());
+        REQUIRE(r[0]["has_clv"].as<bool>() == false);
+    }
+    SECTION("amount column with zero spend everywhere -> false") {
+        auto r = run("uploads/hasclv-zero.csv",
+                     "customer_id,transaction_date,amount\n"
+                     "A,2024-01-01,0\nA,2024-01-08,0\nA,2024-01-22,0\nB,2024-01-01,0\n"
+                     "C,2024-01-15,0\nC,2024-01-29,0\n");
+        REQUIRE(r[0]["status"].as<std::string>() == "done");
+        REQUIRE_FALSE(r[0]["has_clv"].isNull());
+        REQUIRE(r[0]["has_clv"].as<bool>() == false);
+    }
+}
+
+TEST_CASE("a job that never reaches done never reports has_clv", "[worker][clv][i6]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads_clv");
+    auto rows = db->execSqlSync(
+        "INSERT INTO jobs (business_id, status, upload_path) "
+        "VALUES ($1::uuid, 'queued', 'uploads/hasclv-missing.csv') RETURNING id",
+        pareto_nbd::kDefaultBusinessId);
+    const std::string id = rows[0]["id"].as<std::string>();
+    pareto_nbd::ProcessOneJob(id, db, storage);
+    auto r = db->execSqlSync("SELECT status, has_clv FROM jobs WHERE id = $1::uuid", id);
+    REQUIRE(r[0]["status"].as<std::string>() == "failed");
+    REQUIRE(r[0]["has_clv"].isNull());
+}

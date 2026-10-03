@@ -146,3 +146,44 @@ TEST_CASE("GET /jobs/{id} reports n_customers and whether a refit is possible", 
         REQUIRE(body_of(src)["can_refit"] == false);
     }
 }
+
+TEST_CASE("GET /jobs/{id} exposes has_clv: stored value, legacy fallback, null until done",
+          "[api][jobs][i6]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    auto insert = [&](const std::string& status, const std::string& has_clv) {
+        return db->execSqlSync(
+            "INSERT INTO jobs (business_id, status, upload_path, has_clv) "
+            "VALUES ($1::uuid, $2, 'x', NULLIF($3, '')::boolean) RETURNING id",
+            pareto_nbd::kDefaultBusinessId, status, has_clv)[0]["id"]
+            .as<std::string>();
+    };
+    auto body_of = [](const std::string& id) {
+        return nlohmann::json::parse(GetJob(id)->getBody());
+    };
+    REQUIRE(body_of(insert("done", "true"))["has_clv"] == true);
+    REQUIRE(body_of(insert("done", "false"))["has_clv"] == false);
+    // Not finished: unknown, so null.
+    REQUIRE(body_of(insert("queued", ""))["has_clv"].is_null());
+    REQUIRE(body_of(insert("failed", ""))["has_clv"].is_null());
+
+    // Legacy done rows (has_clv NULL): treated as quality_counts.ok > 0, like the old frontend.
+    auto add_row = [&](const std::string& job_id, const std::string& quality) {
+        auto cust = db->execSqlSync(
+            "INSERT INTO customers (business_id, external_customer_id, first_seen_job_id) "
+            "VALUES ($1::uuid, $2, $3::uuid) RETURNING id",
+            pareto_nbd::kDefaultBusinessId, "legacy-" + job_id, job_id);
+        db->execSqlSync(
+            "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, "
+            "clv_point, clv_lower, clv_upper, model_params, data_quality) "
+            "VALUES ($1::uuid, $2::uuid, 1, 0.5, 1, 1, 1, '{}'::jsonb, $3)",
+            job_id, cust[0]["id"].as<std::string>(), quality);
+    };
+    const std::string legacy_ok = insert("done", "");
+    add_row(legacy_ok, "ok");
+    REQUIRE(body_of(legacy_ok)["has_clv"] == true);
+    const std::string legacy_none = insert("done", "");
+    add_row(legacy_none, "insufficient_history");
+    REQUIRE(body_of(legacy_none)["has_clv"] == false);
+}

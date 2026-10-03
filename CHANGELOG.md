@@ -9,6 +9,30 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app hardening (Task 4): CLV semantics end to end
+- **Non-positive spend (audit I3, worker side).** A repeat customer (`x > 0`) whose mean spend `m_bar` is
+  `<= 0` (refund-heavy, e.g. 50, -80, 10) is now `data_quality = 'clv_unavailable'` with `0.0` CLV
+  placeholders (point, lower, upper), instead of a negative CLV flagged `ok`. `insufficient_history` and
+  `forecast_unavailable` still win when they apply. The Gamma-Gamma fit still excludes `m_bar <= 0` customers.
+- **Job-level `has_clv` (audit I6).** New idempotent column `jobs.has_clv BOOLEAN`, set by the worker in the
+  same transaction as the `done` flip (true only when the upload had an amount column AND Gamma-Gamma was
+  fitted), so a rolled-back or reaped job never reports it. `GET /jobs/{id}` gains `has_clv`
+  (`true`/`false` once done, `null` while queued/running/failed). Legacy done rows (`has_clv` NULL) are
+  reported as "at least one row is `ok`", which is what the frontend used to infer.
+- **Summary shape for jobs without CLV.** `GET /jobs/{id}/summary` gains `has_clv`. When it is `false`:
+  `total_clv` is `null` (was `0`) and `histograms.clv_point` is `null` (was a histogram of zeros). Rows keep
+  `clv_* = 0.0` and their quality; every other field is unchanged. When `has_clv` is `true` the response has
+  exactly the previous field names and types plus `has_clv`.
+- **Summary statistics (audit M7).** Mean P(alive), total expected purchases and their histograms now use
+  every row except `forecast_unavailable` (previously `clv_unavailable` rows were also dropped, although
+  their forecast is real). Total CLV and the CLV histogram still count `ok` rows only.
+- **Frontend.** The tile is "Total CLV (repeat customers)". Two captions say what each statistic leaves out
+  (forecast statistics: customers whose forecast could not be computed; CLV total: one-time buyers, repeat
+  customers without a usable spend estimate, customers without a forecast). When `has_clv` is false the
+  Total CLV tile, CLV histogram, CLV column and CLV range column are hidden and one line explains "No spend
+  data in this upload, so no lifetime-value figures." The old "N customers have limited data" caption is
+  replaced by the two per-statistic captions.
+
 ### 2026-10-03 — C++ SaaS app hardening (Task 3): API paging, streamed export, network exposure, request guards
 - **Bounded paging (audit I5).** `GET /jobs/{id}/results` clamps `page_size` to 1-500 and `page` to a
   bound where the offset still fits int64; the offset is computed in int64 and bound as `bigint`, and the

@@ -4,8 +4,31 @@
 
   let { summary }: { summary: JobSummary } = $props();
 
-  const hasClv = $derived((summary.quality_counts.ok ?? 0) > 0);
-  const limited = $derived(summary.n_customers - (summary.quality_counts.ok ?? 0));
+  const counts = $derived(summary.quality_counts);
+  const noForecast = $derived(counts.forecast_unavailable ?? 0);
+  const noSpendEstimate = $derived(counts.clv_unavailable ?? 0);
+  const oneTime = $derived(counts.insufficient_history ?? 0);
+  const clvCovered = $derived(counts.ok ?? 0);
+
+  const plural = (n: number, one: string, many: string) => `${formatInt(n)} ${n === 1 ? one : many}`;
+
+  // Each statistic states what IS left out of it (audit M7): the forecast statistics keep every
+  // customer except those with no forecast, while the CLV total keeps only repeat customers
+  // with a usable spend estimate.
+  const forecastCaption = $derived(
+    noForecast > 0
+      ? `Mean P(alive) and expected purchases exclude ${plural(noForecast, 'customer', 'customers')} whose forecast could not be computed.`
+      : ''
+  );
+  const clvCaption = $derived.by(() => {
+    if (!summary.has_clv || summary.n_customers - clvCovered <= 0) return '';
+    const left: string[] = [];
+    if (oneTime > 0) left.push(plural(oneTime, 'one-time buyer', 'one-time buyers'));
+    if (noSpendEstimate > 0)
+      left.push(plural(noSpendEstimate, 'repeat customer', 'repeat customers') + ' without a usable spend estimate');
+    if (noForecast > 0) left.push(`${formatInt(noForecast)} without a forecast`);
+    return `Total CLV covers ${formatInt(clvCovered)} of ${formatInt(summary.n_customers)} customers; left out: ${left.join(', ')}.`;
+  });
 </script>
 
 <div class="tiles">
@@ -14,15 +37,17 @@
     <span class="k">Expected purchases (total)</span><span class="v">{formatNum(summary.total_expected_purchases)}</span>
   </div>
   <div class="tile"><span class="k">Mean P(alive)</span><span class="v">{formatPct(summary.mean_p_alive)}</span></div>
-  {#if hasClv}
-    <div class="tile"><span class="k">Total CLV</span><span class="v">{formatMoney(summary.total_clv)}</span></div>
+  {#if summary.has_clv && summary.total_clv !== null}
+    <div class="tile">
+      <span class="k">Total CLV (repeat customers)</span><span class="v">{formatMoney(summary.total_clv)}</span>
+    </div>
   {/if}
 </div>
-{#if limited > 0}
-  <p class="note">
-    {formatInt(limited)} customers have limited data and are excluded from the statistics above that they cannot support.
-  </p>
+{#if !summary.has_clv}
+  <p class="note">No spend data in this upload, so no lifetime-value figures.</p>
 {/if}
+{#if forecastCaption}<p class="note">{forecastCaption}</p>{/if}
+{#if clvCaption}<p class="note">{clvCaption}</p>{/if}
 
 <style>
   .tiles {

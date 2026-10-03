@@ -63,6 +63,7 @@ describe('job page', () => {
     interval_method: null,
     interval_note: null,
     source_job_id: null,
+    has_clv: null,
     ...over
   });
 
