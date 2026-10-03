@@ -26,6 +26,7 @@
   },
   "dependencies": {
     "cross-env": "^7.0.3",
-    "echarts": "^5.5.0"
+    "echarts": "^5.5.0",
+    "undici": "^7.30.0"
   }
 }

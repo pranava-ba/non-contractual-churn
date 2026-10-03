@@ -54,18 +54,26 @@ uint16_t ApiListenPortFromEnv() {
 }
 
 size_t MaxConcurrentUploadsFromEnv(std::ostream& warn) {
+    return MaxConcurrentUploadsFromEnv(kDefaultMaxConcurrentUploads, warn);
+}
+
+size_t MaxConcurrentUploadsFromEnv(size_t default_value, std::ostream& warn) {
     const char* env = std::getenv("PARETO_MAX_CONCURRENT_UPLOADS");
-    if (env == nullptr || *env == '\0') return kDefaultMaxConcurrentUploads;
+    if (env == nullptr || *env == '\0') return default_value;
     const std::string_view s(env);
     size_t value = 0;
     auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
     if (ec != std::errc() || ptr != s.data() + s.size() || value == 0) {
         warn << "api_server: warning: PARETO_MAX_CONCURRENT_UPLOADS='" << s
-             << "' is not a positive integer; using the default of "
-             << kDefaultMaxConcurrentUploads << "\n";
-        return kDefaultMaxConcurrentUploads;
+             << "' is not a positive integer; using the default of " << default_value << "\n";
+        return default_value;
     }
     return value;
+}
+
+size_t DefaultMaxConcurrentUploads(size_t io_threads) {
+    const size_t spare = io_threads > 1 ? io_threads - 1 : 1;
+    return (std::min)(spare, kDefaultMaxConcurrentUploads);
 }
 
 namespace {

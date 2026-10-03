@@ -1,3 +1,5 @@
+import { Agent } from 'undici';
+
 // Headers that describe the browser<->frontend hop, not the frontend<->API hop.
 const DROP_REQUEST = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'content-length']);
 // fetch() has already decoded the upstream body, so these would now be wrong.
@@ -25,12 +27,27 @@ function isSameOrigin(request: Request): boolean {
   return true;
 }
 
+// A dispatcher used for one request only. `close` is optional so tests can pass a stub.
+export interface PrivateDispatcher {
+  close?: () => Promise<void> | void;
+}
+
+// The API closes every CSV export connection after the body but answers 'connection:
+// keep-alive' (with 'close', fetch would accept a cut-short export as complete). On the shared
+// pool that socket could be handed to the next request just before the close arrives, failing
+// that request. So each export gets its own single-connection undici Agent: a fresh connection
+// that no other request ever uses. (Node's fetch accepts an undici dispatcher in its init.)
+export const newExportDispatcher = (): PrivateDispatcher => new Agent({ connections: 1 });
+
+const isExportPath = (apiPath: string) => apiPath.endsWith('/export.csv');
+
 export async function proxyRequest(
   request: Request,
   apiPath: string,
   search: string,
   base: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  makeExportDispatcher: () => PrivateDispatcher = newExportDispatcher
 ): Promise<Response> {
   const headers = new Headers();
   request.headers.forEach((value, key) => {
@@ -42,17 +59,23 @@ export async function proxyRequest(
   else headers.delete(CLIENT_HEADER);
 
   const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
-  const init: RequestInit & { duplex?: 'half' } = {
+  const init: RequestInit & { duplex?: 'half'; dispatcher?: PrivateDispatcher } = {
     method: request.method,
     headers,
     body: hasBody ? request.body : undefined,
     duplex: 'half' // required by Node's fetch when streaming a request body
+  };
+  const dispatcher = isExportPath(apiPath) ? makeExportDispatcher() : undefined;
+  if (dispatcher) init.dispatcher = dispatcher;
+  const release = () => {
+    void Promise.resolve(dispatcher?.close?.()).catch(() => {});
   };
 
   let upstream: Response;
   try {
     upstream = await fetchFn(base + apiPath + search, init);
   } catch {
+    release();
     return new Response(JSON.stringify({ error: 'API unreachable' }), {
       status: 502,
       headers: { 'content-type': 'application/json' }
@@ -63,5 +86,11 @@ export async function proxyRequest(
   upstream.headers.forEach((value, key) => {
     if (!DROP_RESPONSE.has(key.toLowerCase())) out.set(key, value);
   });
-  return new Response(upstream.body, { status: upstream.status, headers: out });
+  // A private dispatcher is closed once its body has been fully passed on (the API closes the
+  // socket anyway; this just releases the Agent). Errors still propagate through pipeThrough.
+  const body =
+    dispatcher && upstream.body
+      ? upstream.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({ flush: release }))
+      : upstream.body;
+  return new Response(body, { status: upstream.status, headers: out });
 }

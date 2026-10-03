@@ -31,6 +31,8 @@ const job = (id: string, over = {}) => ({
   interval_note: null,
   source_job_id: null,
   has_clv: null,
+  n_customers: 3,
+  can_refit: true,
   ...over
 });
 

@@ -9,6 +9,9 @@
   const noSpendEstimate = $derived(counts.clv_unavailable ?? 0);
   const oneTime = $derived(counts.insufficient_history ?? 0);
   const clvCovered = $derived(counts.ok ?? 0);
+  // CLV figures exist only when the job has them AND at least one customer is covered: a
+  // Gamma-Gamma fit whose repeat customers are all clv_unavailable would otherwise show "$0.00".
+  const showClv = $derived(summary.has_clv && summary.total_clv !== null && clvCovered > 0);
 
   const plural = (n: number, one: string, many: string) => `${formatInt(n)} ${n === 1 ? one : many}`;
 
@@ -21,7 +24,7 @@
       : ''
   );
   const clvCaption = $derived.by(() => {
-    if (!summary.has_clv || summary.n_customers - clvCovered <= 0) return '';
+    if (!showClv || summary.n_customers - clvCovered <= 0) return '';
     const left: string[] = [];
     if (oneTime > 0) left.push(plural(oneTime, 'one-time buyer', 'one-time buyers'));
     if (noSpendEstimate > 0)
@@ -37,7 +40,7 @@
     <span class="k">Expected purchases (total)</span><span class="v">{formatNum(summary.total_expected_purchases)}</span>
   </div>
   <div class="tile"><span class="k">Mean P(alive)</span><span class="v">{formatPct(summary.mean_p_alive)}</span></div>
-  {#if summary.has_clv && summary.total_clv !== null}
+  {#if showClv && summary.total_clv !== null}
     <div class="tile">
       <span class="k">Total CLV (repeat customers)</span><span class="v">{formatMoney(summary.total_clv)}</span>
     </div>
@@ -45,6 +48,8 @@
 </div>
 {#if !summary.has_clv}
   <p class="note">No spend data in this upload, so no lifetime-value figures.</p>
+{:else if !showClv}
+  <p class="note">No customer has a usable spend estimate, so no lifetime-value figures.</p>
 {/if}
 {#if forecastCaption}<p class="note">{forecastCaption}</p>{/if}
 {#if clvCaption}<p class="note">{clvCaption}</p>{/if}

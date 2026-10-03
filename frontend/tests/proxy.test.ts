@@ -64,6 +64,48 @@ describe('proxyRequest', () => {
     await expect(res.text()).rejects.toThrow();
   });
 
+  // The API closes every export connection but says keep-alive (so a cut-short export is
+  // detected). A pooled socket could then be reused for the next request just before the close
+  // lands; a private, non-pooled dispatcher per export keeps that race away from other requests.
+  it('sends an export through a private dispatcher and everything else through the default pool', async () => {
+    const fetchFn = vi.fn(async () => new Response('a,b\n', { status: 200 }));
+    const dispatcher = { close: vi.fn(async () => {}) };
+    const makeDispatcher = vi.fn(() => dispatcher);
+    await proxyRequest(
+      new Request('http://app.test/api/jobs/1/export.csv'),
+      '/jobs/1/export.csv',
+      '',
+      'http://api.test:8080',
+      fetchFn,
+      makeDispatcher
+    );
+    await proxyRequest(
+      new Request('http://app.test/api/jobs/1/results'),
+      '/jobs/1/results',
+      '?page=1',
+      'http://api.test:8080',
+      fetchFn,
+      makeDispatcher
+    );
+    expect(makeDispatcher).toHaveBeenCalledTimes(1);
+    const calls = fetchFn.mock.calls as unknown as [string, RequestInit & { dispatcher?: unknown }][];
+    expect(calls[0][1].dispatcher).toBe(dispatcher);
+    expect(calls[1][1].dispatcher).toBeUndefined();
+  });
+
+  it('builds a real non-pooled undici dispatcher for exports by default', async () => {
+    const fetchFn = vi.fn(async () => new Response('a,b\n', { status: 200 }));
+    await proxyRequest(
+      new Request('http://app.test/api/jobs/1/export.csv'),
+      '/jobs/1/export.csv',
+      '',
+      'http://api.test:8080',
+      fetchFn
+    );
+    const init = (fetchFn.mock.calls[0] as unknown as [string, RequestInit & { dispatcher?: { dispatch?: unknown } }])[1];
+    expect(typeof init.dispatcher?.dispatch).toBe('function');
+  });
+
   it('returns 502 with a JSON error when the API is unreachable', async () => {
     const fetchFn = vi.fn(async () => {
       throw new TypeError('fetch failed');

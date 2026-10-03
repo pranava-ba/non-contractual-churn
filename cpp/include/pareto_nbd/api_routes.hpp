@@ -33,6 +33,12 @@ inline constexpr size_t kDefaultMaxConcurrentUploads = 4;
 // A set but invalid value (junk, 0, negative) also falls back to the default, and a warning
 // naming the bad value is written to `warn` (stderr by default).
 size_t MaxConcurrentUploadsFromEnv(std::ostream& warn = std::cerr);
+// The same with a caller-chosen default (api_server passes DefaultMaxConcurrentUploads(threads)).
+size_t MaxConcurrentUploadsFromEnv(size_t default_value, std::ostream& warn);
+// api_server's default upload cap for `io_threads` event-loop threads: io_threads - 1 (uploads
+// validate on the IO threads, so one always stays free for /healthz and polling), at least 1
+// and at most kDefaultMaxConcurrentUploads.
+size_t DefaultMaxConcurrentUploads(size_t io_threads);
 
 // api_server's log level: PARETO_LOG_LEVEL (trace|debug|info|warn|error, any letter case),
 // default info. Any other value falls back to info and a warning naming it is written to `warn`.

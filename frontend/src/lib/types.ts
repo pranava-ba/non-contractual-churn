@@ -20,6 +20,13 @@ export interface JobInfo {
   source_job_id: string | null;
   /** Whether the CLV figures are real. null until the job is done. */
   has_clv: boolean | null;
+  /** Cohort size from the upload's validation parse; null for jobs created before it was stored. */
+  n_customers: number | null;
+  /**
+   * Whether POST /jobs/{id}/refit would be accepted (done, not already MCMC, small enough for
+   * MCMC, no refit pending). An older API omits it; the UI then offers no refit.
+   */
+  can_refit: boolean;
 }
 
 export interface CustomerRow {

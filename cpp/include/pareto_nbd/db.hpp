@@ -1,5 +1,9 @@
 #pragma once
 #include <drogon/orm/DbClient.h>
+
+#include <chrono>
+#include <iostream>
+#include <ostream>
 #include <string>
 
 namespace pareto_nbd {
@@ -28,6 +32,30 @@ inline constexpr const char* kPendingRefitIndex = "jobs_one_pending_refit";
 // thread count so concurrent request handlers don't all serialize on one connection.
 drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size = 1);
 
+// The schema version this binary's db/schema.sql produces, recorded in the single-row table
+// schema_version once the file has been applied. BUMP IT WHENEVER db/schema.sql CHANGES
+// (test_db.cpp pins the file's content to this number and fails until both are updated).
+inline constexpr int kSchemaVersion = 1;
+
+// The version recorded in schema_version, or 0 when that table or its row does not exist yet
+// (a database set up before versioning, or a brand-new one). Plain SELECTs only: takes no lock
+// that waits behind a running transaction. Throws on a database error.
+int CurrentSchemaVersion(drogon::orm::DbClientPtr db);
+
+// Whether the database is at least at kSchemaVersion. The worker refuses to start otherwise:
+// only api_server applies the schema, so a worker started against an older database (or with an
+// api_server still on the old version) must not run against columns that do not exist yet.
+bool SchemaIsCurrent(drogon::orm::DbClientPtr db);
+
+// Applies db/schema.sql unless the database is already current (CurrentSchemaVersion() >=
+// kSchemaVersion), in which case it runs no DDL at all and returns at once. Applying takes
+// ACCESS EXCLUSIVE locks (every ALTER TABLE does, even "ADD COLUMN IF NOT EXISTS" on an existing
+// column), so doing it on every api_server start would queue every jobs statement (worker
+// heartbeats, claims, the reaper) behind a worker's long result transaction. When it does apply,
+// the transaction sets Postgres' lock_timeout to `lock_timeout` (5 s by default), so a busy
+// table makes it fail fast (rethrown error, nothing applied) instead of blocking everyone, and
+// kSchemaVersion is recorded in the same transaction.
+//
 // Splits schema_sql_path's content on ';' and executes each non-empty statement in order.
 // A hand-rolled splitter is adequate for this project's own schema.sql (no stored
 // procedures, no semicolons inside string literals) -- do not generalize it into a real SQL
@@ -37,6 +65,15 @@ drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size
 // Returns once the commit is confirmed. Throws std::runtime_error if schema_sql_path can't be
 // opened (previously a missing file silently applied nothing, which would let api_server boot
 // against an empty database) or the commit fails, and rethrows a failing statement's error.
-void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path);
+void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path,
+                 std::chrono::milliseconds lock_timeout = std::chrono::seconds(5));
+
+// ApplySchema with up to `attempts` tries, waiting first_backoff, then twice that, and so on
+// between them (each failure is written to `log`). Rethrows the last error, prefixed with how
+// many attempts were made, when every try failed. api_server uses 6 tries from 1 s.
+void ApplySchemaWithRetry(drogon::orm::DbClientPtr db, const std::string& schema_sql_path,
+                          int attempts, std::chrono::milliseconds first_backoff,
+                          std::ostream& log = std::cerr,
+                          std::chrono::milliseconds lock_timeout = std::chrono::seconds(5));
 
 }  // namespace pareto_nbd

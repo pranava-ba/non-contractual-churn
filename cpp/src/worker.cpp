@@ -214,6 +214,11 @@ std::string PgQualityArray(const std::vector<ForecastRow>& rows, size_t begin, s
 // One round trip per chunk: upsert the chunk's customers (RETURNING their ids) and insert their
 // forecast_results joined on the external id. $1 business, $2 job, $3 external ids, $4 the shared
 // model_params, $5-$9 the numeric columns, $10 data_quality -- arrays aligned by position.
+// NO-DEADLOCK DEPENDENCY: the upsert row-locks existing customers rows in array order, and the
+// array is in ingest's order (ingest.cpp SortByCustomerThenDate sorts by customer_id, byte-wise
+// ascending), chunked in that order inside one transaction. Two concurrent jobs whose cohorts
+// overlap therefore lock their shared customers in the same order and cannot deadlock. Keep the
+// rows sorted by external customer id if ingest or the chunking ever changes.
 constexpr const char* kWriteChunkSql =
     "WITH up AS ("
     " INSERT INTO customers (business_id, external_customer_id, first_seen_job_id)"
@@ -805,6 +810,17 @@ std::vector<std::thread> StartLanes(const LaneCounts& counts, drogon::orm::DbCli
                                     const std::string& slow_queue_key,
                                     const std::atomic<bool>& stop, const std::string& redis_uri,
                                     int poll_timeout_seconds) {
+    std::vector<std::thread> threads;
+    StartLanesInto(threads, counts, std::move(db), storage, fast_queue_key, slow_queue_key, stop,
+                   redis_uri, poll_timeout_seconds);
+    return threads;
+}
+
+bool StartLanesInto(std::vector<std::thread>& out, const LaneCounts& counts,
+                    drogon::orm::DbClientPtr db, UploadStorage& storage,
+                    const std::string& fast_queue_key, const std::string& slow_queue_key,
+                    const std::atomic<bool>& stop, const std::string& redis_uri,
+                    int poll_timeout_seconds) {
     // Each lane thread blocks in BLPOP, so each owns its own Redis client. Connect them all
     // before starting any thread, so a failure leaves nothing running.
     const int total = counts.fast + counts.slow;
@@ -813,19 +829,19 @@ std::vector<std::thread> StartLanes(const LaneCounts& counts, drogon::orm::DbCli
         auto redis = ConnectRedis(redis_uri);
         if (!redis) {
             LogLine("worker: Redis unreachable at " + RedactRedisUri(redis_uri));
-            return {};
+            return false;
         }
         clients.push_back(redis);
     }
-    std::vector<std::thread> threads;
+    out.reserve(out.size() + static_cast<size_t>(total));  // emplace_back then never reallocates
     for (int i = 0; i < total; ++i) {
         std::string queue = i < counts.fast ? fast_queue_key : slow_queue_key;
-        threads.emplace_back([redis = clients[static_cast<size_t>(i)], db, &storage,
-                              queue = std::move(queue), &stop, poll_timeout_seconds] {
+        out.emplace_back([redis = clients[static_cast<size_t>(i)], db, &storage,
+                          queue = std::move(queue), &stop, poll_timeout_seconds] {
             RunWorkerLoop(redis, db, storage, queue, stop, poll_timeout_seconds);
         });
     }
-    return threads;
+    return true;
 }
 
 }  // namespace pareto_nbd

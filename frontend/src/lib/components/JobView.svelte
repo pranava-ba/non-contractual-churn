@@ -74,7 +74,8 @@
     <h1>Your forecast</h1>
     <p class="fit" data-testid="fit-info">
       Fitted with: <strong>{job.fit_method === 'mcmc' ? 'High-precision (MCMC)' : 'Fast estimator'}</strong>
-      {#if job.fit_method !== 'mcmc'}
+      <!-- can_refit === true only: an API too old to send it gets no button (conservative). -->
+      {#if job.fit_method !== 'mcmc' && job.can_refit === true}
         <button onclick={refit} disabled={refitting}>
           {refitting ? 'Starting…' : 'Refit with high-precision MCMC'}
         </button>

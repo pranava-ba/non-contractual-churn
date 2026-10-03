@@ -1,5 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <cstdint>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
 #include "pareto_nbd/db.hpp"
 #include "scoped_env.hpp"
 
@@ -25,4 +34,152 @@ TEST_CASE("DbConnStringFromEnv defaults to the dev DSN and follows PARETO_DB_CON
         pareto_nbd::test::ScopedEnv env("PARETO_DB_CONN", dsn);
         REQUIRE(pareto_nbd::DbConnStringFromEnv() == dsn);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Final-review fix: ApplySchema runs no DDL when the schema is current, fails fast on a busy
+// table when it does apply, and the worker can check the version before it starts.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+const std::string kSchemaPath = std::string(PROJECT_ROOT_DIR) + "/db/schema.sql";
+
+void SetRecordedVersion(const drogon::orm::DbClientPtr& db, int version) {
+    db->execSqlSync("UPDATE schema_version SET version = $1 WHERE id = 1", version);
+}
+
+// Holds a lock on `jobs` that conflicts with ALTER TABLE (ROW EXCLUSIVE, what any INSERT or
+// UPDATE on jobs takes, e.g. a worker's long result transaction) on its own connection until
+// Release() or destruction. On exit it also puts the recorded version back to current, so a
+// failing REQUIRE never leaves the shared dev database looking out of date.
+class JobsLockHolder {
+public:
+    explicit JobsLockHolder(drogon::orm::DbClientPtr main_db)
+        : main_db_(std::move(main_db)),
+          holder_db_(pareto_nbd::ConnectDb(pareto_nbd::kTestConnString)) {
+        REQUIRE(holder_db_);
+        trans_ = holder_db_->newTransaction();
+        trans_->execSqlSync("LOCK TABLE jobs IN ROW EXCLUSIVE MODE");
+    }
+    void Release() {
+        if (trans_) {
+            trans_->rollback();
+            trans_.reset();
+        }
+    }
+    ~JobsLockHolder() {
+        Release();
+        try {
+            pareto_nbd::ApplySchema(main_db_, kSchemaPath);
+        } catch (...) {
+        }
+    }
+
+private:
+    drogon::orm::DbClientPtr main_db_;
+    drogon::orm::DbClientPtr holder_db_;
+    std::shared_ptr<drogon::orm::Transaction> trans_;
+};
+
+// FNV-1a over the file with CRs removed (the checkout may use CRLF or LF).
+uint64_t SchemaFileHash() {
+    std::ifstream f(kSchemaPath, std::ios::binary);
+    REQUIRE(f);
+    std::stringstream buf;
+    buf << f.rdbuf();
+    uint64_t h = 1469598103934665603ULL;
+    for (char c : buf.str()) {
+        if (c == '\r') continue;
+        h ^= static_cast<unsigned char>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+}  // namespace
+
+TEST_CASE("db/schema.sql is pinned to kSchemaVersion", "[db][schema]") {
+    // When this fails you changed db/schema.sql: bump kSchemaVersion in db.hpp (so existing
+    // databases get the change applied) and then update both numbers below.
+    constexpr int kPinnedVersion = 1;
+    constexpr uint64_t kPinnedHash = 14824777654727010851ULL;
+    INFO("schema.sql FNV-1a (CR-stripped): " << SchemaFileHash() << "ULL");
+    REQUIRE(pareto_nbd::kSchemaVersion == kPinnedVersion);
+    REQUIRE(SchemaFileHash() == kPinnedHash);
+}
+
+TEST_CASE("ApplySchema records the version and skips all DDL when the schema is current",
+          "[db][schema]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
+    REQUIRE(pareto_nbd::SchemaIsCurrent(db));
+
+    // A conflicting lock on jobs is held (as a worker writing results would): a current schema
+    // must not even try an ALTER, so ApplySchema returns at once instead of waiting.
+    JobsLockHolder lock(db);
+    auto done = std::async(std::launch::async, [&] { pareto_nbd::ApplySchema(db, kSchemaPath); });
+    const bool returned = done.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    lock.Release();  // lets a (wrongly) blocked ApplySchema finish before `done` is destroyed
+    REQUIRE(returned);
+    done.get();
+}
+
+TEST_CASE("ApplySchema applies an out-of-date schema and records the current version",
+          "[db][schema]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+
+    SetRecordedVersion(db, 0);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == 0);
+    REQUIRE_FALSE(pareto_nbd::SchemaIsCurrent(db));
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
+    REQUIRE(pareto_nbd::SchemaIsCurrent(db));
+
+    // A newer version (recorded by a newer api_server) is left alone, and counts as current.
+    SetRecordedVersion(db, pareto_nbd::kSchemaVersion + 5);
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion + 5);
+    REQUIRE(pareto_nbd::SchemaIsCurrent(db));
+    SetRecordedVersion(db, pareto_nbd::kSchemaVersion);
+}
+
+TEST_CASE("ApplySchema on a busy jobs table gives up after its lock timeout", "[db][schema]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    SetRecordedVersion(db, 0);
+
+    JobsLockHolder lock(db);  // also restores the version when the test ends
+    const auto t0 = std::chrono::steady_clock::now();
+    auto attempt = std::async(std::launch::async, [&] {
+        pareto_nbd::ApplySchema(db, kSchemaPath, std::chrono::milliseconds(500));
+    });
+    const bool finished = attempt.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    if (!finished) lock.Release();  // let a hung apply finish before `attempt` is destroyed
+    REQUIRE(finished);
+    REQUIRE_THROWS(attempt.get());
+    REQUIRE(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10));
+    // Nothing was applied: the version is still the old one.
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == 0);
+
+    // The retry helper makes a bounded number of attempts, logs each failure and says so.
+    std::ostringstream log;
+    try {
+        pareto_nbd::ApplySchemaWithRetry(db, kSchemaPath, 2, std::chrono::milliseconds(50), log,
+                                         std::chrono::milliseconds(300));
+        FAIL("ApplySchemaWithRetry did not throw");
+    } catch (const std::runtime_error& e) {
+        REQUIRE(std::string(e.what()).find("after 2 attempt(s)") != std::string::npos);
+    }
+    REQUIRE(log.str().find("attempt 1 of 2 failed") != std::string::npos);
+
+    // Once the lock is gone, the retry helper succeeds.
+    lock.Release();
+    pareto_nbd::ApplySchemaWithRetry(db, kSchemaPath, 2, std::chrono::milliseconds(50), log);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
 }

@@ -1215,6 +1215,21 @@ TEST_CASE("schema dedupe keeps a running pending refit over an older queued one"
     std::string src = InsertBareJob(db, cleanup, "done");
     // Recreate the pre-index state (duplicates the old check-then-insert race could leave):
     // drop the index, add an older queued and a newer running refit, then re-apply the schema.
+    // ApplySchema only applies an out-of-date schema, so the recorded version is reset first (an
+    // old database) -- and the guard re-applies on exit, so a failing REQUIRE can never leave
+    // the shared database without the index while it claims to be current.
+    struct ReapplyOnExit {
+        drogon::orm::DbClientPtr db;
+        std::string schema;
+        ~ReapplyOnExit() {
+            try {
+                db->execSqlSync("UPDATE schema_version SET version = 0 WHERE id = 1");
+                pareto_nbd::ApplySchema(db, schema);
+            } catch (...) {
+            }
+        }
+    } reapply{db, schema};
+    db->execSqlSync("UPDATE schema_version SET version = 0 WHERE id = 1");
     db->execSqlSync(std::string("DROP INDEX IF EXISTS ") + pareto_nbd::kPendingRefitIndex);
     auto refit = [&](const std::string& status, int age_seconds) {
         return db->execSqlSync(

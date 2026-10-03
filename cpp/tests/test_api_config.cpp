@@ -85,6 +85,32 @@ TEST_CASE("the upload concurrency cap defaults to 4 and follows the environment"
     }
 }
 
+TEST_CASE("the default upload cap leaves an IO thread free and is at most 4", "[api][config][m3]") {
+    REQUIRE(pareto_nbd::DefaultMaxConcurrentUploads(0) == 1);
+    REQUIRE(pareto_nbd::DefaultMaxConcurrentUploads(1) == 1);
+    REQUIRE(pareto_nbd::DefaultMaxConcurrentUploads(2) == 1);
+    REQUIRE(pareto_nbd::DefaultMaxConcurrentUploads(3) == 2);
+    REQUIRE(pareto_nbd::DefaultMaxConcurrentUploads(5) == 4);
+    REQUIRE(pareto_nbd::DefaultMaxConcurrentUploads(8) == 4);
+    // The derived default is what an unset or invalid env value falls back to.
+    {
+        ScopedEnv cap("PARETO_MAX_CONCURRENT_UPLOADS", std::nullopt);
+        std::ostringstream warn;
+        REQUIRE(pareto_nbd::MaxConcurrentUploadsFromEnv(2, warn) == 2);
+    }
+    {
+        ScopedEnv cap("PARETO_MAX_CONCURRENT_UPLOADS", "junk");
+        std::ostringstream warn;
+        REQUIRE(pareto_nbd::MaxConcurrentUploadsFromEnv(3, warn) == 3);
+        REQUIRE(warn.str().find("default of 3") != std::string::npos);
+    }
+    {
+        ScopedEnv cap("PARETO_MAX_CONCURRENT_UPLOADS", "7");
+        std::ostringstream warn;
+        REQUIRE(pareto_nbd::MaxConcurrentUploadsFromEnv(2, warn) == 7);
+    }
+}
+
 TEST_CASE("PARETO_LOG_LEVEL selects api_server's log level, default info", "[api][config][6b]") {
     using L = trantor::Logger;
     REQUIRE(pareto_nbd::ParseLogLevel("trace") == L::kTrace);

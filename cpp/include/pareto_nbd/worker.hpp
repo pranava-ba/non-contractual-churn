@@ -176,6 +176,16 @@ std::vector<std::thread> StartLanes(const LaneCounts& counts, drogon::orm::DbCli
                                     const std::atomic<bool>& stop,
                                     const std::string& redis_uri = kTestRedisUri,
                                     int poll_timeout_seconds = 5);
+// The same, but each thread is appended to the caller-owned `out` as soon as it starts, and the
+// result is whether all lanes started (false: a Redis connection failed, nothing started). If
+// starting a thread throws (std::system_error), the exception propagates and `out` holds the
+// threads already running, so the caller can set `stop` and join them instead of letting a
+// joinable std::thread be destroyed (std::terminate).
+bool StartLanesInto(std::vector<std::thread>& out, const LaneCounts& counts,
+                    drogon::orm::DbClientPtr db, UploadStorage& storage,
+                    const std::string& fast_queue_key, const std::string& slow_queue_key,
+                    const std::atomic<bool>& stop, const std::string& redis_uri,
+                    int poll_timeout_seconds = 5);
 
 // One customer's computed forecast_results values (row i belongs to cohort.customer_id[i]).
 struct ForecastRow {

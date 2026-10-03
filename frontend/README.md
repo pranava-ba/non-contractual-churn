@@ -8,7 +8,7 @@ explore the cohort dashboard and per-customer table, export the forecasts.
 From the repo root, start the backing services and API:
 
     docker compose up -d                       # Postgres + Redis
-    cpp/build/api_server                       # Drogon API on :8080
+    cpp/build/api_server                       # Drogon API on :8080 (start it first: it applies the schema)
     cpp/build/worker                           # job worker (run from the same directory as api_server —
                                                #  both read uploads from ./data/uploads)
 
@@ -25,19 +25,59 @@ request is same-origin when the browser's `Sec-Fetch-Site` says `same-origin` or
 that header is absent (older browsers, curl) is the `Origin` header compared with the request's
 own origin instead.
 
+### Schema and upgrades
+
+Only `api_server` applies `db/schema.sql`, at startup, and only when the database's
+`schema_version` is older than the binary's (a routine restart runs no DDL). If a table is busy (a 5 s lock
+timeout per attempt) it retries 6 times over about a minute and then exits with a message. The worker never applies the schema: it
+refuses to start ("schema is out of date ... start api_server first") until the database is at its
+version. **Upgrade order:** stop all old workers, start the new `api_server`, then start the new
+workers.
+
+### Settings shared by both binaries
+
+- `PARETO_DB_CONN`: libpq connection string (default: the dev compose DSN). Its host may be a
+  host name.
+- `PARETO_REDIS_URI`: `redis://[[user]:password@]host[:port]` (default `redis://127.0.0.1:6379`).
+  The host must be an IP literal (IPv6 in brackets, `redis://[::1]:6379`): Redis host names are
+  not resolved. The port must be in 1-65535, and the password percent-encoded (`@` as `%40`, `:`
+  as `%3A`, `%` as `%25`). An invalid URI (including a host name such as `localhost`) is reported
+  on stderr and the binary exits 1. Logged URIs never show the password.
+- `PARETO_UPLOAD_DIR` (default `./data/uploads`, resolved to an absolute path and created if
+  missing): where uploads are stored. **Both binaries must resolve it to the same directory**: the
+  API writes the CSV, the worker reads it. Each binary exits 1 if it is not a writable directory.
+
 ### API server settings (`api_server`)
 
 - `PARETO_API_HOST` (default `127.0.0.1`) / `PARETO_API_PORT` (default `8080`): the listen address.
   The host must be an IP literal (`127.0.0.1`, `0.0.0.0`, `::1`): host names are not resolved.
-- `PARETO_MAX_CONCURRENT_UPLOADS` (default 4): uploads validated at once (429 beyond). A value
-  that is not a positive integer falls back to 4 and is reported on stderr.
-- `PARETO_DB_CONN`, `PARETO_REDIS_URI` (both binaries): the Redis URI is
-  `redis://[[user]:password@]host[:port]` with an IP host (IPv6 in brackets, `redis://[::1]:6379`),
-  a port in 1-65535 and a percent-encoded password (`@` as `%40`, `:` as `%3A`, `%` as `%25`).
-  An invalid URI (including a host name such as `localhost` instead of an IP) is reported on
-  stderr and the binary exits 1; logged URIs never show the password.
-- `PARETO_LOG_LEVEL` (`api_server`, default `info`): `trace`, `debug`, `info`, `warn` or `error`
-  in any letter case. Any other value is reported on stderr and `info` is used.
+- `PARETO_MAX_CONCURRENT_UPLOADS`: uploads validated at once (429 beyond). Default: IO threads - 1,
+  at least 1 and at most 4, so one IO thread always stays free for `/healthz` and polling. A value
+  that is not a positive integer falls back to that default and is reported on stderr.
+- `PARETO_LOG_LEVEL` (`api_server` only, default `info`): `trace`, `debug`, `info`, `warn` or
+  `error` in any letter case. Any other value is reported on stderr and `info` is used.
+- `PARETO_NBD_SCHEMA_PATH`: where `db/schema.sql` is, for a binary deployed away from the source
+  tree.
+
+### Worker settings (`worker`)
+
+- `PARETO_FAST_WORKERS` (default 2) / `PARETO_SLOW_WORKERS` (default 1): lane threads, each clamped
+  to 1-16. The slow lane (MCMC fits, refits, mid-sized auto uploads) cannot be disabled.
+- `PARETO_HEARTBEAT_S` (default 30, 1-3600): how often a running job's heartbeat is refreshed.
+- `PARETO_JOB_LEASE_S` (default 120, 1-86400): a running job with no heartbeat for this long is
+  failed by the reaper. Keep it at least 3x the heartbeat (a warning is logged otherwise).
+- `PARETO_REQUEUE_AFTER_S` (default 180, 1-86400): how long a queued job may be missing from both
+  Redis queues before the reaper re-pushes it.
+- `PARETO_MCMC_TIMEOUT_S` (default 600, capped at 86400): wall-clock limit of one MCMC fit. On
+  timeout the job falls back to the fast estimator, with a note.
+- `PARETO_PYTHON` (default `python`) / `PARETO_MCMC_CLI` (default `<repo>/src/mcmc_cli.py`): the
+  interpreter and script the MCMC fit runs.
+- `PARETO_LOG_LEVEL` does not apply to the worker.
+
+### Building on Linux
+
+`ingest` uses the C++20 `<chrono>` calendar types (`year_month_day`), so it needs GCC >= 11 or
+libc++ >= 17 (MSVC 2022 works).
 
 ### CSV export (`GET /jobs/{id}/export.csv`)
 

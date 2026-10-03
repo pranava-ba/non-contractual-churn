@@ -64,6 +64,8 @@ describe('job page', () => {
     interval_note: null,
     source_job_id: null,
     has_clv: null,
+    n_customers: 3,
+    can_refit: true,
     ...over
   });
 
@@ -81,6 +83,31 @@ describe('job page', () => {
     render(Page);
     expect(await screen.findByText(/high-precision \(mcmc\)/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /high-precision/i })).toBeNull();
+  });
+
+  // M1 UI half: the API's can_refit (done, not MCMC, small enough for MCMC, no refit pending)
+  // decides; a job too large for MCMC or with a refit pending gets no button.
+  it('hides the refit button when the API says the job cannot be refit', async () => {
+    getJob.mockResolvedValue(done({ can_refit: false, n_customers: 50000 }));
+    render(Page);
+    expect(await screen.findByText(/fast estimator/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /high-precision/i })).toBeNull();
+  });
+
+  it('hides the refit button for a legacy API reply without can_refit', async () => {
+    const legacy: Record<string, unknown> = done();
+    delete legacy.can_refit;
+    delete legacy.n_customers;
+    getJob.mockResolvedValue(legacy);
+    render(Page);
+    expect(await screen.findByText(/fast estimator/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /high-precision/i })).toBeNull();
+  });
+
+  it('shows the refit button when can_refit is true', async () => {
+    getJob.mockResolvedValue(done({ can_refit: true }));
+    render(Page);
+    expect(await screen.findByRole('button', { name: /high-precision/i })).toBeInTheDocument();
   });
 
   it('shows the fallback note when the refit could not run', async () => {

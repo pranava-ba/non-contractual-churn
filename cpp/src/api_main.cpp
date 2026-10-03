@@ -1,6 +1,7 @@
 #include <drogon/drogon.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
@@ -88,19 +89,31 @@ int main() {
         return 1;
     }
 
-    // Apply the (idempotent) schema once at startup so a fresh `docker compose up -d` works
-    // without the test suite having been run first -- previously only the test binary ever
-    // called ApplySchema, so every POST /uploads 500'd against a brand-new database.
+    // Apply the schema at startup so a fresh `docker compose up -d` works without the test
+    // suite having been run first. api_server is the ONLY process that applies it (the worker
+    // only checks the version). ApplySchema runs no DDL when schema_version is already current;
+    // when it must apply and a table is busy (e.g. a worker's long result transaction), each
+    // attempt gives up after a 5 s lock timeout instead of blocking every jobs statement, and is
+    // retried up to 6 times with backoff (1, 2, 4, 8, 16 s).
     const std::string schema_path = SchemaPath();
     try {
-        pareto_nbd::ApplySchema(db, schema_path);
+        pareto_nbd::ApplySchemaWithRetry(db, schema_path, 6, std::chrono::seconds(1), std::cerr);
     } catch (const std::exception& e) {
         std::cerr << "api_server: failed to apply schema from '" << schema_path
-                  << "': " << e.what() << "\n";
+                  << "': " << e.what()
+                  << " -- a long-running transaction may be holding the tables (e.g. a worker "
+                     "writing a large job); retry when it has finished, or stop the workers "
+                     "for the upgrade\n";
         return 1;
     }
 
-    pareto_nbd::RegisterApiRoutes(storage, db, redis);
+    // Uploads validate on the IO threads: leave at least one thread free for everything else
+    // (/healthz, polling), and never more than kDefaultMaxConcurrentUploads by default.
+    auto upload_limiter = std::make_shared<pareto_nbd::ConcurrencyLimiter>(
+        pareto_nbd::MaxConcurrentUploadsFromEnv(pareto_nbd::DefaultMaxConcurrentUploads(threads),
+                                                std::cerr));
+    pareto_nbd::RegisterApiRoutes(storage, db, redis, pareto_nbd::kJobQueueKey,
+                                   pareto_nbd::kSlowJobQueueKey, upload_limiter);
 
     drogon::app().setClientMaxBodySize(kMaxUploadBytes);
     drogon::app().setThreadNum(threads);

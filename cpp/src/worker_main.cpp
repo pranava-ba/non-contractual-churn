@@ -41,6 +41,23 @@ int main() {
         pareto_nbd::LogLine("worker: Postgres/Redis unreachable, exiting");
         return 1;
     }
+    // Only api_server applies db/schema.sql. A worker that ran against an older schema would
+    // write to columns that do not exist yet (or, mixed with old workers, resurrect jobs), so it
+    // refuses to start until api_server has brought the schema up to this binary's version.
+    try {
+        if (!pareto_nbd::SchemaIsCurrent(db)) {
+            pareto_nbd::LogLine("worker: schema is out of date (database version " +
+                                std::to_string(pareto_nbd::CurrentSchemaVersion(db)) +
+                                ", this worker needs " +
+                                std::to_string(pareto_nbd::kSchemaVersion) +
+                                "): start api_server first");
+            return 1;
+        }
+    } catch (const std::exception& e) {
+        pareto_nbd::LogLine(std::string("worker: could not check the schema version: ") +
+                            e.what());
+        return 1;
+    }
 
     std::atomic<bool> stop{false};  // never set: the process runs until killed
     // Reaper: one sweep straight away (jobs a previous worker process left 'running' when it
@@ -63,15 +80,29 @@ int main() {
     reaper_cfg.fast_queue_key = pareto_nbd::kJobQueueKey;
     reaper_cfg.slow_queue_key = pareto_nbd::kSlowJobQueueKey;
     const int reaper_interval_s = reaper_cfg.interval_seconds;
-    std::thread reaper([&] { pareto_nbd::RunReaperLoop(db, reaper_cfg, stop); });
-
-    auto threads = pareto_nbd::StartLanes(lanes, db, storage, pareto_nbd::kJobQueueKey,
-                                          pareto_nbd::kSlowJobQueueKey, stop,
-                                          pareto_nbd::RedisUriFromEnv());
-    if (threads.empty()) {
-        pareto_nbd::LogLine("worker: Postgres/Redis unreachable, exiting");
+    std::thread reaper;
+    std::vector<std::thread> threads;
+    // Stops and joins whatever started, so no joinable std::thread is ever destroyed (which
+    // would call std::terminate).
+    auto stop_and_join = [&] {
         stop = true;
-        reaper.join();
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+        if (reaper.joinable()) reaper.join();
+    };
+    try {
+        reaper = std::thread([&] { pareto_nbd::RunReaperLoop(db, reaper_cfg, stop); });
+        if (!pareto_nbd::StartLanesInto(threads, lanes, db, storage, pareto_nbd::kJobQueueKey,
+                                        pareto_nbd::kSlowJobQueueKey, stop,
+                                        pareto_nbd::RedisUriFromEnv())) {
+            pareto_nbd::LogLine("worker: Postgres/Redis unreachable, exiting");
+            stop_and_join();
+            return 1;
+        }
+    } catch (const std::exception& e) {
+        pareto_nbd::LogLine(std::string("worker: could not start its threads: ") + e.what());
+        stop_and_join();
         return 1;
     }
     pareto_nbd::LogLine("worker: " + std::to_string(lanes.fast) + " fast + " +

@@ -58,6 +58,26 @@ describe('SummaryTiles', () => {
     expect(screen.queryByText(/Total CLV covers/i)).not.toBeInTheDocument();
   });
 
+  // Gamma-Gamma was fitted (has_clv) but every repeat customer is clv_unavailable: no tile
+  // claiming "$0.00", no "covers 0 of N" caption, one explanatory line instead.
+  it('with CLV but no customer covered hides the tile and explains why in one line', () => {
+    render(SummaryTiles, {
+      props: {
+        summary: {
+          ...base,
+          n_customers: 10,
+          total_clv: 0,
+          quality_counts: { insufficient_history: 7, clv_unavailable: 3 }
+        }
+      }
+    });
+    expect(screen.queryByText(/total clv/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/covers 0 of/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByText('No customer has a usable spend estimate, so no lifetime-value figures.')
+    ).toBeInTheDocument();
+  });
+
   it('without CLV hides the tile and explains why in one line', () => {
     render(SummaryTiles, {
       props: {

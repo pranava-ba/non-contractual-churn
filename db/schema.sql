@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS forecast_results (
 -- jobs (the foreign-key check of its customers/forecast_results inserts) before forecast_results,
 -- so this file must also lock jobs first: every statement that touches jobs comes before the
 -- forecast_results ALTER at the end of the file. Taking them the other way round can deadlock
--- against a worker that is writing results while an api_server or worker starts up.
+-- against a worker that is writing results while an api_server starts up (only api_server
+-- applies this file, and only when schema_version is older than the binary, see db.cpp).
 -- NOTE: avoid the semicolon character in comments -- ApplySchema's statement splitter
 -- (db.cpp) naively splits the whole file on that one character.
 
@@ -131,3 +132,13 @@ ALTER TABLE forecast_results ADD COLUMN IF NOT EXISTS data_quality TEXT NOT NULL
 -- would scan the whole table once per deleted customer. Also after every jobs statement (see
 -- LOCK ORDER above).
 CREATE INDEX IF NOT EXISTS forecast_results_customer_id_idx ON forecast_results (customer_id);
+
+-- schema_version holds one row: the version of this file last applied (kSchemaVersion in
+-- db.hpp, bumped whenever this file changes). ApplySchema reads it with a plain SELECT and runs
+-- none of the DDL above when the database is already current, so a routine api_server start
+-- takes no ACCESS EXCLUSIVE lock. It writes the row itself, in the same transaction as the rest
+-- of this file. The worker refuses to start while the recorded version is older than its own.
+CREATE TABLE IF NOT EXISTS schema_version (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    version  INTEGER NOT NULL
+);

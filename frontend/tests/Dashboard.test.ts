@@ -77,6 +77,18 @@ describe('Dashboard', () => {
     expect(screen.queryByRole('columnheader', { name: /^clv$/i })).not.toBeInTheDocument();
   });
 
+  it('hides the CLV chart when no customer has a usable CLV (has_clv but ok = 0)', async () => {
+    getSummary.mockResolvedValue({
+      ...summary,
+      quality_counts: { clv_unavailable: 3 },
+      total_clv: 0
+    });
+    render(Dashboard, { props: { jobId: 'j' } });
+    await screen.findByLabelText('Distribution of P(alive)');
+    expect(screen.queryByLabelText('Distribution of customer lifetime value')).not.toBeInTheDocument();
+    expect(screen.getByText(/no customer has a usable spend estimate/i)).toBeInTheDocument();
+  });
+
   it('shows the CLV chart, tile and column when the job has CLV', async () => {
     getSummary.mockResolvedValue({ ...summary, has_clv_interval: true });
     render(Dashboard, { props: { jobId: 'j' } });

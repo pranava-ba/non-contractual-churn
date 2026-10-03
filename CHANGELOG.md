@@ -9,6 +9,42 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app hardening (final-review fixes)
+- **Schema versioning; no DDL on a routine start.** Every `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes an
+  ACCESS EXCLUSIVE lock even when the column exists, and `api_server` re-applied the whole file on every
+  start. Behind a worker's long result transaction that ALTER waited, every later `jobs` statement
+  (heartbeats, claims, the reaper) queued behind it, and past the 120 s lease the reaper failed live jobs.
+  Now a single-row `schema_version` table records the applied version (`kSchemaVersion` in `db.hpp`, bump
+  it whenever `db/schema.sql` changes, and a test pins the file to it). `ApplySchema` checks it with a plain
+  `SELECT` and runs no DDL when the database is current. When it must apply, it sets `lock_timeout` to 5 s
+  and records the version in the same transaction, and `api_server` retries up to 6 times (1, 2, 4, 8, 16 s
+  backoff) before exiting with a message saying a long transaction is holding the tables.
+- **Only `api_server` applies the schema; the worker checks it.** The worker refuses to start (exit 1,
+  "schema is out of date ... start api_server first") while `schema_version` is older than its own. Earlier
+  entries and a `db/schema.sql` comment said a worker start applied the schema: it never did (both
+  corrected, the CHANGELOG one in the Task 6b entry). **Upgrade order:** stop all old workers, start the new `api_server` (it applies the schema), then
+  start the new workers. A new worker started first simply exits until `api_server` has run.
+- **Refit button follows `can_refit` (audit M1, UI half).** `JobInfo` gains `n_customers` and `can_refit`;
+  the "Refit with high-precision MCMC" button is shown only when the API says `can_refit: true` (an older API
+  that omits it gets no button), so a job too large for MCMC or with a refit pending no longer offers one.
+- **CLV tile needs a covered customer.** The Total CLV tile and the CLV histogram also require
+  `quality_counts.ok > 0`: a Gamma-Gamma-fitted job whose repeat customers are all `clv_unavailable` shows
+  "No customer has a usable spend estimate, so no lifetime-value figures." instead of "$0.00, covers 0 of N".
+- **Upload cap default.** `PARETO_MAX_CONCURRENT_UPLOADS` defaults to IO threads - 1, at least 1 and at
+  most 4, so upload validation can never occupy every IO thread (`/healthz` and polling stay responsive).
+- **Export through the proxy uses its own connection.** Each `/api/jobs/{id}/export.csv` request goes
+  through a private single-connection undici `Agent` (new dependency `undici`), so the export socket the API
+  closes is never handed to another request; the pooled-socket reuse race noted below cannot hit the next
+  request any more. Other requests use the default pool as before.
+- **Worker startup.** Starting the reaper and lane threads is wrapped: a failure stops and joins whatever
+  started and exits 1 (no `std::terminate` on a joinable thread). A comment in `worker.cpp` pins the
+  no-deadlock dependency of the result write on ingest's sorted customer order.
+- **ONNX "Schema error ... already registered" lines (corrected explanation).** The vcpkg `onnx` port
+  registers the ONNX operator schemas statically, and ONNX Runtime registers them again explicitly into the
+  same single registry; the second registration of each is rejected with that message and the first one
+  wins, so behaviour is identical and there is no ODR problem. The fix is an overlay triplet that builds
+  `onnx` with `-DONNX_DISABLE_STATIC_REGISTRATION=ON` and rebuilds `onnxruntime`; deferred as a follow-up.
+
 ### 2026-10-03 — C++ SaaS app hardening (Task 6b review fixes)
 - **Redis host must be an IP literal.** `ParseRedisUri` checks the host with `inet_pton` (IPv6 when
   bracketed, else IPv4) and rejects anything else, e.g. `redis://localhost`, `redis://cache.internal:6379`
@@ -29,9 +65,8 @@ All notable changes to this project are documented here. The format is based on
 - **`PARETO_LOG_LEVEL`** (`trace|debug|info|warn|error`, any case; default `info`) sets `api_server`'s log
   level; an invalid value warns on stderr and uses `info`.
 - **Known build issue (not hidden):** the first ONNX Runtime environment creation prints about 611
-  `Schema error: Trying to register schema ... already registered` lines on stderr, because the vcpkg
-  `onnx` and `onnxruntime` packages both register the ONNX operator schemas. Harmless, tracked as a
-  follow-up (link onnxruntime without the duplicate onnx registration).
+  `Schema error: Trying to register schema ... already registered` lines on stderr. *(Explanation corrected
+  in the final-review fixes below.)*
 
 ### 2026-10-03 — C++ SaaS app hardening (Task 6b): export failure contract, strict Redis URI, proxy origin check, notes
 - **Export failures are visible as failed downloads.** `GET /jobs/{id}/export.csv` used to end an export
@@ -69,7 +104,7 @@ All notable changes to this project are documented here. The format is based on
   least one row is `ok`", and such rows are `ok` with 0 CLV placeholders. A refit creates a new job, which
   records `has_clv`.
 - **Notes on Task 6a changes.** (i) The new `forecast_results(customer_id)` index is built inside
-  `ApplySchema`'s single transaction while `jobs` is locked, so the first `api_server`/`worker` start on a
+  `ApplySchema`'s single transaction while `jobs` is locked, so the first `api_server` start on a
   large existing database blocks the API and workers until the build finishes. (ii) A `p_alive` that comes
   back NaN without throwing is now `forecast_unavailable` instead of being written as a scored NaN row.
   (iii) The requeue-sweep cost statement in the 6a entry below is corrected (four timeouts per job before,

@@ -21,7 +21,10 @@
     }
   });
 
-  const clvHistogram = $derived(summary?.has_clv ? (summary.histograms.clv_point ?? null) : null);
+  // Same rule as SummaryTiles' CLV tile: CLV figures, and at least one customer they cover.
+  const clvHistogram = $derived(
+    summary?.has_clv && (summary.quality_counts.ok ?? 0) > 0 ? (summary.histograms.clv_point ?? null) : null
+  );
   const qualities = $derived(Object.keys(summary?.quality_counts ?? {}) as DataQuality[]);
 </script>
 

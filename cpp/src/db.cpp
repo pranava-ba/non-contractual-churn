@@ -1,6 +1,8 @@
 #include "pareto_nbd/db.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -37,7 +39,45 @@ drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size
     }
 }
 
-void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path) {
+int CurrentSchemaVersion(drogon::orm::DbClientPtr db) {
+    // to_regclass first, so a database without the table is a plain 0, not a failed query.
+    auto exists = db->execSqlSync(
+        "SELECT to_regclass('public.schema_version') IS NOT NULL AS present");
+    if (!exists[0]["present"].as<bool>()) return 0;
+    auto rows = db->execSqlSync("SELECT version FROM schema_version WHERE id = 1");
+    return rows.empty() ? 0 : rows[0]["version"].as<int>();
+}
+
+bool SchemaIsCurrent(drogon::orm::DbClientPtr db) {
+    return CurrentSchemaVersion(db) >= kSchemaVersion;
+}
+
+void ApplySchemaWithRetry(drogon::orm::DbClientPtr db, const std::string& schema_sql_path,
+                          int attempts, std::chrono::milliseconds first_backoff,
+                          std::ostream& log, std::chrono::milliseconds lock_timeout) {
+    std::chrono::milliseconds wait = first_backoff;
+    for (int attempt = 1;; ++attempt) {
+        try {
+            ApplySchema(db, schema_sql_path, lock_timeout);
+            return;
+        } catch (const std::exception& e) {
+            if (attempt >= attempts) {
+                throw std::runtime_error("schema could not be applied after " +
+                                         std::to_string(attempt) + " attempt(s): " + e.what());
+            }
+            log << "schema apply attempt " << attempt << " of " << attempts
+                << " failed (retrying in " << wait.count() << " ms): " << e.what() << "\n";
+            std::this_thread::sleep_for(wait);
+            wait *= 2;
+        }
+    }
+}
+
+void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path,
+                 std::chrono::milliseconds lock_timeout) {
+    // Already current: no DDL, no ACCESS EXCLUSIVE lock, nothing to wait for.
+    if (CurrentSchemaVersion(db) >= kSchemaVersion) return;
+
     std::ifstream f(schema_sql_path);
     if (!f) {
         throw std::runtime_error("ApplySchema: cannot open schema file '" + schema_sql_path + "'");
@@ -54,6 +94,9 @@ void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path
     trans->setCommitCallback([committed](bool ok) { committed->set_value(ok); });
     try {
         trans->execSqlSync("SET LOCAL client_min_messages TO warning");
+        // Fail fast on a busy table instead of queueing every later jobs statement behind us.
+        trans->execSqlSync("SET LOCAL lock_timeout = '" +
+                           std::to_string((std::max)(lock_timeout.count(), int64_t{1})) + "ms'");
         size_t start = 0;
         while (start < sql.size()) {
             size_t end = sql.find(';', start);
@@ -65,6 +108,13 @@ void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path
             }
             start = end + 1;
         }
+        // Recorded in the same transaction: the version exists exactly when the schema does.
+        // GREATEST keeps a newer version a newer api_server already recorded.
+        trans->execSqlSync(
+            "INSERT INTO schema_version (id, version) VALUES (1, $1) "
+            "ON CONFLICT (id) DO UPDATE SET version = GREATEST(schema_version.version, "
+            "EXCLUDED.version)",
+            kSchemaVersion);
     } catch (...) {
         trans->rollback();
         throw;
