@@ -91,11 +91,18 @@ describe('pollJob', () => {
 
   it('defaults the deadline to 30 minutes', async () => {
     const getJob = vi.fn().mockResolvedValue(job('running'));
+    let settled = false;
     const p = pollJob('j', { getJob });
     const assertion = expect(p).rejects.toBeInstanceOf(PollTimeoutError);
-    await vi.advanceTimersByTimeAsync(29 * 60 * 1000);
+    p.then(
+      () => (settled = true),
+      () => (settled = true)
+    );
+    await vi.advanceTimersByTimeAsync(30 * 60 * 1000 - 10 * 1000);
     expect(getJob).toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(3 * 60 * 1000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(16 * 1000); // past 30 min (poll spacing is at most 5 s)
+    expect(settled).toBe(true);
     await assertion;
   });
 });

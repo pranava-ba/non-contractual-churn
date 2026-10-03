@@ -40,8 +40,9 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /** Resolves with the first job in a terminal state ('done' | 'failed'). Rejects with the last
- *  error after maxErrors consecutive failures, with a PollTimeoutError once deadlineMs elapses, or with an AbortError-named Error on abort. The
- *  delay grows 1.5x per poll up to maxMs. A 400/404 ApiError is not transient and rejects at once. */
+ *  error after maxErrors consecutive failures, with a PollTimeoutError once deadlineMs elapses, or
+ *  with an AbortError-named Error on abort. The delay grows 1.5x per poll up to maxMs. A 400/404
+ *  ApiError is not transient and rejects at once. */
 export async function pollJob(id: string, opts: PollOptions): Promise<JobInfo> {
   const { getJob, onUpdate, signal, initialMs = 1000, maxMs = 5000, maxErrors = 5, deadlineMs = DEFAULT_DEADLINE_MS } = opts;
   const startedAt = Date.now();

@@ -17,7 +17,6 @@
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@testing-library/jest-dom": "^6.6.0",
     "@testing-library/svelte": "^5.2.0",
-    "cross-env": "^10.1.0",
     "jsdom": "^25.0.0",
     "svelte": "^5.16.0",
     "svelte-check": "^4.1.0",
@@ -26,6 +25,7 @@
     "vitest": "^3.0.0"
   },
   "dependencies": {
+    "cross-env": "^7.0.3",
     "echarts": "^5.5.0"
   }
 }

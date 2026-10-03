@@ -100,10 +100,11 @@ describe('JobView', () => {
     expect(screen.queryByText(/connection problem/i)).toBeNull();
   });
 
+  // deadlineMs 0: the deadline is hit right after the first poll, with no timers involved.
   it('shows a taking-longer state with Check again when the polling deadline passes', async () => {
     let slow = true;
     getJob.mockImplementation(async () => job('job-1', { status: slow ? 'running' : 'done' }));
-    render(JobView, { id: 'job-1', pollOptions: { initialMs: 1, maxMs: 1, deadlineMs: 30 } });
+    render(JobView, { id: 'job-1', pollOptions: { initialMs: 1, maxMs: 1, deadlineMs: 0 } });
     expect(await screen.findByText(/taking longer than expected/i)).toBeInTheDocument();
     slow = false;
     await fireEvent.click(screen.getByRole('button', { name: /check again/i }));
