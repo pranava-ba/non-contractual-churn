@@ -1,9 +1,12 @@
 #pragma once
+#include <atomic>
+#include <drogon/nosql/RedisClient.h>
 #include <drogon/orm/DbClient.h>
 #include <string>
 #include "pareto_nbd/forecast.hpp"
 #include "pareto_nbd/ingest.hpp"
 #include "pareto_nbd/interval.hpp"
+#include "pareto_nbd/queue.hpp"
 #include "pareto_nbd/storage.hpp"
 
 namespace pareto_nbd {
@@ -17,6 +20,16 @@ namespace pareto_nbd {
 // failed is itself best-effort: if that also fails (e.g. job_id is not a valid UUID, or the
 // database is unreachable) the error is logged to stderr and swallowed.
 void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, UploadStorage& storage);
+
+// One worker lane: repeatedly BLPOPs a job id from queue_key (waiting at most
+// poll_timeout_seconds per attempt) and runs ProcessOneJob on it, until `stop` becomes true
+// (checked between attempts, so shutdown latency is up to poll_timeout_seconds plus the job in
+// flight). Each iteration, dequeue included, runs inside a catch-all: an unexpected exception
+// costs at most that one iteration, never the loop or the thread. `redis` must not be shared
+// with another thread's blocking pop; `db` (a Drogon client) and `storage` may be shared.
+void RunWorkerLoop(drogon::nosql::RedisClientPtr redis, drogon::orm::DbClientPtr db,
+                   UploadStorage& storage, const std::string& queue_key,
+                   const std::atomic<bool>& stop, int poll_timeout_seconds = 5);
 
 // The per-cohort scoring + write step ProcessOneJob runs once it has already-ingested
 // features and an already-predicted population ParetoNbdParams (from AmortizedModel). Split

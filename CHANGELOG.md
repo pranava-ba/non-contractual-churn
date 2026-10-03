@@ -9,6 +9,22 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app: worker lanes (fast jobs no longer wait behind MCMC)
+- **Two lanes.** The API routes a job at upload time to the fast queue (`kJobQueueKey`) or the slow
+  queue (`kSlowJobQueueKey`, every MCMC fit and every refit); the `worker` binary now runs one
+  `RunWorkerLoop` thread per lane slot, each with its own Redis client and a shared Postgres client.
+  This removes the old "worker is single-threaded, so a high-precision (MCMC) job blocks every job
+  queued behind it" Phase 6 caveat (a run can last up to `PARETO_MCMC_TIMEOUT_S`, 600 s by default).
+- **Env vars.** `PARETO_FAST_WORKERS` (default 2, at least 1) and `PARETO_SLOW_WORKERS` (default 1;
+  0 disables the slow lane), both clamped to 0-16.
+- **Measured.** With the real MCMC CLI on an 80-customer cohort (about 6 s end to end), a tiny fast
+  upload submitted 1.2 s after the MCMC job began running finished 1.1 s later, while the MCMC job
+  was still running and finished about 3.7 s after that.
+- **Tests.** `RunWorkerLoop` processes a job and exits on stop; a fast job completes while a
+  slow-lane job (10 s sleepy fake CLI) is still `running`; a malformed queue entry does not end the loop.
+- `LocalDiskStorage` is stateless apart from its root path (`create_directories`/`ofstream`/`exists`
+  only), so one instance is safely shared by all lane threads.
+
 ### 2026-10-03 — C++ SaaS app: CLV interval modes
 - **`interval_mode` = auto | conformal | parametric | none** on `POST /uploads?interval_mode=`
   (default `auto`; refit inherits it). `GET /jobs/{id}` now also reports `interval_mode`,

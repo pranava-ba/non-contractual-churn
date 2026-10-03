@@ -290,4 +290,24 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
 
 }  // namespace
 
+void RunWorkerLoop(drogon::nosql::RedisClientPtr redis, drogon::orm::DbClientPtr db,
+                   UploadStorage& storage, const std::string& queue_key,
+                   const std::atomic<bool>& stop, int poll_timeout_seconds) {
+    while (!stop.load()) {
+        // Last line of defence: ProcessOneJob is documented never to throw, but an unexpected
+        // exception from any iteration (dequeue included) must cost at most that one job,
+        // never the thread.
+        try {
+            auto job_id = DequeueJob(redis, poll_timeout_seconds, queue_key);
+            if (!job_id) { continue; }
+            std::cout << "worker[" << queue_key << "]: processing job " << *job_id << "\n";
+            ProcessOneJob(*job_id, db, storage);
+        } catch (const std::exception& e) {
+            std::cerr << "worker: unexpected error in job loop (continuing): " << e.what() << "\n";
+        } catch (...) {
+            std::cerr << "worker: unexpected non-standard error in job loop (continuing)\n";
+        }
+    }
+}
+
 }  // namespace pareto_nbd

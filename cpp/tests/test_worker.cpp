@@ -1,5 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <thread>
 
 #include <cmath>
 #include <string>
@@ -9,6 +12,7 @@
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/forecast.hpp"
 #include "pareto_nbd/interval.hpp"
+#include "pareto_nbd/queue.hpp"
 #include "pareto_nbd/storage.hpp"
 #include "pareto_nbd/worker.hpp"
 
@@ -470,4 +474,113 @@ TEST_CASE("an upload without an amount column gets no interval method (no CLV to
     REQUIRE(j[0]["status"].as<std::string>() == "done");
     REQUIRE(j[0]["interval_method"].isNull());
     REQUIRE(j[0]["interval_note"].isNull());
+}
+
+namespace {
+std::string JobStatus(drogon::orm::DbClientPtr db, const std::string& job_id) {
+    auto r = db->execSqlSync("SELECT status FROM jobs WHERE id=$1::uuid", job_id);
+    return r[0]["status"].as<std::string>();
+}
+// Polls until the job's status equals `want` or `timeout` elapses; returns whether it did.
+bool WaitForStatus(drogon::orm::DbClientPtr db, const std::string& job_id, const std::string& want,
+                   std::chrono::milliseconds timeout) {
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (JobStatus(db, job_id) == want) { return true; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return JobStatus(db, job_id) == want;
+}
+}  // namespace
+
+TEST_CASE("RunWorkerLoop processes a queued job and exits on stop", "[worker][lanes]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db) { SKIP("Postgres not reachable"); }
+    if (!redis) { SKIP("Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/loop-basic.csv", kSmallCsv);
+    std::string job_id = InsertJobWithMode(db, "uploads/loop-basic.csv", "fast");
+    REQUIRE(pareto_nbd::EnqueueJob(redis, job_id, pareto_nbd::kTestJobQueueKey));
+
+    std::atomic<bool> stop{false};
+    std::thread t([&] {
+        pareto_nbd::RunWorkerLoop(redis, db, storage, pareto_nbd::kTestJobQueueKey, stop, 1);
+    });
+    bool done = WaitForStatus(db, job_id, "done", std::chrono::seconds(20));
+    stop = true;
+    t.join();
+    REQUIRE(done);
+}
+
+TEST_CASE("a busy slow-lane job does not block the fast lane", "[worker][lanes]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString, 4);
+    auto redis_fast = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    auto redis_slow = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db) { SKIP("Postgres not reachable"); }
+    if (!redis_fast || !redis_slow) { SKIP("Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    // The fake CLI sleeps 10 s, so the slow lane is provably occupied for that long.
+    SetEnvW("PARETO_MCMC_CLI",
+            std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/lane_sleepy_mcmc_cli.py");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/lane-slow.csv", kSmallCsv);
+    storage.Put("uploads/lane-fast.csv", kSmallCsv);
+    std::string slow_id = InsertJobWithMode(db, "uploads/lane-slow.csv", "mcmc");
+    std::string fast_id = InsertJobWithMode(db, "uploads/lane-fast.csv", "fast");
+
+    std::atomic<bool> stop{false};
+    std::thread slow_loop([&] {
+        pareto_nbd::RunWorkerLoop(redis_slow, db, storage, pareto_nbd::kTestSlowJobQueueKey, stop, 1);
+    });
+    std::thread fast_loop([&] {
+        pareto_nbd::RunWorkerLoop(redis_fast, db, storage, pareto_nbd::kTestJobQueueKey, stop, 1);
+    });
+
+    auto enq = pareto_nbd::EnqueueJob(redis_slow, slow_id, pareto_nbd::kTestSlowJobQueueKey);
+    // Only enqueue the fast job once the slow lane is demonstrably busy with the MCMC job.
+    bool slow_running = enq && WaitForStatus(db, slow_id, "running", std::chrono::seconds(20));
+    bool enq_fast = slow_running &&
+                    pareto_nbd::EnqueueJob(redis_fast, fast_id, pareto_nbd::kTestJobQueueKey);
+    // The 10 s sleep would force a serial worker to take >10 s here; 8 s is generous for the
+    // fast job yet still fails a serial implementation.
+    bool fast_done = enq_fast && WaitForStatus(db, fast_id, "done", std::chrono::seconds(8));
+    std::string slow_status_when_fast_done = JobStatus(db, slow_id);
+
+    // Cleanup before asserting so a failure never leaves threads or queued ids behind.
+    bool slow_done = WaitForStatus(db, slow_id, "done", std::chrono::seconds(60));
+    stop = true;
+    slow_loop.join();
+    fast_loop.join();
+    SetEnvW("PARETO_MCMC_CLI", std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/fake_mcmc_cli.py");
+
+    REQUIRE(enq);
+    REQUIRE(slow_running);
+    REQUIRE(enq_fast);
+    REQUIRE(fast_done);
+    REQUIRE(slow_status_when_fast_done == "running");
+    REQUIRE(slow_done);
+}
+
+TEST_CASE("a malformed queue entry does not end the worker loop", "[worker][lanes]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db) { SKIP("Postgres not reachable"); }
+    if (!redis) { SKIP("Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/loop-resilient.csv", kSmallCsv);
+    std::string job_id = InsertJobWithMode(db, "uploads/loop-resilient.csv", "fast");
+    REQUIRE(pareto_nbd::EnqueueJob(redis, "not-a-uuid", pareto_nbd::kTestJobQueueKey));
+    REQUIRE(pareto_nbd::EnqueueJob(redis, job_id, pareto_nbd::kTestJobQueueKey));
+
+    std::atomic<bool> stop{false};
+    std::thread t([&] {
+        pareto_nbd::RunWorkerLoop(redis, db, storage, pareto_nbd::kTestJobQueueKey, stop, 1);
+    });
+    bool done = WaitForStatus(db, job_id, "done", std::chrono::seconds(20));
+    stop = true;
+    t.join();
+    REQUIRE(done);
 }
