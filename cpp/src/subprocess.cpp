@@ -15,6 +15,13 @@
 
 namespace pareto_nbd {
 
+uint32_t ClampTimeoutMs(int seconds) {
+    if (seconds <= 0) return 0;
+    const uint64_t ms = static_cast<uint64_t>(seconds) * 1000ull;
+    constexpr uint64_t kMax = 0xFFFFFFFEull;  // one below Windows INFINITE (0xFFFFFFFF)
+    return static_cast<uint32_t>(ms < kMax ? ms : kMax);
+}
+
 #ifdef _WIN32
 namespace {
 // Standard CommandLineToArgvW-compatible quoting.
@@ -67,7 +74,7 @@ SubprocessResult RunWithTimeout(const std::vector<std::string>& argv, int timeou
     }
     ResumeThread(pi.hThread);
     r.launched = true;
-    DWORD w = WaitForSingleObject(pi.hProcess, static_cast<DWORD>(timeout_seconds) * 1000);
+    DWORD w = WaitForSingleObject(pi.hProcess, static_cast<DWORD>(ClampTimeoutMs(timeout_seconds)));
     if (w == WAIT_TIMEOUT) {
         if (job) TerminateJobObject(job, 1);
         TerminateProcess(pi.hProcess, 1);

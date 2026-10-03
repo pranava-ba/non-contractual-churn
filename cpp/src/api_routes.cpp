@@ -212,6 +212,18 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             // stored *at* this key, never the key itself.
             std::string key = "uploads/" + drogon::utils::getUuid() + ".csv";
             storage->Put(key, body);
+            // Every return below (400, 500) up to the job-row insert must delete the file it
+            // just stored, or a stream of rejected 100 MB uploads fills the disk. Disarmed
+            // once the jobs row references the file: after that the file is kept even when
+            // enqueueing fails (the failed job row still points at it).
+            struct UploadFileGuard {
+                UploadStorage& storage;
+                std::string key;
+                bool armed = true;
+                ~UploadFileGuard() {
+                    if (armed) storage.Remove(key);
+                }
+            } file_guard{*storage, key};
 
             // The validation parse also tells us the cohort size, which is all the lane routing
             // needs (the worker re-decides the method itself via ChooseFitMethod).
@@ -219,6 +231,10 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             try {
                 n_customers = pareto_nbd::ingest_csv(storage->GetPath(key)).x.size();
             } catch (const pareto_nbd::IngestError& e) {
+                // Remove before responding (not left to the guard's destructor) so the file is
+                // already gone when the client sees the 400.
+                file_guard.armed = false;
+                storage->Remove(key);
                 callback(JsonResponse({{"error", std::string(e.what())}},
                                        drogon::k400BadRequest));
                 return;
@@ -229,6 +245,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 "VALUES ($1::uuid, 'queued', $2, $3, $4) RETURNING id",
                 pareto_nbd::kDefaultBusinessId, key, pareto_nbd::ToString(*mode),
                 pareto_nbd::ToString(*imode));
+            file_guard.armed = false;
             std::string job_id = rows[0]["id"].as<std::string>();
 
             // If the push to Redis fails, no worker will ever see this job: see

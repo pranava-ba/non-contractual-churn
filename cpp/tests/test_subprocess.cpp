@@ -92,3 +92,16 @@ TEST_CASE("RunWithTimeout kills the whole process tree, not just the direct chil
     REQUIRE_FALSE(alive);
 }
 #endif
+
+#include <climits>
+#include <cstdint>
+
+TEST_CASE("ClampTimeoutMs computes in 64-bit and stays below INFINITE", "[subprocess][timeout]") {
+    REQUIRE(pareto_nbd::ClampTimeoutMs(0) == 0u);
+    REQUIRE(pareto_nbd::ClampTimeoutMs(-5) == 0u);
+    REQUIRE(pareto_nbd::ClampTimeoutMs(600) == 600000u);
+    // 4294968 s * 1000 wraps a 32-bit multiply to 704 ms; must clamp instead.
+    REQUIRE(pareto_nbd::ClampTimeoutMs(4294968) == 0xFFFFFFFEu);
+    REQUIRE(pareto_nbd::ClampTimeoutMs(5000000) == 0xFFFFFFFEu);
+    REQUIRE(pareto_nbd::ClampTimeoutMs(INT_MAX) == 0xFFFFFFFEu);
+}

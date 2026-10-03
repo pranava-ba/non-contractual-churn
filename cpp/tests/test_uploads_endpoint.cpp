@@ -295,3 +295,60 @@ TEST_CASE("POST /uploads rejects an unknown interval_mode", "[api][uploads]") {
     REQUIRE(nlohmann::json::parse(response->getBody())["error"] ==
             "interval_mode must be one of: auto, conformal, parametric, none");
 }
+
+// ---- Hardening Task 1 (I4): rejected uploads leave no file behind ----
+
+#include <filesystem>
+
+namespace {
+
+// Same relative root test_server_fixture.cpp gives the shared server's LocalDiskStorage.
+size_t UploadFileCount() {
+    const std::filesystem::path dir = "./data/test_server_uploads/uploads";
+    if (!std::filesystem::exists(dir)) return 0;
+    size_t n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        if (e.is_regular_file()) ++n;
+    }
+    return n;
+}
+
+}  // namespace
+
+TEST_CASE("POST /uploads leaves no file behind when the CSV is rejected", "[api][uploads][orphan]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    const size_t before = UploadFileCount();
+    auto response = PostUpload("a,b\n1,2\n");
+    REQUIRE(response->getStatusCode() == drogon::k400BadRequest);
+    REQUIRE(UploadFileCount() == before);
+}
+
+TEST_CASE("POST /uploads keeps the file when enqueueing fails, because the job row references it",
+          "[api][uploads][orphan]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    std::string job_id;
+    const size_t before = UploadFileCount();
+    {
+        TestQueueKeyReset reset(redis);
+        redis->execCommandSync<std::string>(
+            [](const drogon::nosql::RedisResult& r) { return r.getStringForDisplaying(); },
+            "SET %s %s", pareto_nbd::kTestJobQueueKey.c_str(), "not-a-list");
+        auto response = PostUpload(
+            "customer_id,transaction_date,amount\nA,2024-01-01,10.0\nA,2024-01-08,5.0\n");
+        REQUIRE(response->getStatusCode() == drogon::k503ServiceUnavailable);
+        job_id = nlohmann::json::parse(response->getBody())["job_id"].get<std::string>();
+    }
+    auto rows = db->execSqlSync("SELECT upload_path FROM jobs WHERE id = $1::uuid", job_id);
+    REQUIRE(rows.size() == 1);
+    REQUIRE(UploadFileCount() == before + 1);
+    REQUIRE(std::filesystem::exists("./data/test_server_uploads/" +
+                                    rows[0]["upload_path"].as<std::string>()));
+}

@@ -34,4 +34,9 @@ private:
     std::string root_dir_;
 };
 
+// Resolves the shared upload root for api_server and worker (PARETO_UPLOAD_DIR, default
+// ./data/uploads), as an absolute path, creating it if needed. Throws std::runtime_error when
+// it is not a writable directory.
+std::string ResolveUploadDir();
+
 }  // namespace pareto_nbd

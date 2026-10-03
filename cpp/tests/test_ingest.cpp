@@ -148,3 +148,68 @@ TEST_CASE("ingest_csv records the as-of date used", "[ingest]") {
     REQUIRE(pareto_nbd::ingest_csv(path, "2024-01-10").as_of_date == "2024-01-10");
     std::remove(path.c_str());
 }
+
+// ---- Hardening Task 1: floor-day for pre-1970 timestamps, finite amounts ----
+
+#include <cstdio>
+#include <filesystem>
+#include <stdexcept>
+
+namespace {
+
+// Writes a temp CSV and removes it on scope exit, even if a REQUIRE fails.
+struct TempCsv {
+    explicit TempCsv(const std::string& name, const std::string& content)
+        : path((std::filesystem::temp_directory_path() / name).string()) {
+        std::ofstream f(path);
+        f << content;
+    }
+    ~TempCsv() { std::remove(path.c_str()); }
+    std::string path;
+};
+
+}  // namespace
+
+TEST_CASE("ingest_csv puts pre-1970 timestamps on the right calendar day (floor division)",
+          "[ingest][hardening]") {
+    TempCsv csv("pareto_ingest_pre1970.csv",
+                "customer_id,transaction_date\n"
+                "A,1969-12-31T12:00:00\n"
+                "A,1970-01-01T00:00:00\n");
+    auto f = pareto_nbd::ingest_csv(csv.path);
+    REQUIRE(f.customer_id.size() == 1);
+    // Two distinct days -> one repeat. Truncating division folded both onto day 0 (x == 0).
+    REQUIRE(f.x[0] == 1.0);
+    REQUIRE(f.t_x[0] == Catch::Approx(1.0 / 7.0));
+}
+
+TEST_CASE("ingest_csv rejects non-finite amounts with a user-facing message naming the row",
+          "[ingest][hardening]") {
+    for (const char* bad : {"inf", "-inf", "nan", "1e309"}) {
+        DYNAMIC_SECTION("amount " << bad) {
+            TempCsv csv("pareto_ingest_nonfinite.csv",
+                        std::string("customer_id,transaction_date,amount\n"
+                                    "A,2024-01-01,10.0\n"
+                                    "A,2024-01-08,") + bad + "\n");
+            try {
+                pareto_nbd::ingest_csv(csv.path);
+                FAIL("expected IngestError");
+            } catch (const pareto_nbd::IngestError& e) {
+                const std::string msg = e.what();
+                REQUIRE(msg.find("amount") != std::string::npos);
+                REQUIRE(msg.find("row 3") != std::string::npos);
+            }
+        }
+    }
+}
+
+TEST_CASE("ingest_csv accepts negative amounts (refunds)", "[ingest][hardening]") {
+    TempCsv csv("pareto_ingest_negative.csv",
+                "customer_id,transaction_date,amount\n"
+                "A,2024-01-01,50\n"
+                "A,2024-02-01,-80\n"
+                "A,2024-03-01,10\n");
+    auto f = pareto_nbd::ingest_csv(csv.path);
+    REQUIRE(f.has_monetary);
+    REQUIRE(f.m_bar[0] == Catch::Approx(-35.0));
+}

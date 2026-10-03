@@ -1,5 +1,6 @@
 #include "pareto_nbd/mcmc_fit.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -16,6 +17,7 @@ std::string EnvOr(const char* name, const std::string& fallback) {
     const char* v = std::getenv(name);
     return (v && *v) ? std::string(v) : fallback;
 }
+
 
 McmcFitResult Unavailable(const std::string& reason) {
     McmcFitResult r;
@@ -56,6 +58,20 @@ private:
 
 }  // namespace
 
+int McmcTimeoutSeconds() {
+    constexpr long kDefault = 600;
+    constexpr long kMax = 86400;  // 24 h: "effectively no limit" without wrapping any OS timer
+    const char* v = std::getenv("PARETO_MCMC_TIMEOUT_S");
+    if (v == nullptr || *v == '\0') return static_cast<int>(kDefault);
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0') return static_cast<int>(kDefault);
+    if (errno == ERANGE) return parsed > 0 ? static_cast<int>(kMax) : static_cast<int>(kDefault);
+    if (parsed <= 0) return static_cast<int>(kDefault);
+    return static_cast<int>(parsed < kMax ? parsed : kMax);
+}
+
 McmcFitResult RunMcmcFit(const std::string& job_id, const CustomerFeatures& cohort,
                          UploadStorage& storage) {
     try {
@@ -74,11 +90,11 @@ McmcFitResult RunMcmcFit(const std::string& job_id, const CustomerFeatures& coho
         const std::string py = EnvOr("PARETO_PYTHON", "python");
         const std::string cli =
             EnvOr("PARETO_MCMC_CLI", std::string(PROJECT_ROOT_DIR) + "/src/mcmc_cli.py");
-        const int timeout = std::atoi(EnvOr("PARETO_MCMC_TIMEOUT_S", "600").c_str());
+        const int timeout = McmcTimeoutSeconds();
 
         auto res = RunWithTimeout({py, cli, "--cohort", storage.GetPath(cohort_key), "--out",
                                    storage.GetPath(fit_key), "--draws", storage.GetPath(draws_key)},
-                                  timeout > 0 ? timeout : 600);
+                                  timeout);
         if (!res.launched) return Unavailable("could not start Python");
         if (res.timed_out) return Unavailable("timed out after " + std::to_string(timeout) + " s");
         if (res.exit_code != 0)

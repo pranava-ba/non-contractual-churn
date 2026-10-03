@@ -64,3 +64,152 @@ TEST_CASE("LocalDiskStorage::Remove cannot escape the storage root", "[storage]"
 
     std::filesystem::remove_all(base);
 }
+
+// ---- Hardening Task 1: centralised key validation, atomic Put, ResolveUploadDir ----
+
+#include <climits>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+void SetEnv(const char* k, const std::string& v) {
+#ifdef _WIN32
+    _putenv_s(k, v.c_str());
+#else
+    setenv(k, v.c_str(), 1);
+#endif
+}
+void UnsetEnv(const char* k) {
+#ifdef _WIN32
+    _putenv_s(k, "");
+#else
+    unsetenv(k);
+#endif
+}
+
+size_t CountFiles(const std::filesystem::path& dir) {
+    size_t n = 0;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir)) {
+        if (e.is_regular_file()) ++n;
+    }
+    return n;
+}
+
+}  // namespace
+
+TEST_CASE("LocalDiskStorage rejects empty, absolute and parent-escaping keys", "[storage][keys]") {
+    auto base = std::filesystem::temp_directory_path() / "pareto_nbd_storage_keys";
+    std::filesystem::remove_all(base);
+    auto root = base / "root";
+    pareto_nbd::LocalDiskStorage storage(root.string());
+
+    REQUIRE_THROWS_AS(storage.Put("../x", "bad"), std::invalid_argument);
+    REQUIRE_THROWS_AS(storage.Put("a/../../x", "bad"), std::invalid_argument);
+    REQUIRE_THROWS_AS(storage.Put("/abs", "bad"), std::invalid_argument);
+    REQUIRE_THROWS_AS(storage.Put("", "bad"), std::invalid_argument);
+    REQUIRE_THROWS_AS(storage.GetPath(""), std::invalid_argument);
+    REQUIRE_THROWS_AS(storage.GetPath("../x"), std::invalid_argument);
+    REQUIRE_FALSE(storage.Exists(""));
+    REQUIRE_FALSE(storage.Exists("../root"));
+    REQUIRE_FALSE(std::filesystem::exists(base / "x"));
+
+    std::filesystem::remove_all(base);
+}
+
+TEST_CASE("LocalDiskStorage::Remove ignores empty keys and never removes a directory",
+          "[storage][keys]") {
+    auto base = std::filesystem::temp_directory_path() / "pareto_nbd_storage_keys2";
+    std::filesystem::remove_all(base);
+    pareto_nbd::LocalDiskStorage storage(base.string());
+    storage.Put("mcmc/job.json", "{}");
+    // Empty directories are what std::filesystem::remove would actually delete.
+    std::filesystem::create_directories(base / "emptydir");
+
+    REQUIRE_NOTHROW(storage.Remove("emptydir"));
+    REQUIRE(std::filesystem::is_directory(base / "emptydir"));
+    REQUIRE_NOTHROW(storage.Remove(""));
+    REQUIRE_NOTHROW(storage.Remove("mcmc"));
+    storage.Remove("mcmc/job.json");
+    REQUIRE_NOTHROW(storage.Remove("mcmc"));  // now an EMPTY dir: still must survive
+    REQUIRE(std::filesystem::is_directory(base / "mcmc"));
+    storage.Put("mcmc/job.json", "{}");
+    REQUIRE(std::filesystem::exists(base));
+    REQUIRE(std::filesystem::is_directory(base / "mcmc"));
+    REQUIRE(storage.Exists("mcmc/job.json"));
+
+    std::filesystem::remove_all(base);
+}
+
+TEST_CASE("LocalDiskStorage::Put throws on an unwritable target and leaves nothing behind",
+          "[storage][atomic]") {
+    auto base = std::filesystem::temp_directory_path() / "pareto_nbd_storage_atomic";
+    std::filesystem::remove_all(base);
+    pareto_nbd::LocalDiskStorage storage(base.string());
+    storage.Put("blocker", "i am a regular file");
+
+    // A path component that is an existing regular file: the parent directory cannot exist.
+    REQUIRE_THROWS(storage.Put("blocker/x.csv", "data"));
+    REQUIRE_FALSE(storage.Exists("blocker/x.csv"));
+
+    // Target is an existing directory: the final rename must fail, throw, and drop the temp.
+    storage.Put("dir/inner.csv", "x");
+    REQUIRE_THROWS_AS(storage.Put("dir", "data"), std::runtime_error);
+    REQUIRE(std::filesystem::is_directory(base / "dir"));
+    REQUIRE(CountFiles(base) == 2);  // blocker + dir/inner.csv, no stray temp file
+
+    std::filesystem::remove_all(base);
+}
+
+TEST_CASE("LocalDiskStorage::Put replaces an existing file atomically and leaves no temp file",
+          "[storage][atomic]") {
+    auto base = std::filesystem::temp_directory_path() / "pareto_nbd_storage_atomic2";
+    std::filesystem::remove_all(base);
+    pareto_nbd::LocalDiskStorage storage(base.string());
+    storage.Put("uploads/a.csv", "first");
+    storage.Put("uploads/a.csv", "second");
+    std::string content;
+    {
+        std::ifstream f(storage.GetPath("uploads/a.csv"));
+        content.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    REQUIRE(content == "second");
+    REQUIRE(CountFiles(base) == 1);
+    std::filesystem::remove_all(base);
+}
+
+TEST_CASE("ResolveUploadDir defaults, honours PARETO_UPLOAD_DIR and rejects unwritable dirs",
+          "[storage][uploaddir]") {
+    UnsetEnv("PARETO_UPLOAD_DIR");
+    auto dflt = std::filesystem::path(pareto_nbd::ResolveUploadDir());
+    REQUIRE(dflt.is_absolute());
+    REQUIRE(dflt == (std::filesystem::absolute("./data/uploads")).lexically_normal());
+    REQUIRE(std::filesystem::is_directory(dflt));
+
+    auto base = std::filesystem::temp_directory_path() / "pareto_nbd_uploaddir_test";
+    std::filesystem::remove_all(base);
+    SetEnv("PARETO_UPLOAD_DIR", (base / "nested" / "up").string());
+    auto resolved = std::filesystem::path(pareto_nbd::ResolveUploadDir());
+    REQUIRE(resolved.is_absolute());
+    REQUIRE(std::filesystem::is_directory(base / "nested" / "up"));
+
+    // Relative env values become absolute.
+    SetEnv("PARETO_UPLOAD_DIR", "rel_uploaddir_probe");
+    auto rel = std::filesystem::path(pareto_nbd::ResolveUploadDir());
+    REQUIRE(rel.is_absolute());
+    std::filesystem::remove_all(rel);
+
+    // A path whose component is a regular file can never be a writable directory.
+    {
+        std::ofstream f(base / "file.txt");
+        f << "x";
+    }
+    SetEnv("PARETO_UPLOAD_DIR", (base / "file.txt").string());
+    REQUIRE_THROWS_AS(pareto_nbd::ResolveUploadDir(), std::runtime_error);
+    SetEnv("PARETO_UPLOAD_DIR", (base / "file.txt" / "sub").string());
+    REQUIRE_THROWS_AS(pareto_nbd::ResolveUploadDir(), std::runtime_error);
+
+    UnsetEnv("PARETO_UPLOAD_DIR");
+    std::filesystem::remove_all(base);
+}

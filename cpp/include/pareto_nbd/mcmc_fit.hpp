@@ -13,6 +13,9 @@ struct McmcFitResult {
     std::string note;       // user-facing reason, set when !ok
 };
 
+// PARETO_MCMC_TIMEOUT_S in seconds: default 600, non-positive/junk -> 600, capped at 86400.
+int McmcTimeoutSeconds();
+
 // Fits Pareto/NBD with the Python Gibbs sampler (src/mcmc_cli.py) in a subprocess. Never
 // throws for an MCMC-side problem (no Python, timeout, non-zero exit, unparsable or
 // non-finite output): returns ok=false with a note so the caller can fall back to the

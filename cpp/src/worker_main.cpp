@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -32,7 +33,14 @@ int main() {
 
     // One shared Drogon DB client (thread-safe) sized for every lane thread plus one spare.
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString, static_cast<size_t>(fast + slow + 1));
-    pareto_nbd::LocalDiskStorage storage("./data/uploads");
+    std::string upload_dir;
+    try {
+        upload_dir = pareto_nbd::ResolveUploadDir();
+    } catch (const std::exception& e) {
+        std::cerr << "worker: " << e.what() << "\n";
+        return 1;
+    }
+    pareto_nbd::LocalDiskStorage storage(upload_dir);
     if (!db) {
         std::cerr << "worker: Postgres/Redis unreachable, exiting\n";
         return 1;

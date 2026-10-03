@@ -73,6 +73,31 @@ RawTable LoadRawTable(const std::string& path) {
     RawTable result;
     result.table = table;
     result.has_monetary = schema->GetFieldIndex("amount") >= 0;
+    if (result.has_monetary) {
+        // Reject non-finite amounts here, on the unsorted table, so the reported row matches
+        // the user's file (row 1 is the header). inf/nan would poison the Gamma-Gamma fit and
+        // turn every customer's CLV unavailable. Negative amounts (refunds) are allowed.
+        auto amount_chunks = table->GetColumnByName("amount");
+        int64_t row = 1;  // header
+        for (const auto& chunk : amount_chunks->chunks()) {
+            auto amounts = std::static_pointer_cast<arrow::DoubleArray>(chunk);
+            for (int64_t i = 0; i < amounts->length(); ++i) {
+                ++row;
+                if (amounts->IsNull(i)) {
+                    // Arrow's default null spellings include "", "null" and "nan".
+                    throw IngestError("transaction log has a missing/empty/NaN amount value in row " +
+                                      std::to_string(row));
+                }
+                if (amounts->IsValid(i) && !std::isfinite(amounts->Value(i))) {
+                    std::ostringstream v;
+                    v << amounts->Value(i);
+                    throw IngestError("transaction log has a non-finite amount (" + v.str() +
+                                      ") in row " + std::to_string(row) +
+                                      "; amounts must be finite numbers");
+                }
+            }
+        }
+    }
     return result;
 }
 
@@ -144,7 +169,11 @@ std::vector<DedupedRow> DedupSameDay(const std::shared_ptr<arrow::Table>& sorted
     const int64_t n = cust_col->length();
     for (int64_t i = 0; i < n; ++i) {
         std::string cust = cust_col->GetString(i);
-        int64_t day = date_col->Value(i) / kSecondsPerDay;
+        // Floor division: plain `/` truncates toward zero and would put 1969-12-31T12:00:00
+        // on day 0 (1970-01-01) instead of day -1.
+        const int64_t secs = date_col->Value(i);
+        int64_t day = secs / kSecondsPerDay;
+        if (secs % kSecondsPerDay < 0) --day;
         double amount = has_monetary ? amount_col->Value(i) : 0.0;
 
         if (!out.empty() && out.back().customer_id == cust && out.back().day == day) {

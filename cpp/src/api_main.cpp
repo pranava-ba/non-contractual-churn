@@ -53,7 +53,16 @@ std::string SchemaPath() {
 int main() {
     const size_t threads = ApiThreadCount();
 
-    auto storage = std::make_shared<pareto_nbd::LocalDiskStorage>("./data/uploads");
+    // Same PARETO_UPLOAD_DIR resolution as the worker, so the two processes always agree on
+    // where uploads live regardless of their working directories.
+    std::string upload_dir;
+    try {
+        upload_dir = pareto_nbd::ResolveUploadDir();
+    } catch (const std::exception& e) {
+        std::cerr << "api_server: " << e.what() << "\n";
+        return 1;
+    }
+    auto storage = std::make_shared<pareto_nbd::LocalDiskStorage>(upload_dir);
     // One Postgres connection per event-loop thread, so concurrent handlers don't serialize
     // on a single connection.
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString, threads);

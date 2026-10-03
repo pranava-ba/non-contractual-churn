@@ -90,3 +90,20 @@ TEST_CASE("RunMcmcFit removes all its files when the CLI writes invalid JSON", "
 TEST_CASE("RunMcmcFit removes all its files when the CLI produces no output", "[mcmc_fit]") {
     CheckFailurePath("nooutput_mcmc_cli.py", "job-noout", "produced no output");
 }
+
+TEST_CASE("McmcTimeoutSeconds defaults, parses and caps PARETO_MCMC_TIMEOUT_S at 24 h",
+          "[mcmc][timeout]") {
+    SetEnv("PARETO_MCMC_TIMEOUT_S", "");
+    REQUIRE(pareto_nbd::McmcTimeoutSeconds() == 600);
+    SetEnv("PARETO_MCMC_TIMEOUT_S", "120");
+    REQUIRE(pareto_nbd::McmcTimeoutSeconds() == 120);
+    SetEnv("PARETO_MCMC_TIMEOUT_S", "5000000");
+    REQUIRE(pareto_nbd::McmcTimeoutSeconds() == 86400);
+    SetEnv("PARETO_MCMC_TIMEOUT_S", "99999999999999");  // overflows int in atoi
+    REQUIRE(pareto_nbd::McmcTimeoutSeconds() == 86400);
+    SetEnv("PARETO_MCMC_TIMEOUT_S", "-4");
+    REQUIRE(pareto_nbd::McmcTimeoutSeconds() == 600);
+    SetEnv("PARETO_MCMC_TIMEOUT_S", "junk");
+    REQUIRE(pareto_nbd::McmcTimeoutSeconds() == 600);
+    SetEnv("PARETO_MCMC_TIMEOUT_S", "");
+}
