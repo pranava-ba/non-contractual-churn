@@ -25,11 +25,15 @@
 
 namespace {
 
-drogon::HttpResponsePtr PostUpload(const std::string& csv_body, const std::string& query = "") {
+// Sends Content-Type: text/csv (what the frontend sends) unless content_type says otherwise;
+// an empty content_type sends no Content-Type header at all.
+drogon::HttpResponsePtr PostUpload(const std::string& csv_body, const std::string& query = "",
+                                   const std::string& content_type = "text/csv") {
     auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
     auto req = drogon::HttpRequest::newHttpRequest();
     req->setMethod(drogon::Post);
     req->setPath("/uploads" + query);
+    if (!content_type.empty()) req->setContentTypeString(content_type);
     req->setBody(csv_body);
     auto [result, response] = client->sendRequest(req, 5.0);
     REQUIRE(result == drogon::ReqResult::Ok);
@@ -99,6 +103,7 @@ TEST_CASE("POST /uploads accepts a CSV larger than Drogon's 1 MB default body li
     auto req = drogon::HttpRequest::newHttpRequest();
     req->setMethod(drogon::Post);
     req->setPath("/uploads");
+    req->setContentTypeString("text/csv");
     req->setBody(csv);
     auto [result, response] = client->sendRequest(req, 30.0);
     REQUIRE(result == drogon::ReqResult::Ok);
@@ -116,7 +121,11 @@ namespace {
 // Deletes the test queue key on construction and destruction, so a test that deliberately
 // breaks it (below) can never leave it broken for later tests or later runs.
 struct TestQueueKeyReset {
-    explicit TestQueueKeyReset(drogon::nosql::RedisClientPtr r) : redis(std::move(r)) { Del(); }
+    explicit TestQueueKeyReset(drogon::nosql::RedisClientPtr r,
+                               std::string k = pareto_nbd::kTestJobQueueKey)
+        : redis(std::move(r)), key(std::move(k)) {
+        Del();
+    }
     ~TestQueueKeyReset() {
         try {
             Del();
@@ -126,9 +135,10 @@ struct TestQueueKeyReset {
     void Del() {
         redis->execCommandSync<std::string>(
             [](const drogon::nosql::RedisResult& r) { return r.getStringForDisplaying(); },
-            "DEL %s", pareto_nbd::kTestJobQueueKey.c_str());
+            "DEL %s", key.c_str());
     }
     drogon::nosql::RedisClientPtr redis;
+    std::string key;
 };
 
 }  // namespace
@@ -371,4 +381,76 @@ TEST_CASE("POST /uploads stores the cohort size on the job", "[api][uploads][m1]
 
     auto rows = db->execSqlSync("SELECT n_customers FROM jobs WHERE id = $1::uuid", job_id);
     REQUIRE(rows[0]["n_customers"].as<int>() == 3);
+}
+
+// ---- Hardening Task 3 (audit I7): uploads must declare Content-Type: text/csv ----
+
+TEST_CASE("POST /uploads rejects a body that is not declared as text/csv with 415",
+          "[api][uploads][i7]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    const std::string csv =
+        "customer_id,transaction_date,amount\nA,2024-01-01,10.0\nA,2024-01-08,5.0\n";
+
+    // text/plain (and the two form types) are what a cross-origin page can send without a
+    // CORS preflight.
+    const size_t before = UploadFileCount();
+    for (const std::string ct : {"text/plain", "application/x-www-form-urlencoded",
+                                 "multipart/form-data; boundary=x", ""}) {
+        INFO("content-type '" << ct << "'");
+        auto resp = PostUpload(csv, "", ct);
+        REQUIRE(resp->getStatusCode() == drogon::k415UnsupportedMediaType);
+        REQUIRE(nlohmann::json::parse(resp->getBody())["error"] ==
+                "request body must be sent with Content-Type: text/csv");
+    }
+    REQUIRE(UploadFileCount() == before);
+    REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestJobQueueKey).has_value());
+
+    // Parameters and letter case do not matter.
+    auto ok = PostUpload(csv, "?fit_mode=fast", "Text/CSV; charset=utf-8");
+    REQUIRE(ok->getStatusCode() == drogon::k200OK);
+    auto dequeued = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey);
+    REQUIRE(dequeued.has_value());
+    REQUIRE(*dequeued == nlohmann::json::parse(ok->getBody())["job_id"].get<std::string>());
+}
+
+// ---- Hardening Task 3 (API minors): the slow-lane twin of the fast-lane 503 test ----
+
+TEST_CASE("POST /uploads returns 503 and marks the job failed when the slow lane enqueue fails",
+          "[api][uploads][lanes]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    std::string cohort = "customer_id,transaction_date,amount\n";
+    for (size_t i = 0; i < pareto_nbd::kAutoMcmcMinCustomers; ++i) {
+        cohort += "c" + std::to_string(i) + ",2024-01-01,10.0\n";
+        cohort += "c" + std::to_string(i) + ",2024-01-08,5.0\n";
+    }
+
+    std::string job_id;
+    {
+        TestQueueKeyReset reset(redis, pareto_nbd::kTestSlowJobQueueKey);
+        // Same trick as the fast-lane test: RPUSH on the slow key gets a WRONGTYPE reply.
+        redis->execCommandSync<std::string>(
+            [](const drogon::nosql::RedisResult& r) { return r.getStringForDisplaying(); },
+            "SET %s %s", pareto_nbd::kTestSlowJobQueueKey.c_str(), "not-a-list");
+
+        auto response = PostUpload(cohort, "?fit_mode=mcmc");
+        REQUIRE(response->getStatusCode() == drogon::k503ServiceUnavailable);
+        auto body = nlohmann::json::parse(response->getBody());
+        REQUIRE(body["error"] == "job queue unavailable, please retry");
+        job_id = body["job_id"].get<std::string>();
+    }
+
+    auto rows =
+        db->execSqlSync("SELECT status, error_reason FROM jobs WHERE id = $1::uuid", job_id);
+    REQUIRE(rows.size() == 1);
+    REQUIRE(rows[0]["status"].as<std::string>() == "failed");
+    REQUIRE_FALSE(rows[0]["error_reason"].isNull());
+    // Nothing reached the fast lane either.
+    REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestJobQueueKey).has_value());
 }

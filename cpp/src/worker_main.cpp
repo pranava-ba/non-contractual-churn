@@ -27,7 +27,7 @@ int main() {
 
     // One shared Drogon DB client (thread-safe) sized for every lane thread, the reaper and a
     // spare (heartbeats are fire-and-forget on the same client).
-    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString,
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::DbConnStringFromEnv(),
                                     static_cast<size_t>(lanes.fast + lanes.slow + 2));
     std::string upload_dir;
     try {
@@ -55,7 +55,7 @@ int main() {
         (std::min)(pareto_nbd::kReaperIntervalSeconds, (std::max)(1, lease_s / 4));
     // The reaper's own Redis client (each lane's client is blocked in BLPOP), for re-enqueueing
     // queued jobs whose queue entry was lost.
-    reaper_cfg.redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    reaper_cfg.redis = pareto_nbd::ConnectRedis(pareto_nbd::RedisUriFromEnv());
     if (!reaper_cfg.redis) {
         pareto_nbd::LogLine("worker: Postgres/Redis unreachable, exiting");
         return 1;
@@ -67,7 +67,7 @@ int main() {
 
     auto threads = pareto_nbd::StartLanes(lanes, db, storage, pareto_nbd::kJobQueueKey,
                                           pareto_nbd::kSlowJobQueueKey, stop,
-                                          pareto_nbd::kTestRedisUri);
+                                          pareto_nbd::RedisUriFromEnv());
     if (threads.empty()) {
         pareto_nbd::LogLine("worker: Postgres/Redis unreachable, exiting");
         stop = true;

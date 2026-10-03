@@ -160,3 +160,130 @@ TEST_CASE("GET /jobs/{id}/export.csv returns 400 for a malformed id, never touch
     auto response = GetExport("not-a-valid-uuid");
     REQUIRE(response->getStatusCode() == drogon::k400BadRequest);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Hardening Task 3 (audit M2): the export is streamed in keyset pages of 10,000 rows.
+// ---------------------------------------------------------------------------------------------
+
+#include <algorithm>
+#include <cctype>
+#include <sstream>
+#include <vector>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+using RawSocket = SOCKET;
+#define CLOSE_RAW_SOCKET closesocket
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using RawSocket = int;
+#define CLOSE_RAW_SOCKET close
+#endif
+
+namespace {
+
+// Sends "GET path HTTP/1.1" to the shared test server over a plain TCP socket and returns the
+// response head (status line + headers, lower-cased) exactly as it came off the wire.
+std::string RawResponseHead(const std::string& path) {
+#ifdef _WIN32
+    WSADATA wsa;
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#endif
+    RawSocket s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(18080);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    REQUIRE(connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    // Keep-alive (the HTTP/1.1 default): Drogon only chunks a stream on a keep-alive
+    // connection; on "Connection: close" it sends raw bytes and closes instead.
+    const std::string request = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    send(s, request.data(), static_cast<int>(request.size()), 0);
+    std::string data;
+    char buf[4096];
+    while (data.find("\r\n\r\n") == std::string::npos) {
+        const int n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        data.append(buf, static_cast<size_t>(n));
+    }
+    CLOSE_RAW_SOCKET(s);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    std::string head = data.substr(0, data.find("\r\n\r\n"));
+    std::transform(head.begin(), head.end(), head.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return head;
+}
+
+}  // namespace
+
+TEST_CASE("GET /jobs/{id}/export.csv streams more than one 10,000-row page in a stable order",
+          "[api][export][m2]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    // 20,005 customers: two full keyset pages plus a partial third, so two page boundaries.
+    constexpr int kRows = 20005;
+    std::string job_id = InsertJob(db, "done");
+    db->execSqlSync(
+        "INSERT INTO customers (business_id, external_customer_id, first_seen_job_id) "
+        "SELECT $1::uuid, 'big-' || $2::text || '-' || lpad(g::text, 6, '0'), $2::uuid "
+        "FROM generate_series(1, $3::int) AS g",
+        pareto_nbd::kDefaultBusinessId, job_id, kRows);
+    db->execSqlSync(
+        "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, "
+        "clv_point, clv_lower, clv_upper, model_params, data_quality) "
+        "SELECT $1::uuid, c.id, 1.5, 0.75, 3.0, 2.0, 4.0, '{}'::jsonb, 'ok' "
+        "FROM customers c WHERE c.first_seen_job_id = $1::uuid",
+        job_id);
+
+    auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Get);
+    req->setPath("/jobs/" + job_id + "/export.csv");
+    auto [result, response] = client->sendRequest(req, 60.0);
+    REQUIRE(result == drogon::ReqResult::Ok);
+    REQUIRE(response->getStatusCode() == drogon::k200OK);
+    REQUIRE(std::string(response->getHeader("content-type")) == "text/csv");
+
+    // Streamed: on the wire the response is chunked with no up-front Content-Length (a body
+    // built in full before sending has one). Drogon's client de-chunks and synthesises a
+    // content-length, so the raw response head is read over a plain socket instead.
+    const std::string head = RawResponseHead("/jobs/" + job_id + "/export.csv");
+    INFO("raw response head:\n" << head);
+    REQUIRE(head.rfind("http/1.1 200", 0) == 0);
+    REQUIRE(head.find("transfer-encoding: chunked") != std::string::npos);
+    REQUIRE(head.find("content-length") == std::string::npos);
+
+    const std::string body(response->getBody());
+    REQUIRE(body.find(kHeader) == 0);
+    std::vector<std::string> lines;
+    std::istringstream in(body.substr(kHeader.size()));
+    for (std::string line; std::getline(in, line);) lines.push_back(line);
+    REQUIRE(lines.size() == static_cast<size_t>(kRows));
+
+    auto row_for = [&](int i) {
+        std::string n = std::to_string(i);
+        return "big-" + job_id + "-" + std::string(6 - n.size(), '0') + n +
+               ",1.5,0.75,3,2,4,ok";
+    };
+    REQUIRE(lines.front() == row_for(1));
+    REQUIRE(lines.back() == row_for(kRows));
+    // Every row exactly once and in order: nothing duplicated or skipped across the page
+    // boundaries at rows 10,000/10,001 and 20,000/20,001.
+    for (int i = 0; i < kRows; ++i) {
+        if (lines[static_cast<size_t>(i)] != row_for(i + 1)) {
+            FAIL("row " << (i + 1) << " is '" << lines[static_cast<size_t>(i)] << "'");
+        }
+    }
+
+    db->execSqlSync("DELETE FROM forecast_results WHERE job_id = $1::uuid", job_id);
+    db->execSqlSync("DELETE FROM customers WHERE first_seen_job_id = $1::uuid", job_id);
+}

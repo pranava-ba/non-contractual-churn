@@ -4,10 +4,14 @@
 
 namespace pareto_nbd {
 
-// Local dev connection string, matching docker-compose.yml's postgres service (Task 1).
-// Production wiring (env-var override) is a Phase-4-hardening concern, not this plan's.
+// Local dev connection string, matching docker-compose.yml's postgres service (Task 1). The
+// test binary always uses it; the api_server and worker binaries use DbConnStringFromEnv().
 inline const std::string kTestConnString =
     "host=127.0.0.1 port=5432 dbname=pareto_nbd user=pareto_nbd password=pareto_nbd_dev";
+
+// The Postgres DSN for api_server and worker: PARETO_DB_CONN when set and non-empty, else the
+// dev default kTestConnString (which only works against the loopback dev compose stack).
+std::string DbConnStringFromEnv();
 
 inline const std::string kDefaultBusinessId = "00000000-0000-0000-0000-000000000001";
 

@@ -48,3 +48,36 @@ TEST_CASE("EnqueueJob reports failure (false) when Redis rejects the push", "[qu
 TEST_CASE("EnqueueJob returns false for a null Redis client", "[queue]") {
     REQUIRE_FALSE(pareto_nbd::EnqueueJob(nullptr, "job-x", pareto_nbd::kTestJobQueueKey));
 }
+
+#include "scoped_env.hpp"
+
+TEST_CASE("RedisUriFromEnv defaults to the dev URI and follows PARETO_REDIS_URI", "[queue][i7]") {
+    {
+        pareto_nbd::test::ScopedEnv env("PARETO_REDIS_URI", std::nullopt);
+        REQUIRE(pareto_nbd::RedisUriFromEnv() == pareto_nbd::kTestRedisUri);
+    }
+    {
+        pareto_nbd::test::ScopedEnv env("PARETO_REDIS_URI", "redis://cache.internal:6380");
+        REQUIRE(pareto_nbd::RedisUriFromEnv() == "redis://cache.internal:6380");
+    }
+}
+
+TEST_CASE("ParseRedisUri splits host, port and an optional password", "[queue][i7]") {
+    auto plain = pareto_nbd::ParseRedisUri("redis://127.0.0.1:6379");
+    REQUIRE(plain.host == "127.0.0.1");
+    REQUIRE(plain.port == 6379);
+    REQUIRE(plain.password.empty());
+
+    auto bare = pareto_nbd::ParseRedisUri("10.0.0.5");
+    REQUIRE(bare.host == "10.0.0.5");
+    REQUIRE(bare.port == 6379);
+
+    auto auth = pareto_nbd::ParseRedisUri("redis://:s3cret@10.0.0.5:6380");
+    REQUIRE(auth.host == "10.0.0.5");
+    REQUIRE(auth.port == 6380);
+    REQUIRE(auth.password == "s3cret");
+
+    auto user = pareto_nbd::ParseRedisUri("redis://default:pw@10.0.0.5");
+    REQUIRE(user.password == "pw");
+    REQUIRE(user.port == 6379);
+}

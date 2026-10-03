@@ -99,3 +99,22 @@ describe('api client', () => {
     expect(exportUrl('j')).toBe('/api/jobs/j/export.csv');
   });
 });
+
+describe('api client X-Pareto-Client header', () => {
+  it('sends X-Pareto-Client: ui on every request', async () => {
+    const fetchFn = vi.fn(async () => json({ job_id: 'j', page: 1, page_size: 50, total: 0, customers: [] }));
+    const api = createApi(fetchFn);
+    await api.uploadCsv(new File(['x'], 'a.csv'));
+    await api.refitJob('j');
+    await api.getJob('j');
+    await api.getResults('j', { page: 1, pageSize: 50, sort: 'customer_id', order: 'asc', quality: '', q: '' });
+    await api.getSummary('j');
+    expect(fetchFn.mock.calls.length).toBe(5);
+    for (const call of fetchFn.mock.calls as unknown as [string, RequestInit | undefined][]) {
+      expect(new Headers(call[1]?.headers).get('x-pareto-client')).toBe('ui');
+    }
+    // The upload keeps its CSV content type alongside the client header.
+    const uploadInit = (fetchFn.mock.calls[0] as unknown as [string, RequestInit])[1];
+    expect(new Headers(uploadInit.headers).get('content-type')).toBe('text/csv');
+  });
+});

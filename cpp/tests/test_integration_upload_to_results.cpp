@@ -81,6 +81,7 @@ TEST_CASE("Full loop: upload -> worker processes -> results are queryable over r
     auto upload_req = drogon::HttpRequest::newHttpRequest();
     upload_req->setMethod(drogon::Post);
     upload_req->setPath("/uploads");
+    upload_req->setContentTypeString("text/csv");
     upload_req->setBody(kCohortCsv);
     auto [upload_result, upload_resp] = client->sendRequest(upload_req, 5.0);
     REQUIRE(upload_result == drogon::ReqResult::Ok);

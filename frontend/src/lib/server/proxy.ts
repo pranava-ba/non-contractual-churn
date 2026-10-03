@@ -3,6 +3,23 @@ const DROP_REQUEST = new Set(['host', 'connection', 'keep-alive', 'transfer-enco
 // fetch() has already decoded the upstream body, so these would now be wrong.
 const DROP_RESPONSE = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection']);
 
+// The API refuses state-changing calls (POST /jobs/{id}/refit) without this header. A
+// cross-origin page cannot set a custom header without a CORS preflight, so the API itself is
+// safe; the proxy must not undo that by adding the header to a request another site made.
+export const CLIENT_HEADER = 'x-pareto-client';
+export const CLIENT_HEADER_VALUE = 'ui';
+
+// True unless the browser says the request came from another site: a cross-origin request
+// always carries an Origin header (for POST) and Sec-Fetch-Site; a same-origin GET may carry
+// neither, and a non-browser client (the smoke script, curl) carries neither.
+function isSameOrigin(request: Request): boolean {
+  const site = request.headers.get('sec-fetch-site');
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  const origin = request.headers.get('origin');
+  if (origin && origin !== new URL(request.url).origin) return false;
+  return true;
+}
+
 export async function proxyRequest(
   request: Request,
   apiPath: string,
@@ -14,6 +31,10 @@ export async function proxyRequest(
   request.headers.forEach((value, key) => {
     if (!DROP_REQUEST.has(key.toLowerCase())) headers.set(key, value);
   });
+  // Every same-origin request reaches the API marked as coming from this UI; a cross-site one
+  // never does, whatever header it sent.
+  if (isSameOrigin(request)) headers.set(CLIENT_HEADER, CLIENT_HEADER_VALUE);
+  else headers.delete(CLIENT_HEADER);
 
   const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
   const init: RequestInit & { duplex?: 'half' } = {

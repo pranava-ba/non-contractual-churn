@@ -49,7 +49,7 @@ async function main() {
 
   // High-precision refit of the same upload (MCMC subprocess); allow a few minutes.
   const t0 = Date.now();
-  const refit = await fetch(`${base}/api/jobs/${job_id}/refit`, { method: 'POST' });
+  const refit = await fetch(`${base}/api/jobs/${job_id}/refit`, { method: 'POST', headers: { 'x-pareto-client': 'ui' } });
   if (!refit.ok) fail(`refit -> HTTP ${refit.status} ${await refit.text()}`);
   const refit_id = (await refit.json()).job_id;
   const mc = await waitDone(refit_id, 600);
@@ -95,6 +95,18 @@ async function main() {
   const bad = await fetch(`${base}/api/uploads`, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: 'a,b\n1,2\n' });
   if (bad.status !== 400) fail(`bad upload should be 400, got ${bad.status}`);
   ok('bad CSV rejected with 400');
+
+  // CSRF-style guards (audit I7): an upload not declared as text/csv is refused, and a refit
+  // the browser marks as cross-site never gets the X-Pareto-Client header from the proxy.
+  const plain = await fetch(`${base}/api/uploads`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: csv });
+  if (plain.status !== 415) fail(`text/plain upload should be 415, got ${plain.status}`);
+  ok('text/plain upload rejected with 415');
+  const crossSite = await fetch(`${base}/api/jobs/${job_id}/refit`, {
+    method: 'POST',
+    headers: { origin: 'http://evil.example', 'x-pareto-client': 'ui' }
+  });
+  if (crossSite.status !== 403) fail(`cross-site refit should be 403, got ${crossSite.status}`);
+  ok('cross-site refit rejected with 403');
   console.log('SMOKE PASSED');
 }
 

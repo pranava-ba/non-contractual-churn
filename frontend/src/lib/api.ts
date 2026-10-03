@@ -23,9 +23,14 @@ async function parse<T>(res: Response): Promise<T> {
 
 export function createApi(fetchFn: typeof fetch = (...a) => fetch(...a)) {
   async function call<T>(url: string, init?: RequestInit): Promise<T> {
+    // Every request identifies itself as this UI. The API requires the header on
+    // state-changing routes (refit), and a cross-origin page cannot send it without a CORS
+    // preflight. The server-side proxy sets it too (same-origin requests only).
+    const headers = new Headers(init?.headers);
+    headers.set('x-pareto-client', 'ui');
     let res: Response;
     try {
-      res = await fetchFn(url, init);
+      res = await fetchFn(url, { ...init, headers });
     } catch {
       throw new ApiError(0, 'Could not reach the server');
     }

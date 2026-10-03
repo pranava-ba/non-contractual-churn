@@ -2,43 +2,47 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 
 namespace pareto_nbd {
 
-namespace {
+std::string RedisUriFromEnv() {
+    const char* env = std::getenv("PARETO_REDIS_URI");
+    return (env != nullptr && *env != '\0') ? std::string(env) : kTestRedisUri;
+}
 
-// Splits a "redis://host:port" (or bare "host:port", or bare "host") URI into its host and
-// port parts. RedisClient::newRedisClient takes a trantor::InetAddress, not a URI string
-// directly, so this is the glue between the two. Not a general URI parser -- adequate for
-// this project's own kTestRedisUri and docker-compose-style host:port strings only.
-void ParseRedisUri(const std::string& redis_uri, std::string* host, uint16_t* port) {
+RedisEndpoint ParseRedisUri(const std::string& redis_uri) {
+    RedisEndpoint out;
     std::string rest = redis_uri;
     const std::string scheme = "redis://";
     if (rest.rfind(scheme, 0) == 0) {
         rest = rest.substr(scheme.size());
     }
+    // Optional "[user]:password@" (or "password@") credentials before the host.
+    if (auto at = rest.rfind('@'); at != std::string::npos) {
+        const std::string userinfo = rest.substr(0, at);
+        rest = rest.substr(at + 1);
+        const auto colon = userinfo.find(':');
+        out.password = colon == std::string::npos ? userinfo : userinfo.substr(colon + 1);
+    }
 
     auto colon_pos = rest.find(':');
     if (colon_pos == std::string::npos) {
-        *host = rest;
-        *port = 6379;
+        out.host = rest;
     } else {
-        *host = rest.substr(0, colon_pos);
-        *port = static_cast<uint16_t>(std::stoi(rest.substr(colon_pos + 1)));
+        out.host = rest.substr(0, colon_pos);
+        out.port = static_cast<uint16_t>(std::stoi(rest.substr(colon_pos + 1)));
     }
+    return out;
 }
-
-}  // namespace
 
 drogon::nosql::RedisClientPtr ConnectRedis(const std::string& redis_uri) {
     try {
-        std::string host;
-        uint16_t port = 6379;
-        ParseRedisUri(redis_uri, &host, &port);
+        const RedisEndpoint ep = ParseRedisUri(redis_uri);
 
         auto redis = drogon::nosql::RedisClient::newRedisClient(
-            trantor::InetAddress(host, port), 1 /* connection pool size */);
+            trantor::InetAddress(ep.host, ep.port), 1 /* connection pool size */, ep.password);
         // newRedisClient connects asynchronously; force a real round trip with a short
         // deadline so an unreachable Redis fails fast instead of hanging.
         auto promise = std::make_shared<std::promise<bool>>();

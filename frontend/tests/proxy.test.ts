@@ -58,3 +58,44 @@ describe('proxyRequest', () => {
     expect((await res.json()).error).toMatch(/unreachable/i);
   });
 });
+
+describe('proxyRequest X-Pareto-Client marking', () => {
+  const upstreamHeaders = async (req: Request) => {
+    const fetchFn = vi.fn(async () => new Response('{}', { status: 200 }));
+    await proxyRequest(req, '/jobs/1/refit', '', 'http://api.test:8080', fetchFn);
+    return new Headers((fetchFn.mock.calls[0] as unknown as [string, RequestInit])[1].headers);
+  };
+
+  it('marks a request with no Origin (same-origin GET, server-side caller) as the UI', async () => {
+    const sent = await upstreamHeaders(new Request('http://app.test/api/jobs/1'));
+    expect(sent.get('x-pareto-client')).toBe('ui');
+  });
+
+  it('marks a same-origin POST as the UI', async () => {
+    const sent = await upstreamHeaders(
+      new Request('http://app.test/api/jobs/1/refit', {
+        method: 'POST',
+        headers: { origin: 'http://app.test', 'sec-fetch-site': 'same-origin' }
+      })
+    );
+    expect(sent.get('x-pareto-client')).toBe('ui');
+  });
+
+  it('never marks a cross-site request, even one that sent the header itself', async () => {
+    const byOrigin = await upstreamHeaders(
+      new Request('http://app.test/api/jobs/1/refit', {
+        method: 'POST',
+        headers: { origin: 'http://evil.test', 'x-pareto-client': 'ui' }
+      })
+    );
+    expect(byOrigin.has('x-pareto-client')).toBe(false);
+
+    const byFetchSite = await upstreamHeaders(
+      new Request('http://app.test/api/jobs/1/refit', {
+        method: 'POST',
+        headers: { 'sec-fetch-site': 'cross-site' }
+      })
+    );
+    expect(byFetchSite.has('x-pareto-client')).toBe(false);
+  });
+});

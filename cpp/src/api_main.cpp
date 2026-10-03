@@ -53,6 +53,17 @@ std::string SchemaPath() {
 int main() {
     const size_t threads = ApiThreadCount();
 
+    // Listen address: loopback by default (the API is meant to be reached only through the
+    // SvelteKit proxy on the same host); PARETO_API_HOST / PARETO_API_PORT override it.
+    const std::string listen_host = pareto_nbd::ApiListenHostFromEnv();
+    uint16_t listen_port = 0;
+    try {
+        listen_port = pareto_nbd::ApiListenPortFromEnv();
+    } catch (const std::exception& e) {
+        std::cerr << "api_server: " << e.what() << "\n";
+        return 1;
+    }
+
     // Same PARETO_UPLOAD_DIR resolution as the worker, so the two processes always agree on
     // where uploads live regardless of their working directories.
     std::string upload_dir;
@@ -65,8 +76,9 @@ int main() {
     auto storage = std::make_shared<pareto_nbd::LocalDiskStorage>(upload_dir);
     // One Postgres connection per event-loop thread, so concurrent handlers don't serialize
     // on a single connection.
-    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString, threads);
-    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    // PARETO_DB_CONN / PARETO_REDIS_URI override the loopback dev defaults.
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::DbConnStringFromEnv(), threads);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::RedisUriFromEnv());
 
     // ConnectDb/ConnectRedis return nullptr when the service is unreachable. Fail fast here
     // (same pattern as worker_main.cpp) instead of booting a server whose first real request
@@ -92,8 +104,9 @@ int main() {
 
     drogon::app().setClientMaxBodySize(kMaxUploadBytes);
     drogon::app().setThreadNum(threads);
-    drogon::app().addListener("0.0.0.0", 8080);
-    std::cout << "api_server: listening on 0.0.0.0:8080 with " << threads << " IO threads" << std::endl;
+    drogon::app().addListener(listen_host, listen_port);
+    std::cout << "api_server: listening on " << listen_host << ":" << listen_port << " with "
+              << threads << " IO threads" << std::endl;
     drogon::app().run();
     return 0;
 }

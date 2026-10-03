@@ -17,6 +17,12 @@ namespace pareto_nbd::test {
 
 std::string TestServerBaseUrl() { return "http://127.0.0.1:18080"; }
 
+std::shared_ptr<pareto_nbd::ConcurrencyLimiter> TestUploadLimiter() {
+    static auto limiter = std::make_shared<pareto_nbd::ConcurrencyLimiter>(
+        pareto_nbd::kDefaultMaxConcurrentUploads);
+    return limiter;
+}
+
 }  // namespace pareto_nbd::test
 
 namespace {
@@ -51,7 +57,8 @@ public:
         // kTestJobQueueKey, NOT the production kJobQueueKey: POST /uploads in this test
         // binary must never feed (or be drained by) a real `worker` process sharing Redis.
         pareto_nbd::RegisterApiRoutes(storage, db, redis, pareto_nbd::kTestJobQueueKey,
-                                       pareto_nbd::kTestSlowJobQueueKey);
+                                       pareto_nbd::kTestSlowJobQueueKey,
+                                       pareto_nbd::test::TestUploadLimiter());
         // Mirror api_main.cpp's production server settings (see its comments for the
         // reasoning) so endpoint tests exercise the same body-size limit and multi-threaded
         // event loop the real binary runs with.

@@ -18,7 +18,9 @@ Then, from `frontend/`:
     npm run dev                                # http://localhost:5173
 
 The browser only calls its own origin under `/api/*`; the server forwards to the Drogon API
-(`API_BASE_URL`, default `http://localhost:8080`). The API has no CORS support by design.
+(`API_BASE_URL`, default `http://127.0.0.1:8080`, where `api_server` listens by default). The API
+has no CORS support by design. It requires `Content-Type: text/csv` on uploads and
+`X-Pareto-Client: ui` on refits; the proxy adds that header to same-origin requests only.
 
 ## Tests
 

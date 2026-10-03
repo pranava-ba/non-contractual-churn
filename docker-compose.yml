@@ -1,3 +1,7 @@
+# Dev stack. Both services publish on 127.0.0.1 only (never 0.0.0.0): the Postgres password
+# below is a fixed dev value and Redis has no password, so neither may be reachable from the
+# network. For any non-loopback deployment set POSTGRES_PASSWORD / PARETO_DB_CONN to a real
+# secret and give Redis `requirepass` (PARETO_REDIS_URI=redis://:<password>@host:port).
 services:
   postgres:
     image: postgres:16-alpine
@@ -6,13 +10,13 @@ services:
       POSTGRES_PASSWORD: pareto_nbd_dev
       POSTGRES_DB: pareto_nbd
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pareto_nbd_pg_data:/var/lib/postgresql/data
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
 volumes:
   pareto_nbd_pg_data:

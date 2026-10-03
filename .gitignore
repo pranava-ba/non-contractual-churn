@@ -109,3 +109,8 @@ frontend/build/
 
 # C++ test scratch dirs
 cpp/data/
+
+# Runtime upload storage and the test suites' upload scratch roots (api_server/worker default
+# PARETO_UPLOAD_DIR is ./data/uploads; tests write data/test_*uploads*/).
+data/uploads/
+data/test_*uploads*/

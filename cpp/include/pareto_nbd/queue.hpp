@@ -1,13 +1,29 @@
 #pragma once
 #include <drogon/nosql/RedisClient.h>
+#include <cstdint>
 #include <optional>
 #include <string>
 
 namespace pareto_nbd {
 
-// Local dev Redis URI, matching docker-compose.yml's redis service (Task 1).
-// Production wiring (env-var override) is a Phase-4-hardening concern, not this plan's.
+// Local dev Redis URI, matching docker-compose.yml's redis service (Task 1). The test binary
+// always uses it; the api_server and worker binaries use RedisUriFromEnv().
 inline const std::string kTestRedisUri = "redis://127.0.0.1:6379";
+
+// The Redis URI for api_server and worker: PARETO_REDIS_URI when set and non-empty, else the
+// dev default kTestRedisUri. The dev Redis has no password, so it must stay on loopback; any
+// other deployment should set `requirepass` (see CHANGELOG).
+std::string RedisUriFromEnv();
+
+// "redis://[[user]:password@]host[:port]" (scheme optional, port default 6379) split into the
+// parts RedisClient::newRedisClient takes. host must be an IP address (trantor::InetAddress
+// does not resolve names). Not a general URI parser.
+struct RedisEndpoint {
+    std::string host;
+    uint16_t port = 6379;
+    std::string password;
+};
+RedisEndpoint ParseRedisUri(const std::string& redis_uri);
 
 // The production job queue: POST /uploads pushes here and the real `worker` binary consumes
 // from here. Every production caller uses this key via EnqueueJob/DequeueJob's defaults.

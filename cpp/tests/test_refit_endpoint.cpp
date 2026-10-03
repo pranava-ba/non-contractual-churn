@@ -12,11 +12,14 @@
 #include "test_server_fixture.hpp"
 
 namespace {
-drogon::HttpResponsePtr PostRefit(const std::string& id) {
+// Sends the X-Pareto-Client: ui header the frontend adds (the refit route requires it)
+// unless with_client_header is false.
+drogon::HttpResponsePtr PostRefit(const std::string& id, bool with_client_header = true) {
     auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
     auto req = drogon::HttpRequest::newHttpRequest();
     req->setMethod(drogon::Post);
     req->setPath("/jobs/" + id + "/refit");
+    if (with_client_header) req->addHeader("X-Pareto-Client", "ui");
     auto [result, response] = client->sendRequest(req, 5.0);
     REQUIRE(result == drogon::ReqResult::Ok);
     return response;
@@ -72,7 +75,10 @@ TEST_CASE("POST /jobs/{id}/refit rejects bad, unknown and unfinished jobs", "[ap
     REQUIRE(PostRefit("not-a-uuid")->getStatusCode() == drogon::k400BadRequest);
     REQUIRE(PostRefit("00000000-0000-0000-0000-000000000099")->getStatusCode() == drogon::k404NotFound);
     for (const char* st : {"queued", "running", "failed"}) {
-        REQUIRE(PostRefit(InsertJob(db, st))->getStatusCode() == drogon::k409Conflict);
+        auto resp = PostRefit(InsertJob(db, st));
+        REQUIRE(resp->getStatusCode() == drogon::k409Conflict);
+        REQUIRE(nlohmann::json::parse(resp->getBody())["error"] ==
+                "only a finished job can be refit");
     }
 }
 
@@ -148,6 +154,7 @@ int PostRefitStatus(const std::string& id) {
     auto req = drogon::HttpRequest::newHttpRequest();
     req->setMethod(drogon::Post);
     req->setPath("/jobs/" + id + "/refit");
+    req->addHeader("X-Pareto-Client", "ui");
     auto [result, response] = client->sendRequest(req, 10.0);
     if (result != drogon::ReqResult::Ok) return 0;
     return static_cast<int>(response->getStatusCode());
@@ -249,4 +256,37 @@ TEST_CASE("a failed refit INSERT is a 409 exactly when a refit is pending", "[ap
         pareto_nbd::kDefaultBusinessId, src);
     REQUIRE(pareto_nbd::IsPendingRefitConflict(db, src, other));
     db->execSqlSync("UPDATE jobs SET status = 'failed' WHERE source_job_id = $1::uuid", src);
+}
+
+// ---- Hardening Task 3 (audit I7): the refit route requires X-Pareto-Client: ui ----
+
+TEST_CASE("POST /jobs/{id}/refit without the X-Pareto-Client header is refused with 403",
+          "[api][refit][i7]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    StoreUpload("uploads/x.csv");
+    std::string src = InsertJob(db, "done");
+
+    // A cross-origin page can POST here without a preflight, but cannot add a custom header.
+    auto resp = PostRefit(src, /*with_client_header=*/false);
+    REQUIRE(resp->getStatusCode() == drogon::k403Forbidden);
+    REQUIRE(nlohmann::json::parse(resp->getBody())["error"] ==
+            "missing or invalid X-Pareto-Client header");
+
+    // A wrong value is refused the same way.
+    auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Post);
+    req->setPath("/jobs/" + src + "/refit");
+    req->addHeader("X-Pareto-Client", "evil");
+    auto [result, wrong] = client->sendRequest(req, 5.0);
+    REQUIRE(result == drogon::ReqResult::Ok);
+    REQUIRE(wrong->getStatusCode() == drogon::k403Forbidden);
+
+    // Nothing was inserted or queued.
+    REQUIRE(db->execSqlSync("SELECT count(*) AS n FROM jobs WHERE source_job_id = $1::uuid",
+                            src)[0]["n"].as<int>() == 0);
+    REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestSlowJobQueueKey).has_value());
 }

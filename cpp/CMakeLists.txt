@@ -107,6 +107,7 @@ add_executable(unit_tests
     tests/test_results_endpoint.cpp
     tests/test_summary_endpoint.cpp
     tests/test_export_endpoint.cpp
+    tests/test_api_config.cpp
     tests/test_forecast.cpp
     tests/test_predictive.cpp
     tests/test_interval.cpp

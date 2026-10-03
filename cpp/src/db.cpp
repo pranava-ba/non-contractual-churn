@@ -1,6 +1,7 @@
 #include "pareto_nbd/db.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <future>
@@ -9,6 +10,11 @@
 #include <thread>
 
 namespace pareto_nbd {
+
+std::string DbConnStringFromEnv() {
+    const char* env = std::getenv("PARETO_DB_CONN");
+    return (env != nullptr && *env != '\0') ? std::string(env) : kTestConnString;
+}
 
 drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size) {
     try {

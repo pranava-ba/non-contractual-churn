@@ -57,7 +57,7 @@ bool LocalDiskStorage::Exists(const std::string& key) {
     return fs::exists(fs::path(root_dir_) / rel, ec);
 }
 
-void LocalDiskStorage::Put(const std::string& key, const std::string& bytes) {
+void LocalDiskStorage::Put(const std::string& key, std::string_view bytes) {
     const fs::path target = RequirePath(root_dir_, key);
     fs::create_directories(target.parent_path());
 

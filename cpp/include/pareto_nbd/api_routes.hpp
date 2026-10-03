@@ -2,13 +2,63 @@
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
 
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/queue.hpp"
 #include "pareto_nbd/storage.hpp"
 
 namespace pareto_nbd {
+
+// Address api_server listens on: PARETO_API_HOST (default 127.0.0.1, loopback only -- the
+// API is meant to sit behind the SvelteKit proxy on the same host).
+std::string ApiListenHostFromEnv();
+// Port api_server listens on: PARETO_API_PORT (default 8080). Throws std::invalid_argument
+// when it is set but not an integer in 1..65535.
+uint16_t ApiListenPortFromEnv();
+
+// Default number of POST /uploads requests that may store and validate a CSV at the same time.
+inline constexpr size_t kDefaultMaxConcurrentUploads = 4;
+// PARETO_MAX_CONCURRENT_UPLOADS when it is a positive integer, else kDefaultMaxConcurrentUploads.
+size_t MaxConcurrentUploadsFromEnv();
+
+// Counts in-flight holders of a scarce resource (here: upload validations) against a fixed
+// limit. Lock-free; safe to share between IO threads. Use it through ConcurrencyGuard.
+class ConcurrencyLimiter {
+public:
+    explicit ConcurrencyLimiter(size_t limit) : limit_(limit) {}
+    // Takes a slot if fewer than Limit() are in use; false (and nothing taken) otherwise.
+    bool TryAcquire();
+    // Returns a slot taken by a successful TryAcquire.
+    void Release();
+    size_t InUse() const { return in_use_.load(); }
+    size_t Limit() const { return limit_; }
+
+private:
+    const size_t limit_;
+    std::atomic<size_t> in_use_{0};
+};
+
+// RAII slot: tries to acquire on construction and releases on destruction if it got one.
+class ConcurrencyGuard {
+public:
+    explicit ConcurrencyGuard(ConcurrencyLimiter& limiter)
+        : limiter_(limiter), acquired_(limiter.TryAcquire()) {}
+    ~ConcurrencyGuard() {
+        if (acquired_) limiter_.Release();
+    }
+    ConcurrencyGuard(const ConcurrencyGuard&) = delete;
+    ConcurrencyGuard& operator=(const ConcurrencyGuard&) = delete;
+    bool Acquired() const { return acquired_; }
+
+private:
+    ConcurrencyLimiter& limiter_;
+    const bool acquired_;
+};
 
 // Builds a Drogon JSON response from an nlohmann::json body (this project uses nlohmann
 // everywhere else; Drogon's own newHttpJsonResponse expects JsonCpp, a different library).
@@ -30,11 +80,17 @@ bool IsPendingRefitConflict(drogon::orm::DbClientPtr db, const std::string& sour
 // consumes -- while the test fixture passes kTestJobQueueKey so test runs never interfere
 // with a live worker process. slow_queue_key is the slow lane: jobs whose fit will be MCMC
 // (IsSlowLane) and every refit go there instead, defaulting to kSlowJobQueueKey (the test
-// fixture passes kTestSlowJobQueueKey).
+// fixture passes kTestSlowJobQueueKey). upload_limiter caps concurrent upload validations
+// (429 beyond it); nullptr means a limiter of MaxConcurrentUploadsFromEnv() slots.
+//
+// Request guards: POST /uploads requires Content-Type: text/csv (415 otherwise) and
+// POST /jobs/{id}/refit requires X-Pareto-Client: ui (403 otherwise). Neither can be sent by a
+// cross-origin page without a CORS preflight, which this API never answers.
 void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
-                        drogon::orm::DbClientPtr db,
-                        drogon::nosql::RedisClientPtr redis,
-                        const std::string& queue_key = kJobQueueKey,
-                        const std::string& slow_queue_key = kSlowJobQueueKey);
+                       drogon::orm::DbClientPtr db,
+                       drogon::nosql::RedisClientPtr redis,
+                       const std::string& queue_key = kJobQueueKey,
+                       const std::string& slow_queue_key = kSlowJobQueueKey,
+                       std::shared_ptr<ConcurrencyLimiter> upload_limiter = nullptr);
 
 }  // namespace pareto_nbd

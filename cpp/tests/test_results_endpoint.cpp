@@ -217,3 +217,100 @@ TEST_CASE("GET /jobs/{id}/results rejects invalid sort, order and quality values
     REQUIRE(GetResultsWith(job_id, {{"quality", "great"}})->getStatusCode() ==
             drogon::k400BadRequest);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Hardening Task 3 (audit I5): bounded paging, 64-bit offset, 400 on malformed paging input.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// A done job with n result rows, inserted set-wise (generate_series) so large cohorts are cheap.
+std::string InsertDoneJobWithRows(const drogon::orm::DbClientPtr& db, int n) {
+    std::string job_id = db->execSqlSync(
+        "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, 'done', 'x') "
+        "RETURNING id",
+        pareto_nbd::kDefaultBusinessId)[0]["id"].as<std::string>();
+    db->execSqlSync(
+        "INSERT INTO customers (business_id, external_customer_id, first_seen_job_id) "
+        "SELECT $1::uuid, 'pg-' || $2::text || '-' || lpad(g::text, 6, '0'), $2::uuid "
+        "FROM generate_series(1, $3::int) AS g",
+        pareto_nbd::kDefaultBusinessId, job_id, n);
+    db->execSqlSync(
+        "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, "
+        "clv_point, clv_lower, clv_upper, model_params, data_quality) "
+        "SELECT $1::uuid, c.id, 1.0, 0.5, 2.0, 2.0, 2.0, '{}'::jsonb, 'ok' "
+        "FROM customers c WHERE c.first_seen_job_id = $1::uuid",
+        job_id);
+    return job_id;
+}
+
+}  // namespace
+
+TEST_CASE("GET /jobs/{id}/results clamps page_size to 500 and reports the clamped value",
+          "[api][results][i5]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    const std::string job_id = InsertDoneJobWithRows(db, 501);
+
+    auto resp = GetResults(job_id, "1", "100000");
+    REQUIRE(resp->getStatusCode() == drogon::k200OK);
+    auto body = nlohmann::json::parse(resp->getBody());
+    REQUIRE(body["page_size"] == 500);
+    REQUIRE(body["total"] == 501);
+    REQUIRE(body["customers"].size() == 500);
+
+    // The clamped size is also what the offset is computed from: page 2 holds the 501st row.
+    auto page2 = nlohmann::json::parse(GetResults(job_id, "2", "100000")->getBody());
+    REQUIRE(page2["customers"].size() == 1);
+    REQUIRE(page2["customers"][0]["customer_id"] == "pg-" + job_id + "-000501");
+}
+
+TEST_CASE("GET /jobs/{id}/results never overflows the offset (audit I5 scenario A)",
+          "[api][results][i5]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    const std::string job_id = InsertDoneJobWithRows(db, 3);
+
+    // (3-1) * 1500000000 overflowed a 32-bit int: Postgres saw a negative OFFSET and the
+    // request failed with 500.
+    auto resp = GetResults(job_id, "3", "1500000000");
+    REQUIRE(resp->getStatusCode() == drogon::k200OK);
+    auto body = nlohmann::json::parse(resp->getBody());
+    REQUIRE(body["page"] == 3);
+    REQUIRE(body["page_size"] == 500);
+    REQUIRE(body["total"] == 3);
+    REQUIRE(body["customers"].empty());
+
+    // A page number beyond int64 is clamped (to a bound where the offset still fits int64),
+    // not rejected and not wrapped.
+    auto huge = GetResults(job_id, "99999999999999999999999", "500");
+    REQUIRE(huge->getStatusCode() == drogon::k200OK);
+    auto huge_body = nlohmann::json::parse(huge->getBody());
+    REQUIRE(huge_body["page"].get<int64_t>() > 1);
+    REQUIRE(huge_body["customers"].empty());
+}
+
+TEST_CASE("GET /jobs/{id}/results rejects non-numeric, zero or negative paging with 400",
+          "[api][results][i5]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    const std::string job_id = InsertDoneJobWithRows(db, 1);
+
+    const std::pair<std::string, std::string> bad[] = {
+        {"abc", "10"}, {"1", "abc"}, {"-1", "10"}, {"1", "-5"},
+        {"0", "10"},   {"1", "0"},   {"1.5", "10"}, {"2x", "10"}};
+    for (const auto& [page, page_size] : bad) {
+        INFO("page=" << page << " page_size=" << page_size);
+        auto resp = GetResults(job_id, page, page_size);
+        REQUIRE(resp->getStatusCode() == drogon::k400BadRequest);
+        REQUIRE(nlohmann::json::parse(resp->getBody())["error"] ==
+                "page and page_size must be positive integers");
+    }
+    // Omitted parameters still mean the defaults.
+    auto dflt = nlohmann::json::parse(GetResults(job_id)->getBody());
+    REQUIRE(dflt["page"] == 1);
+    REQUIRE(dflt["page_size"] == 50);
+}

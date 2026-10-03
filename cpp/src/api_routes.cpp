@@ -1,8 +1,14 @@
 #include "pareto_nbd/api_routes.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <map>
+#include <stdexcept>
 #include <regex>
 #include <set>
 #include <string>
@@ -27,7 +33,87 @@ drogon::HttpResponsePtr JsonResponse(const nlohmann::json& body, drogon::HttpSta
     return resp;
 }
 
+std::string ApiListenHostFromEnv() {
+    const char* env = std::getenv("PARETO_API_HOST");
+    return (env != nullptr && *env != '\0') ? std::string(env) : std::string("127.0.0.1");
+}
+
+uint16_t ApiListenPortFromEnv() {
+    const char* env = std::getenv("PARETO_API_PORT");
+    if (env == nullptr || *env == '\0') return 8080;
+    const std::string_view s(env);
+    unsigned long value = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
+    if (ec != std::errc() || ptr != s.data() + s.size() || value < 1 || value > 65535) {
+        throw std::invalid_argument("PARETO_API_PORT must be an integer in 1..65535, got '" +
+                                    std::string(s) + "'");
+    }
+    return static_cast<uint16_t>(value);
+}
+
+size_t MaxConcurrentUploadsFromEnv() {
+    const char* env = std::getenv("PARETO_MAX_CONCURRENT_UPLOADS");
+    if (env == nullptr || *env == '\0') return kDefaultMaxConcurrentUploads;
+    const std::string_view s(env);
+    size_t value = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
+    if (ec != std::errc() || ptr != s.data() + s.size() || value == 0) {
+        return kDefaultMaxConcurrentUploads;
+    }
+    return value;
+}
+
+bool ConcurrencyLimiter::TryAcquire() {
+    size_t current = in_use_.load();
+    while (current < limit_) {
+        if (in_use_.compare_exchange_weak(current, current + 1)) return true;
+    }
+    return false;
+}
+
+void ConcurrencyLimiter::Release() { in_use_.fetch_sub(1); }
+
 namespace {
+
+// /jobs/{id}/results paging bounds. kMaxPage keeps (page - 1) * page_size inside int64 for any
+// page_size up to kMaxPageSize, so the OFFSET can never overflow.
+constexpr int64_t kDefaultPageSize = 50;
+constexpr int64_t kMaxPageSize = 500;
+constexpr int64_t kMaxPage = (std::numeric_limits<int64_t>::max)() / kMaxPageSize;
+
+// Parses a paging parameter: only plain decimal digits with a value >= 1 are accepted (no
+// sign, no fraction, no trailing junk). A value too large for int64 saturates to INT64_MAX --
+// it is still a positive integer, and the caller clamps it anyway.
+bool ParsePositiveInt(std::string_view s, int64_t& out) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+    if (ec == std::errc::result_out_of_range) {
+        out = (std::numeric_limits<int64_t>::max)();
+        return true;
+    }
+    return ec == std::errc() && out >= 1;
+}
+
+// True when a Content-Type header names text/csv, ignoring letter case, surrounding spaces and
+// any parameters ("text/csv; charset=utf-8").
+bool IsCsvContentType(std::string_view header) {
+    header = header.substr(0, header.find(';'));
+    while (!header.empty() && std::isspace(static_cast<unsigned char>(header.front()))) {
+        header.remove_prefix(1);
+    }
+    while (!header.empty() && std::isspace(static_cast<unsigned char>(header.back()))) {
+        header.remove_suffix(1);
+    }
+    constexpr std::string_view kCsv = "text/csv";
+    if (header.size() != kCsv.size()) return false;
+    for (size_t i = 0; i < kCsv.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(header[i])) != kCsv[i]) return false;
+    }
+    return true;
+}
 
 // Pushes job_id onto the queue. On failure marks the already-inserted row failed (so
 // GET /jobs/{id} tells the truth) and returns the 503 response to send, else nullptr.
@@ -144,6 +230,93 @@ nlohmann::json BuildHistogram(const drogon::orm::DbClientPtr& db, const std::str
     return {{"edges", edges}, {"counts", counts}};
 }
 
+// State of one /jobs/{id}/export.csv download. The CSV is produced one keyset page of
+// kExportPageRows rows at a time, ordered by (external_customer_id, customer uuid): each page
+// starts strictly after the last key of the previous one, so no row is repeated or skipped
+// across page boundaries, and only one page (its Result and its CSV text) is ever in memory.
+// The uuid tiebreaker keeps the key unique even if an external id ever repeated within a job.
+class CsvExportStream {
+public:
+    static constexpr int kExportPageRows = 10000;
+
+    CsvExportStream(drogon::orm::DbClientPtr db, std::string job_id)
+        : db_(std::move(db)), job_id_(std::move(job_id)) {
+        buf_ =
+            "customer_id,expected_purchases,p_alive,clv_point,clv_lower,clv_upper,"
+            "data_quality\n";
+    }
+
+    // Fetches and formats the next page into the buffer (sets done_ after the last page).
+    void FillNextPage() {
+        static const std::string kSelect =
+            "SELECT c.external_customer_id, c.id::text AS cid, fr.expected_purchases, "
+            "fr.p_alive, fr.clv_point, fr.clv_lower, fr.clv_upper, fr.data_quality "
+            "FROM forecast_results fr JOIN customers c ON c.id = fr.customer_id "
+            "WHERE fr.job_id = $1::uuid ";
+        static const std::string kOrder =
+            "ORDER BY c.external_customer_id, c.id LIMIT " + std::to_string(kExportPageRows);
+        const drogon::orm::Result rows =
+            first_page_
+                ? db_->execSqlSync(kSelect + kOrder, job_id_)
+                : db_->execSqlSync(
+                      kSelect + "AND (c.external_customer_id, c.id) > ($2::text, $3::uuid) " +
+                          kOrder,
+                      job_id_, last_external_id_, last_customer_id_);
+        first_page_ = false;
+        buf_.erase(0, pos_);  // keep anything not yet sent (the header, for the first page)
+        pos_ = 0;
+        for (const auto& row : rows) {
+            buf_ += EscapeCsvField(row["external_customer_id"].as<std::string>());
+            for (const char* col :
+                 {"expected_purchases", "p_alive", "clv_point", "clv_lower", "clv_upper"}) {
+                buf_ += ',';
+                buf_ += FormatDouble(row[col].as<double>());
+            }
+            buf_ += ',';
+            buf_ += EscapeCsvField(row["data_quality"].as<std::string>());
+            buf_ += '\n';
+        }
+        if (rows.size() < static_cast<size_t>(kExportPageRows)) {
+            done_ = true;
+        } else {
+            last_external_id_ = rows[rows.size() - 1]["external_customer_id"].as<std::string>();
+            last_customer_id_ = rows[rows.size() - 1]["cid"].as<std::string>();
+        }
+    }
+
+    // Drogon's stream callback: copies up to `len` bytes into `out`, fetching the next page
+    // when the buffer is drained. Returns 0 at the end of the export. A database failure after
+    // the first page cannot turn into an HTTP error any more (the 200 header is already sent),
+    // so the export ends with a visible "#ERROR" line instead of looking complete.
+    size_t Read(char* out, size_t len) {
+        try {
+            while (pos_ >= buf_.size()) {
+                if (done_) return 0;
+                FillNextPage();
+            }
+        } catch (const std::exception& e) {
+            LOG_ERROR << "export of job " << job_id_ << " interrupted: " << e.what();
+            buf_ = "#ERROR: export interrupted, please download again\n";
+            pos_ = 0;
+            done_ = true;
+        }
+        const size_t n = (std::min)(len, buf_.size() - pos_);
+        std::memcpy(out, buf_.data() + pos_, n);
+        pos_ += n;
+        return n;
+    }
+
+private:
+    drogon::orm::DbClientPtr db_;
+    std::string job_id_;
+    std::string buf_;
+    size_t pos_ = 0;
+    bool first_page_ = true;
+    bool done_ = false;
+    std::string last_external_id_;
+    std::string last_customer_id_;
+};
+
 }  // namespace
 
 bool IsPendingRefitConflict(drogon::orm::DbClientPtr db, const std::string& source_job_id,
@@ -161,10 +334,14 @@ bool IsPendingRefitConflict(drogon::orm::DbClientPtr db, const std::string& sour
 }
 
 void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
-                        drogon::orm::DbClientPtr db,
-                        drogon::nosql::RedisClientPtr redis,
-                        const std::string& queue_key,
-                        const std::string& slow_queue_key) {
+                       drogon::orm::DbClientPtr db,
+                       drogon::nosql::RedisClientPtr redis,
+                       const std::string& queue_key,
+                       const std::string& slow_queue_key,
+                       std::shared_ptr<ConcurrencyLimiter> upload_limiter) {
+    if (!upload_limiter) {
+        upload_limiter = std::make_shared<ConcurrencyLimiter>(MaxConcurrentUploadsFromEnv());
+    }
     drogon::app().registerHandler(
         "/healthz",
         [](const drogon::HttpRequestPtr&,
@@ -191,12 +368,23 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // (validation only, result discarded) and once for real in the worker. Parsing a CSV is
     // cheap relative to the AmortizedModel/Gamma-Gamma stages, and keeping validation
     // synchronous in the request path matters more than saving one parse pass.
+    //
+    // Guards (audit I7, M3): the body must be declared Content-Type: text/csv (415 otherwise --
+    // a cross-origin page can only send text/plain or a form type without a CORS preflight),
+    // and at most upload_limiter->Limit() uploads store and validate at once (429 beyond it).
+    // The body is written straight from Drogon's view of it, never copied into a std::string.
     drogon::app().registerHandler(
         "/uploads",
-        [storage, db, redis, queue_key, slow_queue_key](
+        [storage, db, redis, queue_key, slow_queue_key, upload_limiter](
             const drogon::HttpRequestPtr& req,
             std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
-            std::string body(req->getBody());
+            if (!IsCsvContentType(req->getHeader("content-type"))) {
+                callback(JsonResponse(
+                    {{"error", "request body must be sent with Content-Type: text/csv"}},
+                    drogon::k415UnsupportedMediaType));
+                return;
+            }
+            const std::string_view body = req->getBody();
             if (body.empty()) {
                 callback(
                     JsonResponse({{"error", "empty request body"}}, drogon::k400BadRequest));
@@ -219,6 +407,15 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 callback(JsonResponse(
                     {{"error", "interval_mode must be one of: auto, conformal, parametric, none"}},
                     drogon::k400BadRequest));
+                return;
+            }
+
+            // Held until the response is sent: covers the disk write, the validation parse and
+            // the job insert/enqueue.
+            ConcurrencyGuard upload_slot(*upload_limiter);
+            if (!upload_slot.Acquired()) {
+                callback(JsonResponse({{"error", "too many uploads in progress, retry shortly"}},
+                                      drogon::k429TooManyRequests));
                 return;
             }
 
@@ -340,13 +537,24 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // finished job. The new job's source_job_id points back at the original so the two can be
     // compared. Only a 'done' job can be refit (a queued/running one has no result to improve on
     // and a failed one failed for reasons a refit won't fix).
+    //
+    // Requires the header X-Pareto-Client: ui (403 otherwise, audit I7). The frontend sends it
+    // on every request; a cross-origin page cannot add a custom header without a CORS
+    // preflight, so it can no longer queue refits through a simple POST.
     drogon::app().registerHandler(
         "/jobs/{id}/refit",
-        [db, redis, slow_queue_key, storage](const drogon::HttpRequestPtr&,
-                               std::function<void(const drogon::HttpResponsePtr&)>&& callback,
-                               const std::string& id) {
+        [db, redis, slow_queue_key, storage](
+            const drogon::HttpRequestPtr& req,
+            std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+            const std::string& id) {
+            if (req->getHeader("x-pareto-client") != "ui") {
+                callback(JsonResponse({{"error", "missing or invalid X-Pareto-Client header"}},
+                                      drogon::k403Forbidden));
+                return;
+            }
             if (!IsValidUuidFormat(id)) {
-                callback(JsonResponse({{"error", "invalid job id format"}}, drogon::k400BadRequest));
+                callback(
+                    JsonResponse({{"error", "invalid job id format"}}, drogon::k400BadRequest));
                 return;
             }
             auto rows = db->execSqlSync(
@@ -364,8 +572,9 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             }
             if (!rows[0]["fit_method"].isNull() &&
                 rows[0]["fit_method"].as<std::string>() == "mcmc") {
-                callback(JsonResponse({{"error", "this job was already fitted with high-precision MCMC"}},
-                                       drogon::k409Conflict));
+                callback(JsonResponse(
+                    {{"error", "this job was already fitted with high-precision MCMC"}},
+                    drogon::k409Conflict));
                 return;
             }
             // Above the hard MCMC ceiling the refit would only fall back to the same amortized
@@ -374,8 +583,9 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             if (!rows[0]["n_customers"].isNull() &&
                 rows[0]["n_customers"].as<int64_t>() >
                     static_cast<int64_t>(pareto_nbd::kMcmcMaxCustomers)) {
-                callback(JsonResponse({{"error", "this cohort is too large for the high-precision fit"}},
-                                       drogon::k409Conflict));
+                callback(JsonResponse(
+                    {{"error", "this cohort is too large for the high-precision fit"}},
+                    drogon::k409Conflict));
                 return;
             }
             // The refit re-reads the original upload, so fail fast (before inserting a job that
@@ -394,8 +604,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 auto ins = db->execSqlSync(
                     "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode, "
                     "source_job_id, n_customers) "
-                    "SELECT $1::uuid, 'queued', upload_path, 'mcmc', interval_mode, id, n_customers "
-                    "FROM jobs WHERE id = $2::uuid RETURNING id",
+                    "SELECT $1::uuid, 'queued', upload_path, 'mcmc', interval_mode, id, "
+                    "n_customers FROM jobs WHERE id = $2::uuid RETURNING id",
                     pareto_nbd::kDefaultBusinessId, id);
                 if (ins.empty()) {
                     // The source row vanished between the SELECT above and this INSERT.
@@ -406,7 +616,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             } catch (const drogon::orm::Failure& e) {
                 if (!IsPendingRefitConflict(db, id, e.what())) throw;
                 callback(JsonResponse({{"error", "a refit of this job is already in progress"}},
-                                       drogon::k409Conflict));
+                                      drogon::k409Conflict));
                 return;
             }
             if (auto fail = EnqueueOrFailResponse(db, redis, slow_queue_key, new_id)) {
@@ -434,24 +644,23 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
 
-            int page = 1;
-            int page_size = 50;
-            if (auto p = req->getParameter("page"); !p.empty()) {
-                try {
-                    page = std::stoi(p);
-                } catch (const std::exception&) {
-                    page = 1;
-                }
+            // Paging (audit I5): an omitted parameter means its default; anything else must be a
+            // positive integer (400 otherwise, never a silent default). page_size is clamped to
+            // kMaxPageSize so one request can never materialise a whole cohort, and page to
+            // kMaxPage so the int64 offset below cannot overflow. Both clamped values are echoed.
+            int64_t page = 1;
+            int64_t page_size = kDefaultPageSize;
+            const std::string page_param = req->getParameter("page");
+            const std::string page_size_param = req->getParameter("page_size");
+            if ((!page_param.empty() && !ParsePositiveInt(page_param, page)) ||
+                (!page_size_param.empty() && !ParsePositiveInt(page_size_param, page_size))) {
+                callback(JsonResponse({{"error", "page and page_size must be positive integers"}},
+                                      drogon::k400BadRequest));
+                return;
             }
-            if (auto ps = req->getParameter("page_size"); !ps.empty()) {
-                try {
-                    page_size = std::stoi(ps);
-                } catch (const std::exception&) {
-                    page_size = 50;
-                }
-            }
-            if (page < 1) page = 1;
-            if (page_size < 1) page_size = 50;
+            page_size = (std::min)(page_size, kMaxPageSize);
+            page = (std::min)(page, kMaxPage);
+            const int64_t offset = (page - 1) * page_size;
 
             // Sort/filter params. `sort` is mapped through a fixed whitelist -- the ORDER BY
             // clause is the only part of this query built by string concatenation, and only
@@ -501,24 +710,23 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 "AND position(lower($3::text) in lower(c.external_customer_id)) > 0";
 
             auto count_rows = db->execSqlSync(
-                "SELECT count(*) FROM forecast_results fr JOIN customers c ON c.id = fr.customer_id "
-                "WHERE " + where,
+                "SELECT count(*) FROM forecast_results fr "
+                "JOIN customers c ON c.id = fr.customer_id WHERE " + where,
                 id, quality, search);
             int64_t total = count_rows[0]["count"].as<int64_t>();
 
-            // $4/$5 are cast explicitly: LIMIT/OFFSET default to Postgres's `bigint`, but the
-            // wire-protocol parameter drogon sends for a C++ `int` is a 4-byte int32 -- left
-            // uncast, that byte-count mismatch makes libpq fail to parse the bound message
-            // ("insufficient data left in message... parameter $2"), caught empirically while
-            // testing this route with a real page_size. `order` is safe to concatenate: it was
-            // validated above to be exactly "asc" or "desc".
+            // $4/$5 are cast explicitly to match the 8-byte int64 parameters drogon sends
+            // (LIMIT/OFFSET are Postgres `bigint`; a width mismatch makes libpq fail to parse
+            // the bound message, "insufficient data left in message"). The offset is computed in
+            // int64 from clamped values, so it can never wrap negative. `order` is safe to
+            // concatenate: it was validated above to be exactly "asc" or "desc".
             auto rows = db->execSqlSync(
                 "SELECT c.external_customer_id, fr.expected_purchases, fr.p_alive, "
                 "fr.clv_point, fr.clv_lower, fr.clv_upper, fr.data_quality "
                 "FROM forecast_results fr JOIN customers c ON c.id = fr.customer_id "
                 "WHERE " + where + " ORDER BY " + sort_it->second + " " + order +
-                    ", c.external_customer_id ASC LIMIT $4::int OFFSET $5::int",
-                id, quality, search, page_size, (page - 1) * page_size);
+                    ", c.external_customer_id ASC LIMIT $4::bigint OFFSET $5::bigint",
+                id, quality, search, page_size, offset);
 
             nlohmann::json customers = nlohmann::json::array();
             for (const auto& row : rows) {
@@ -571,9 +779,12 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
 
             auto agg = db->execSqlSync(
                 "SELECT count(*)::bigint AS n, "
-                "COALESCE(avg(fr.p_alive) FILTER (WHERE " + kValidForecast + "), 0)::float8 AS mean_p, "
-                "COALESCE(sum(fr.expected_purchases) FILTER (WHERE " + kValidForecast + "), 0)::float8 AS sum_ep, "
-                "COALESCE(sum(fr.clv_point) FILTER (WHERE " + kValidClv + "), 0)::float8 AS sum_clv, "
+                "COALESCE(avg(fr.p_alive) FILTER (WHERE " + kValidForecast +
+                    "), 0)::float8 AS mean_p, "
+                "COALESCE(sum(fr.expected_purchases) FILTER (WHERE " + kValidForecast +
+                    "), 0)::float8 AS sum_ep, "
+                "COALESCE(sum(fr.clv_point) FILTER (WHERE " + kValidClv +
+                    "), 0)::float8 AS sum_clv, "
                 "COALESCE(bool_or(fr.clv_upper > fr.clv_lower), false) AS has_interval "
                 "FROM forecast_results fr WHERE fr.job_id = $1::uuid",
                 id);
@@ -615,9 +826,15 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // per-row flag -- see /jobs/{id}/results). Free-text fields go through EscapeCsvField
     // (RFC 4180 quoting + formula-injection guard); numeric fields through FormatDouble
     // (shortest round-trip, no precision loss).
+    //
+    // Streamed (audit M2): Drogon's newStreamResponse pulls bytes from CsvExportStream as the
+    // socket drains, and CsvExportStream fetches keyset pages of 10,000 rows on demand, so
+    // neither the whole Result nor the whole CSV is ever held in memory. The first page is
+    // fetched here, before the response starts, so a database failure up front is still a
+    // plain 500.
     drogon::app().registerHandler(
         "/jobs/{id}/export.csv",
-        [db](const drogon::HttpRequestPtr&,
+        [db](const drogon::HttpRequestPtr& req,
              std::function<void(const drogon::HttpResponsePtr&)>&& callback,
              const std::string& id) {
             if (!IsValidUuidFormat(id)) {
@@ -633,42 +850,19 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
 
-            auto rows = db->execSqlSync(
-                "SELECT c.external_customer_id, fr.expected_purchases, fr.p_alive, "
-                "fr.clv_point, fr.clv_lower, fr.clv_upper, fr.data_quality "
-                "FROM forecast_results fr JOIN customers c ON c.id = fr.customer_id "
-                "WHERE fr.job_id = $1::uuid ORDER BY c.external_customer_id",
-                id);
+            auto stream = std::make_shared<CsvExportStream>(db, id);
+            stream->FillNextPage();
 
-            std::string csv =
-                "customer_id,expected_purchases,p_alive,clv_point,clv_lower,clv_upper,"
-                "data_quality\n";
-            for (const auto& row : rows) {
-                csv += EscapeCsvField(row["external_customer_id"].as<std::string>());
-                for (const char* col :
-                     {"expected_purchases", "p_alive", "clv_point", "clv_lower", "clv_upper"}) {
-                    csv += ',';
-                    csv += FormatDouble(row[col].as<double>());
-                }
-                csv += ',';
-                csv += EscapeCsvField(row["data_quality"].as<std::string>());
-                csv += '\n';
-            }
-
-            // Drogon's drogon::ContentType enum (CT_*) has no built-in CSV entry -- the closest
-            // is CT_TEXT_PLAIN/CT_APPLICATION_OCTET_STREAM, neither of which is "text/csv".
-            // setContentTypeString (NOT addHeader("Content-Type", ...)) is required here:
-            // HttpResponseImpl::makeHeaderString always writes its own
-            // "content-type: <contentTypeString_>" line (defaulting to "text/html;
-            // charset=utf-8") ahead of the generic headers_ map, so addHeader("Content-Type",
-            // ...) would just add a SECOND, duplicate content-type header rather than replacing
-            // the default -- confirmed by reading HttpResponseImpl.cc's makeHeaderString/
-            // setContentTypeString. setContentTypeString updates that same contentTypeString_
-            // field directly, so only one content-type header is ever emitted. (The response
-            // status already defaults to 200.)
-            auto resp = drogon::HttpResponse::newHttpResponse();
-            resp->setContentTypeString("text/csv");
-            resp->setBody(std::move(csv));
+            // Drogon's ContentType enum has no CSV entry, so the type is passed as a custom
+            // string. It sets the response's single content-type line (addHeader would add a
+            // second one next to Drogon's own default). The callback is called with nullptr when
+            // the send finishes or is interrupted; the shared state is released with it.
+            auto resp = drogon::HttpResponse::newStreamResponse(
+                [stream](char* out, std::size_t len) -> std::size_t {
+                    if (out == nullptr) return 0;
+                    return stream->Read(out, len);
+                },
+                "", drogon::CT_CUSTOM, "text/csv", req);
             callback(resp);
         },
         {drogon::Get});

@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <string_view>
 
 namespace pareto_nbd {
 
@@ -11,7 +12,9 @@ namespace pareto_nbd {
 class UploadStorage {
 public:
     virtual ~UploadStorage() = default;
-    virtual void Put(const std::string& key, const std::string& bytes) = 0;
+    // bytes is a view (e.g. straight into the HTTP request body), so storing never needs a
+    // second full in-memory copy of the upload.
+    virtual void Put(const std::string& key, std::string_view bytes) = 0;
     virtual bool Exists(const std::string& key) = 0;
     // Best-effort delete: a missing key (or any filesystem error) is silently ignored, so
     // cleanup code can call it on every exit path without a try/catch of its own.
@@ -25,7 +28,7 @@ public:
 class LocalDiskStorage : public UploadStorage {
 public:
     explicit LocalDiskStorage(std::string root_dir);
-    void Put(const std::string& key, const std::string& bytes) override;
+    void Put(const std::string& key, std::string_view bytes) override;
     bool Exists(const std::string& key) override;
     void Remove(const std::string& key) override;
     std::string GetPath(const std::string& key) override;

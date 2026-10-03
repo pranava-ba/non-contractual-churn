@@ -9,6 +9,39 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app hardening (Task 3): API paging, streamed export, network exposure, request guards
+- **Bounded paging (audit I5).** `GET /jobs/{id}/results` clamps `page_size` to 1-500 and `page` to a
+  bound where the offset still fits int64; the offset is computed in int64 and bound as `bigint`, and the
+  response echoes the clamped values. `page=3&page_size=1500000000` (previously a 500 from a negative
+  OFFSET) now returns 200 with `page_size: 500`. Non-numeric, zero or negative `page`/`page_size` return
+  400 `"page and page_size must be positive integers"` instead of silently falling back to the defaults.
+- **Streamed export (audit M2).** `GET /jobs/{id}/export.csv` is sent with Drogon's `newStreamResponse`
+  (chunked transfer) and reads keyset pages of 10,000 rows ordered by `(external_customer_id, customer
+  id)`, so neither the whole result set nor the whole CSV is held in memory. The bytes are unchanged
+  (header, quoting, formula-injection prefix). A database failure after the first page cannot become an
+  HTTP error any more; the file then ends with an `#ERROR: export interrupted` line.
+- **Upload memory and concurrency (audit M3).** `UploadStorage::Put` takes a `std::string_view`, and
+  `POST /uploads` writes straight from Drogon's view of the body (no second full copy). At most
+  `PARETO_MAX_CONCURRENT_UPLOADS` (default 4) uploads store and validate at once; beyond that the API
+  answers 429 `"too many uploads in progress, retry shortly"`.
+- **Loopback-only defaults and env config (audit I7).** `docker-compose.yml` publishes Postgres and
+  Redis on `127.0.0.1` only (recreate the containers with `docker compose up -d` to apply). `api_server`
+  listens on `PARETO_API_HOST` (default `127.0.0.1`) : `PARETO_API_PORT` (default 8080). Both binaries
+  read `PARETO_DB_CONN` and `PARETO_REDIS_URI` (defaults: the dev values), and the Redis URI may carry a
+  password (`redis://:<password>@host:port`). The frontend proxy default target is now
+  `http://127.0.0.1:8080`. **Security note:** the dev Redis has no password and the dev Postgres
+  password is fixed; for any deployment where either is reachable beyond loopback, set Redis
+  `requirepass` (and pass it in `PARETO_REDIS_URI`) and a real Postgres password (`PARETO_DB_CONN`).
+- **CSRF-style request guards (audit I7).** `POST /uploads` requires `Content-Type: text/csv` (415
+  otherwise) and `POST /jobs/{id}/refit` requires `X-Pareto-Client: ui` (403 otherwise). A cross-origin
+  page cannot send either without a CORS preflight, which the API never answers. `api.ts` adds the
+  header to every request; the SvelteKit proxy adds it to same-origin requests and strips it from any
+  request the browser marks as cross-site (`Origin` / `Sec-Fetch-Site`). The smoke script checks both
+  guards.
+- **API minors.** Over-long SQL lines re-wrapped and the refit handler's indentation fixed; new tests
+  for the slow-lane 503 path and the refit "only a finished job can be refit" message; `.gitignore`
+  covers `data/uploads/` and `data/test_*uploads*/`.
+
 ### 2026-10-03 — C++ SaaS app hardening (Task 2): job lifecycle, transactional writes, lane config
 - **Atomic claim (audit I1).** The worker claims a job with
   `UPDATE jobs SET status='running', started_at=now(), heartbeat_at=now() WHERE id=$1 AND status='queued' RETURNING ...`.
