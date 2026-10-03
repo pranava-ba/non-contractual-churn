@@ -9,12 +9,17 @@ const DROP_RESPONSE = new Set(['content-encoding', 'content-length', 'transfer-e
 export const CLIENT_HEADER = 'x-pareto-client';
 export const CLIENT_HEADER_VALUE = 'ui';
 
-// True unless the browser says the request came from another site: a cross-origin request
-// always carries an Origin header (for POST) and Sec-Fetch-Site; a same-origin GET may carry
-// neither, and a non-browser client (the smoke script, curl) carries neither.
+// Whether the request came from this UI rather than from another site.
+// - Sec-Fetch-Site present (every current browser sends it, and a page cannot forge it): it alone
+//   decides. 'same-origin' (the UI's own fetches) and 'none' (a typed URL or bookmark) count as
+//   the UI; anything else ('same-site', 'cross-site', ...) does not. Origin is not compared in
+//   this case: behind a TLS-terminating or host-rewriting proxy request.url's origin can differ
+//   from the one the browser used, and that must not lock the UI out of its own API.
+// - Sec-Fetch-Site absent (older browsers, curl, the smoke script): a request whose Origin header
+//   names another origin is cross-site; one with no Origin, or a matching one, is the UI.
 function isSameOrigin(request: Request): boolean {
   const site = request.headers.get('sec-fetch-site');
-  if (site && site !== 'same-origin' && site !== 'none') return false;
+  if (site !== null) return site === 'same-origin' || site === 'none';
   const origin = request.headers.get('origin');
   if (origin && origin !== new URL(request.url).origin) return false;
   return true;

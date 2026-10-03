@@ -50,9 +50,14 @@ public:
                        arr)[0]["ids"]
                     .as<std::string>();
             db_->execSqlSync("DELETE FROM forecast_results WHERE job_id = ANY($1::uuid[])", all);
+            // Only the tracked jobs' own customers are looked up (through the
+            // forecast_results(customer_id) index), so the cost follows the test's rows, not the
+            // size of the shared database.
             db_->execSqlSync(
                 "UPDATE customers c SET first_seen_job_id = o.job_id "
                 "FROM (SELECT DISTINCT ON (customer_id) customer_id, job_id FROM forecast_results "
+                "      WHERE customer_id IN (SELECT id FROM customers "
+                "                            WHERE first_seen_job_id = ANY($1::uuid[])) "
                 "      ORDER BY customer_id, created_at) o "
                 "WHERE c.id = o.customer_id AND c.first_seen_job_id = ANY($1::uuid[])",
                 all);

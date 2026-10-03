@@ -61,6 +61,22 @@ describe('Dashboard', () => {
     expect(screen.queryByRole('columnheader', { name: /clv/i })).not.toBeInTheDocument();
   });
 
+  // The CLV-range gate lives in CustomerTable alone (showRange = hasClv && hasClvInterval); the
+  // Dashboard passes the summary's raw flags. An inconsistent summary still shows no range.
+  it('shows no CLV range column for a job without CLV even if the summary claims an interval', async () => {
+    getSummary.mockResolvedValue({
+      ...summary,
+      has_clv: false,
+      total_clv: null,
+      has_clv_interval: true,
+      histograms: { ...summary.histograms, clv_point: null }
+    });
+    render(Dashboard, { props: { jobId: 'j' } });
+    await screen.findByLabelText('Distribution of P(alive)');
+    expect(screen.queryByRole('columnheader', { name: /clv range/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: /^clv$/i })).not.toBeInTheDocument();
+  });
+
   it('shows the CLV chart, tile and column when the job has CLV', async () => {
     getSummary.mockResolvedValue({ ...summary, has_clv_interval: true });
     render(Dashboard, { props: { jobId: 'j' } });

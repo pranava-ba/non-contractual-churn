@@ -64,6 +64,7 @@ public:
         // event loop the real binary runs with.
         drogon::app().setClientMaxBodySize(100 * 1024 * 1024);
         drogon::app().setThreadNum(4);
+        drogon::app().setLogLevel(trantor::Logger::kInfo);
         drogon::app().addListener("127.0.0.1", 18080);
 
         server_thread_ = std::thread([]() { drogon::app().run(); });

@@ -91,6 +91,7 @@
   ];
   // A job without spend data has no CLV figures at all: no CLV column, no CLV range column.
   const COLS = $derived(jobHasClv ? ALL_COLS : ALL_COLS.filter((c) => c.key !== 'clv_point'));
+  // The single place the CLV-range column is gated: callers pass the API's raw has_clv_interval.
   const showRange = $derived(jobHasClv && hasClvInterval);
   const arrow = (key: SortKey) => (sort === key ? (order === 'asc' ? ' ▲' : ' ▼') : '');
 </script>

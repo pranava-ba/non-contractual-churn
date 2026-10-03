@@ -4,10 +4,12 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <regex>
 #include <set>
@@ -51,16 +53,34 @@ uint16_t ApiListenPortFromEnv() {
     return static_cast<uint16_t>(value);
 }
 
-size_t MaxConcurrentUploadsFromEnv() {
+size_t MaxConcurrentUploadsFromEnv(std::ostream& warn) {
     const char* env = std::getenv("PARETO_MAX_CONCURRENT_UPLOADS");
     if (env == nullptr || *env == '\0') return kDefaultMaxConcurrentUploads;
     const std::string_view s(env);
     size_t value = 0;
     auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
     if (ec != std::errc() || ptr != s.data() + s.size() || value == 0) {
+        warn << "api_server: warning: PARETO_MAX_CONCURRENT_UPLOADS='" << s
+             << "' is not a positive integer; using the default of "
+             << kDefaultMaxConcurrentUploads << "\n";
         return kDefaultMaxConcurrentUploads;
     }
     return value;
+}
+
+namespace {
+std::mutex g_export_hooks_mutex;
+ExportTestHooks g_export_hooks;  // guarded by g_export_hooks_mutex
+
+ExportTestHooks CurrentExportTestHooks() {
+    std::lock_guard<std::mutex> lock(g_export_hooks_mutex);
+    return g_export_hooks;
+}
+}  // namespace
+
+void SetExportTestHooks(const ExportTestHooks& hooks) {
+    std::lock_guard<std::mutex> lock(g_export_hooks_mutex);
+    g_export_hooks = hooks;
 }
 
 bool ConcurrencyLimiter::TryAcquire() {
@@ -253,23 +273,30 @@ public:
         buf_ =
             "customer_id,expected_purchases,p_alive,clv_point,clv_lower,clv_upper,"
             "data_quality\n";
+        ExportTestHooks hooks = CurrentExportTestHooks();
+        page_rows_ = hooks.page_rows > 0 ? hooks.page_rows : kExportPageRows;
+        fail_on_page_ = hooks.fail_on_page;
+        failure_log_ = std::move(hooks.failure_log);
     }
 
     // Fetches and formats the next page into the buffer (sets done_ after the last page).
     void FillNextPage() {
+        if (++pages_fetched_ == fail_on_page_) {
+            throw std::runtime_error("injected export page failure (test hook)");
+        }
         static const std::string kSelect =
             "SELECT c.external_customer_id, c.id::text AS cid, fr.expected_purchases, "
             "fr.p_alive, fr.clv_point, fr.clv_lower, fr.clv_upper, fr.data_quality "
             "FROM forecast_results fr JOIN customers c ON c.id = fr.customer_id "
             "WHERE fr.job_id = $1::uuid ";
-        static const std::string kOrder =
-            "ORDER BY c.external_customer_id, c.id LIMIT " + std::to_string(kExportPageRows);
+        const std::string order =
+            "ORDER BY c.external_customer_id, c.id LIMIT " + std::to_string(page_rows_);
         const drogon::orm::Result rows =
             first_page_
-                ? db_->execSqlSync(kSelect + kOrder, job_id_)
+                ? db_->execSqlSync(kSelect + order, job_id_)
                 : db_->execSqlSync(
                       kSelect + "AND (c.external_customer_id, c.id) > ($2::text, $3::uuid) " +
-                          kOrder,
+                          order,
                       job_id_, last_external_id_, last_customer_id_);
         first_page_ = false;
         buf_.erase(0, pos_);  // keep anything not yet sent (the header, for the first page)
@@ -285,7 +312,7 @@ public:
             buf_ += EscapeCsvField(row["data_quality"].as<std::string>());
             buf_ += '\n';
         }
-        if (rows.size() < static_cast<size_t>(kExportPageRows)) {
+        if (rows.size() < static_cast<size_t>(page_rows_)) {
             done_ = true;
         } else {
             last_external_id_ = rows[rows.size() - 1]["external_customer_id"].as<std::string>();
@@ -293,21 +320,68 @@ public:
         }
     }
 
-    // Drogon's stream callback: copies up to `len` bytes into `out`, fetching the next page
-    // when the buffer is drained. Returns 0 at the end of the export. A database failure after
-    // the first page cannot turn into an HTTP error any more (the 200 header is already sent),
-    // so the export ends with a visible "#ERROR" line instead of looking complete.
+    // Drogon's stream callback: fills `out` (up to `len` bytes) with the next part of the
+    // response body and returns its length; 0 ends the stream, after which Drogon closes the
+    // connection (see the export route for why it always does).
+    //
+    // A database failure after the first page cannot become an HTTP error status any more (the
+    // 200 header is already on the wire). In framed mode (HTTP/1.1, chunked) the stream then
+    // simply ends WITHOUT the terminating zero-length chunk, and the connection is closed: every
+    // HTTP client (curl, browsers, fetch) reports that as a failed/incomplete transfer instead
+    // of a complete file. HTTP/1.0 has no framing to cut short, so there the body ends with a
+    // visible "#ERROR" line instead.
     size_t Read(char* out, size_t len) {
+        if (finished_) return 0;
+        if (!framed_) return ReadPayload(out, len);
+        // One chunk: "<hex size>\r\n<payload>\r\n". The payload is copied after room for the
+        // longest possible size line and moved down once the real size line is known.
+        constexpr size_t kMaxSizeLine = 2 * sizeof(size_t) + 2;
+        if (len <= kMaxSizeLine + 2) return 0;  // Drogon passes >= 16 KB; never happens
+        const size_t n = ReadPayload(out + kMaxSizeLine, len - kMaxSizeLine - 2);
+        if (failed_) {
+            finished_ = true;
+            return 0;  // no terminating chunk: the client sees a cut-short transfer
+        }
+        if (n == 0) {
+            finished_ = true;
+            std::memcpy(out, "0\r\n\r\n", 5);  // the terminating chunk: the export is complete
+            return 5;
+        }
+        char size_line[kMaxSizeLine + 1];
+        const int h = std::snprintf(size_line, sizeof(size_line), "%zx\r\n", n);
+        std::memmove(out + h, out + kMaxSizeLine, n);
+        std::memcpy(out, size_line, static_cast<size_t>(h));
+        std::memcpy(out + h + n, "\r\n", 2);
+        return static_cast<size_t>(h) + n + 2;
+    }
+
+    // Frames the body as HTTP/1.1 chunks itself (true) or sends it raw (false, HTTP/1.0).
+    void SetFramed(bool framed) { framed_ = framed; }
+
+private:
+    // Copies up to `len` bytes of CSV into `out`, fetching the next page when the buffer is
+    // drained; 0 at the end of the CSV, or after a failure (failed_ set) in framed mode.
+    size_t ReadPayload(char* out, size_t len) {
         try {
             while (pos_ >= buf_.size()) {
                 if (done_) return 0;
                 FillNextPage();
             }
         } catch (const std::exception& e) {
-            LOG_ERROR << "export of job " << job_id_ << " interrupted: " << e.what();
+            const std::string message =
+                "export of job " + job_id_ + " interrupted: " + std::string(e.what());
+            if (failure_log_) {
+                failure_log_(message);
+            } else {
+                LOG_ERROR << message;
+            }
+            done_ = true;
+            if (framed_) {
+                failed_ = true;
+                return 0;
+            }
             buf_ = "#ERROR: export interrupted, please download again\n";
             pos_ = 0;
-            done_ = true;
         }
         const size_t n = (std::min)(len, buf_.size() - pos_);
         std::memcpy(out, buf_.data() + pos_, n);
@@ -315,7 +389,6 @@ public:
         return n;
     }
 
-private:
     drogon::orm::DbClientPtr db_;
     std::string job_id_;
     std::string buf_;
@@ -324,7 +397,18 @@ private:
     bool done_ = false;
     std::string last_external_id_;
     std::string last_customer_id_;
+    int page_rows_ = kExportPageRows;
+    int fail_on_page_ = 0;
+    int pages_fetched_ = 0;
+    std::function<void(const std::string&)> failure_log_;
+    bool framed_ = true;
+    bool failed_ = false;
+    bool finished_ = false;
 };
+
+// Marks an export response whose body CsvExportStream frames itself; the pre-sending advice
+// registered with the export route removes it again before the response is sent.
+constexpr const char* kSelfFramedExportHeader = "x-pareto-self-framed-export";
 
 }  // namespace
 
@@ -867,6 +951,27 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // neither the whole Result nor the whole CSV is ever held in memory. The first page is
     // fetched here, before the response starts, so a database failure up front is still a
     // plain 500.
+    //
+    // Failure contract after the first page (Task 6b): the download must FAIL, not look
+    // complete. Drogon 1.9.13 offers no way to abort its own chunked stream -- returning 0 from
+    // the stream callback always appends the terminating chunk, an exception escaping the
+    // callback terminates the event loop, and forceClose() from inside the callback still lets
+    // that terminating chunk be written to the still-open socket. So for HTTP/1.1 the export
+    // frames its own chunks (CsvExportStream::Read) and the response is marked close-connection,
+    // which makes Drogon pass the bytes through unwrapped and shut the connection down when the
+    // stream ends (see the handler for why the response header still says keep-alive). A failure then ends the stream without the
+    // terminating chunk: a truncated chunked body, which clients report as an error. Drogon
+    // resets the response's close flag from the request's keep-alive state after this handler
+    // returns, so a pre-sending advice (registered below) sets it again for responses carrying
+    // kSelfFramedExportHeader. HTTP/1.0 responses are never chunked; there a failure still ends
+    // the body with an "#ERROR" line.
+    drogon::app().registerPreSendingAdvice(
+        [](const drogon::HttpRequestPtr&, const drogon::HttpResponsePtr& resp) {
+            if (!resp->getHeader(kSelfFramedExportHeader).empty()) {
+                resp->removeHeader(kSelfFramedExportHeader);
+                resp->setCloseConnection(true);
+            }
+        });
     drogon::app().registerHandler(
         "/jobs/{id}/export.csv",
         [db](const drogon::HttpRequestPtr& req,
@@ -887,6 +992,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
 
             auto stream = std::make_shared<CsvExportStream>(db, id);
             stream->FillNextPage();
+            const bool framed = req->getVersion() != drogon::Version::kHttp10;
+            stream->SetFramed(framed);
 
             // Drogon's ContentType enum has no CSV entry, so the type is passed as a custom
             // string. It sets the response's single content-type line (addHeader would add a
@@ -898,6 +1005,23 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                     return stream->Read(out, len);
                 },
                 "", drogon::CT_CUSTOM, "text/csv", req);
+            // Drogon adds "transfer-encoding: chunked" itself (no content-length is known);
+            // with the connection closing it sends the chunks Read() frames unchanged.
+            resp->setCloseConnection(true);
+            if (framed) {
+                resp->addHeader(kSelfFramedExportHeader, "1");
+                // The connection is closed after the export all the same, but the response must
+                // not SAY "connection: close" unless the client asked for that: Node's fetch
+                // (undici, used by the SvelteKit proxy) then treats the server's close as the end
+                // of the body and accepts a cut-short chunked export as complete. Without that
+                // header it reports the missing terminating chunk as an error (verified against
+                // undici in Node 24; curl reports both cases as error 18). A server may close a
+                // persistent connection after any complete response, so this is still valid HTTP.
+                std::string connection = req->getHeader("connection");
+                std::transform(connection.begin(), connection.end(), connection.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (connection != "close") resp->addHeader("connection", "keep-alive");
+            }
             callback(resp);
         },
         {drogon::Get});

@@ -2,6 +2,8 @@
 #include <drogon/nosql/RedisClient.h>
 #include <cstdint>
 #include <functional>
+#include <iostream>
+#include <ostream>
 #include <optional>
 #include <string>
 
@@ -18,11 +20,17 @@ std::string RedisUriFromEnv();
 
 // "redis://[[user]:password@]host[:port]" (scheme optional, port default 6379) split into the
 // parts RedisClient::newRedisClient takes. host must be an IP address (trantor::InetAddress
-// does not resolve names). Not a general URI parser.
+// does not resolve names); an IPv6 address must be bracketed ("redis://[::1]:6379"). The
+// password is percent-decoded (write '@' as %40, ':' as %3A, '%' as %25); a user name is
+// accepted and ignored. The port must be a plain integer in 1..65535 with nothing after it (no
+// "/db" path). Anything else -- another scheme, an empty host, a malformed port or percent
+// escape -- throws std::invalid_argument with a message saying what is wrong (never echoing the
+// password). Not a general URI parser.
 struct RedisEndpoint {
     std::string host;
     uint16_t port = 6379;
     std::string password;
+    bool ipv6 = false;  // host was a bracketed IPv6 literal
 };
 RedisEndpoint ParseRedisUri(const std::string& redis_uri);
 
@@ -49,8 +57,10 @@ inline const std::string kTestSlowJobQueueKey = "pareto_nbd:jobs:test_slow_queue
 // up front and SKIP their test, rather than hanging on Drogon's async retry loop. Returns
 // nullptr on failure instead of throwing -- this is a reachability probe, not a runtime
 // connection (the returned RedisClientPtr, once obtained, is used for real async calls).
-// redis_uri must look like "redis://host:port"; the scheme and port are optional.
-drogon::nosql::RedisClientPtr ConnectRedis(const std::string& redis_uri);
+// redis_uri is parsed by ParseRedisUri; an invalid one also yields nullptr, after the reason is
+// written to `err` (stderr by default).
+drogon::nosql::RedisClientPtr ConnectRedis(const std::string& redis_uri,
+                                           std::ostream& err = std::cerr);
 
 // Pushes job_id onto the tail of queue_key (RPUSH; the production queue unless a caller
 // explicitly passes another key). Blocks the calling thread until the write is acknowledged,
@@ -82,6 +92,15 @@ struct QueueQuery {
     RedisReplyKind kind = RedisReplyKind::NoReply;
     bool found = false;  // meaningful only for Answer
 };
+
+// The two Redis queries IsInQueue combines, exposed so the classification of real replies can
+// be tested: LPOS queue_key job_id (Answer: found = an index came back, not found = nil) and
+// LRANGE queue_key 0 -1 scanned for job_id. A Redis error reply (e.g. WRONGTYPE, or LPOS on a
+// Redis older than 6.0.6) is ErrorReply; a broken connection or the 5-second timeout is NoReply.
+QueueQuery QueryQueuePosition(const drogon::nosql::RedisClientPtr& redis,
+                              const std::string& job_id, const std::string& queue_key);
+QueueQuery QueryQueueScan(const drogon::nosql::RedisClientPtr& redis, const std::string& job_id,
+                          const std::string& queue_key);
 
 // IsInQueue's decision rule, split out so it can be tested without a misbehaving Redis: runs
 // `lpos`; an Answer is final; only an ErrorReply runs `lrange` (whose Answer is final, anything

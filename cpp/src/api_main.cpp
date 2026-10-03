@@ -104,6 +104,9 @@ int main() {
 
     drogon::app().setClientMaxBodySize(kMaxUploadBytes);
     drogon::app().setThreadNum(threads);
+    // The vcpkg Drogon build logs at DEBUG by default (e.g. a "send stream with
+    // transfer-encoding chunked" line for every CSV export); INFO and above is enough.
+    drogon::app().setLogLevel(trantor::Logger::kInfo);
     drogon::app().addListener(listen_host, listen_port);
     std::cout << "api_server: listening on " << listen_host << ":" << listen_port << " with "
               << threads << " IO threads" << std::endl;

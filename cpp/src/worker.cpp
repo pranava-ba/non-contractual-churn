@@ -294,7 +294,8 @@ bool MarkJobFailed(drogon::orm::DbClientPtr db, const std::string& job_id,
     try {
         // Asynchronous with a bounded wait: a lock held on the row, or a database that stopped
         // answering, must not park the calling lane thread forever. The promise is
-        // shared_ptr-owned, so a reply that arrives after the wait gave up is harmless.
+        // shared_ptr-owned, so a reply that arrives after the wait gave up is harmless. Giving up
+        // does not cancel the UPDATE: it keeps its pooled DB connection until the row lock clears.
         auto done = std::make_shared<std::promise<std::string>>();  // "" = success
         auto result = done->get_future();
         db->execSqlAsync(

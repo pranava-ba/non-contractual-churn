@@ -5,7 +5,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <iostream>
 #include <memory>
+#include <ostream>
 #include <string>
 
 #include "pareto_nbd/db.hpp"
@@ -15,7 +18,8 @@
 namespace pareto_nbd {
 
 // Address api_server listens on: PARETO_API_HOST (default 127.0.0.1, loopback only -- the
-// API is meant to sit behind the SvelteKit proxy on the same host).
+// API is meant to sit behind the SvelteKit proxy on the same host). It must be an IP literal
+// (e.g. 127.0.0.1, 0.0.0.0, ::1): Drogon's listener does not resolve host names.
 std::string ApiListenHostFromEnv();
 // Port api_server listens on: PARETO_API_PORT (default 8080). Throws std::invalid_argument
 // when it is set but not an integer in 1..65535.
@@ -24,7 +28,20 @@ uint16_t ApiListenPortFromEnv();
 // Default number of POST /uploads requests that may store and validate a CSV at the same time.
 inline constexpr size_t kDefaultMaxConcurrentUploads = 4;
 // PARETO_MAX_CONCURRENT_UPLOADS when it is a positive integer, else kDefaultMaxConcurrentUploads.
-size_t MaxConcurrentUploadsFromEnv();
+// A set but invalid value (junk, 0, negative) also falls back to the default, and a warning
+// naming the bad value is written to `warn` (stderr by default).
+size_t MaxConcurrentUploadsFromEnv(std::ostream& warn = std::cerr);
+
+// Test seam for GET /jobs/{id}/export.csv (never set in production). page_rows > 0 replaces
+// the 10,000-row keyset page size; fail_on_page > 0 makes the fetch of that 1-based page throw,
+// as a database failure would; failure_log, when set, receives the "export interrupted" message
+// instead of the server log (LOG_ERROR). Applies to exports started after the call.
+struct ExportTestHooks {
+    int page_rows = 0;
+    int fail_on_page = 0;
+    std::function<void(const std::string&)> failure_log;
+};
+void SetExportTestHooks(const ExportTestHooks& hooks);
 
 // Counts in-flight holders of a scarce resource (here: upload validations) against a fixed
 // limit. Lock-free; safe to share between IO threads. Use it through ConcurrencyGuard.

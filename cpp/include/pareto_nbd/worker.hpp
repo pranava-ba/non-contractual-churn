@@ -61,7 +61,8 @@ void LogLine(const std::string& line) noexcept;
 // Waits at most `wait` for the UPDATE: a row lock held elsewhere or a stalled database costs the
 // caller that long, never forever. Returns true once the UPDATE ran (whether or not it matched a
 // row); false, after logging, on a database error or when the wait ran out (the UPDATE may still
-// run later). Never throws.
+// run later). The bounded wait only frees the caller: a timed-out UPDATE keeps holding its pooled
+// DB connection until the row lock clears and it completes. Never throws.
 bool MarkJobFailed(drogon::orm::DbClientPtr db, const std::string& job_id,
                    const std::string& reason,
                    std::chrono::milliseconds wait = kMarkFailedWait) noexcept;
@@ -112,9 +113,10 @@ struct RequeueOptions {
 // is RPUSHed onto the lane the API would pick: IsSlowLane(fit_mode, n_customers), or, for a legacy
 // job without n_customers, the slow lane only when fit_mode is 'mcmc'. requeued_at is then set.
 // The first membership check that cannot be answered, or push that fails (Redis timing out or
-// failing), ends the sweep -- the next sweep retries -- so a stalled Redis costs one timeout per
-// sweep, not two per candidate; so does options.stop. Duplicate delivery is harmless (ProcessOneJob's claim is
-// atomic). Returns the number of jobs pushed. Throws on a DB error.
+// failing), ends the sweep -- the next sweep retries -- so a stalled Redis costs at most one
+// 5-second timeout per sweep (the old code could spend up to four per candidate: LPOS, then
+// LRANGE, on each of the two lane lists); so does options.stop. Duplicate delivery is harmless
+// (ProcessOneJob's claim is atomic). Returns the number of jobs pushed. Throws on a DB error.
 int RequeueLostJobs(drogon::orm::DbClientPtr db, drogon::nosql::RedisClientPtr redis,
                     const std::string& fast_queue_key, const std::string& slow_queue_key,
                     int after_seconds, const RequeueOptions& options);

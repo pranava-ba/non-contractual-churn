@@ -1,5 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
+
 #include "pareto_nbd/db.hpp"
+#include "scoped_env.hpp"
 
 TEST_CASE("ConnectDb connects and ApplySchema seeds the default business", "[db]") {
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
@@ -12,8 +14,6 @@ TEST_CASE("ConnectDb connects and ApplySchema seeds the default business", "[db]
     REQUIRE(result.size() == 1);
     REQUIRE(result[0]["name"].as<std::string>() == "default");
 }
-
-#include "scoped_env.hpp"
 
 TEST_CASE("DbConnStringFromEnv defaults to the dev DSN and follows PARETO_DB_CONN", "[db][i7]") {
     {

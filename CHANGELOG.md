@@ -9,6 +9,54 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app hardening (Task 6b): export failure contract, strict Redis URI, proxy origin check, notes
+- **Export failures are visible as failed downloads.** `GET /jobs/{id}/export.csv` used to end an export
+  whose database read failed after the first page with an in-band `#ERROR: export interrupted` line inside
+  an otherwise well-formed (complete-looking) chunked response. Drogon 1.9.13 cannot abort its own chunked
+  stream (a 0 return always appends the terminating chunk; an exception kills the event loop), so for
+  HTTP/1.1 the export now frames its own chunks and Drogon closes the connection after it: on a failure the
+  stream stops without the terminating zero-length chunk and the server closes the connection, which curl
+  (error 18), browsers and Node's `fetch()` report as an incomplete transfer. The SvelteKit proxy streams the
+  body through, so the browser download fails the same way. The response header still says
+  `connection: keep-alive` (unless the client sent `Connection: close`): with `connection: close`, Node's
+  fetch (undici, the proxy) treats the server's close as the end of the body and would accept the cut-short
+  file as complete. HTTP/1.0 clients (no chunked framing) still get the `#ERROR` line. Every export
+  connection is closed after the download (no reuse). This also fixes a latent bug: a client that sent
+  `Connection: close` used to get a `transfer-encoding: chunked` header with an unframed body.
+- **Export cost (known characteristic, not a bug).** Each 10,000-row keyset page re-scans the job's results,
+  so an export's total work grows with rows x pages: fine up to hundreds of thousands of customers per job;
+  the follow-up beyond that is a server-side cursor.
+- **Strict `PARETO_REDIS_URI` parsing.** The port must be an integer in 1..65535 with nothing after it
+  (`6379abc`, `99999`, `6379/0` are rejected; they used to become 6379, 34463 and 6379), the password is
+  percent-decoded (`%40` = `@`), IPv6 hosts are accepted in brackets (`redis://[::1]:6379`), and another
+  scheme or an empty host is an error. An invalid URI is reported on stderr with the reason (the password
+  is never echoed), and `api_server`/`worker` exit 1 as before.
+- **`PARETO_MAX_CONCURRENT_UPLOADS`.** A value that is not a positive integer still falls back to 4, but now
+  logs a warning on stderr naming the bad value. `PARETO_API_HOST` must be an IP literal (documented).
+- **Proxy same-origin check.** When the browser sends `Sec-Fetch-Site`, it alone decides whether the proxy
+  marks a request `X-Pareto-Client: ui` (`same-origin`/`none` yes, anything else no); `Origin` is compared
+  with the request URL only when `Sec-Fetch-Site` is absent. A production adapter-node build behind a
+  TLS-terminating or host-rewriting proxy needs `ORIGIN` (or `PROTOCOL_HEADER`/`HOST_HEADER`) set (see
+  `frontend/README.md`).
+- **Frontend.** The CLV-range column is gated in one place (`CustomerTable`: `hasClv && hasClvInterval`);
+  `Dashboard` passes the API's raw `has_clv_interval`.
+- **Known limitation: legacy jobs.** A job finished before `jobs.has_clv` existed (`has_clv` NULL) whose
+  upload had no amount column still shows a $0 Total CLV: the legacy fallback infers `has_clv` from "at
+  least one row is `ok`", and such rows are `ok` with 0 CLV placeholders. A refit creates a new job, which
+  records `has_clv`.
+- **Notes on Task 6a changes.** (i) The new `forecast_results(customer_id)` index is built inside
+  `ApplySchema`'s single transaction while `jobs` is locked, so the first `api_server`/`worker` start on a
+  large existing database blocks the API and workers until the build finishes. (ii) A `p_alive` that comes
+  back NaN without throwing is now `forecast_unavailable` instead of being written as a scored NaN row.
+  (iii) The requeue-sweep cost statement in the 6a entry below is corrected (four timeouts per job before,
+  at most one per sweep now). `MarkJobFailed`'s comment now says that a timed-out UPDATE keeps its pooled
+  DB connection until the row lock clears.
+- **Logging and tests.** `api_server` (and the test server) log at INFO: the vcpkg Drogon build defaulted to
+  DEBUG and printed a line per CSV export. The export test reads its raw socket to the end instead of
+  closing it mid-stream, which removes the trantor `FATAL ... errno=10053` line each full test run printed.
+  Mid-file `#include`s moved to the top in `test_db.cpp`, `test_queue.cpp` and `test_export_endpoint.cpp`;
+  the test cleanup helper only looks at the test's own customers when re-pointing shared ones.
+
 ### 2026-10-03 — C++ SaaS app hardening (Task 6a): engine guards, single model load, sweep and cleanup fixes
 - **Legacy jobs and `interval_mode`.** Job rows created before the `interval_mode` column existed got the
   column's default, `auto`, when the schema was applied. A refit of such a legacy job therefore copies
@@ -29,7 +77,9 @@ All notable changes to this project are documented here. The format is based on
 - **Ingest wording.** A bad amount is reported by **data row** (`... in data row 2`), counted without the
   header and blank lines, which Arrow skips; it was a misleading file "row" number.
 - **Requeue sweep.** The first queue-membership check Redis cannot answer, or the first failed re-push, now
-  ends the sweep (the next sweep retries) instead of costing up to two 5-second timeouts per remaining job.
+  ends the sweep (the next sweep retries), so a stalled Redis costs at most one 5-second timeout per sweep;
+  the old code could spend up to four per remaining job (`LPOS`, then `LRANGE`, on each of the two lane
+  lists). *(Corrected in 6b: this line used to say "two".)*
   `IsInQueue` falls back from `LPOS` to `LRANGE` only when Redis rejects `LPOS` with an error reply, never
   after a timeout or a broken connection. The sweep checks the worker's stop flag between jobs.
 - **Bounded failure marking.** Marking a job failed waits at most 30 s for its UPDATE (logged if it gives

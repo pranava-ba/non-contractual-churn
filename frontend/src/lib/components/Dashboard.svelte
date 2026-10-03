@@ -75,7 +75,7 @@
   <CustomerTable
     {jobId}
     hasClv={summary.has_clv}
-    hasClvInterval={summary.has_clv && summary.has_clv_interval}
+    hasClvInterval={summary.has_clv_interval}
     {qualities}
   />
 {/if}

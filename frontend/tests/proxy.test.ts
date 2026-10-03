@@ -43,6 +43,27 @@ describe('proxyRequest', () => {
     expect(res.headers.has('content-length')).toBe(false);
   });
 
+  // The API cuts an export short when its database fails mid-stream; fetch() then errors the
+  // body stream. The proxy must pass that error through, never turn it into a clean end of file.
+  it('propagates an upstream body that fails mid-stream as a failed body', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('customer_id,expected_purchases\n'));
+        controller.error(new TypeError('terminated'));
+      }
+    });
+    const fetchFn = vi.fn(async () => new Response(body, { status: 200, headers: { 'content-type': 'text/csv' } }));
+    const res = await proxyRequest(
+      new Request('http://app.test/api/jobs/1/export.csv'),
+      '/jobs/1/export.csv',
+      '',
+      'http://api.test:8080',
+      fetchFn
+    );
+    expect(res.status).toBe(200);
+    await expect(res.text()).rejects.toThrow();
+  });
+
   it('returns 502 with a JSON error when the API is unreachable', async () => {
     const fetchFn = vi.fn(async () => {
       throw new TypeError('fetch failed');
@@ -97,5 +118,55 @@ describe('proxyRequest X-Pareto-Client marking', () => {
       })
     );
     expect(byFetchSite.has('x-pareto-client')).toBe(false);
+  });
+
+  // When the browser sends Sec-Fetch-Site it is the whole answer: it cannot be forged by a page,
+  // and unlike an Origin comparison it is not fooled by a TLS-terminating or host-rewriting proxy
+  // that makes request.url's origin differ from the one the browser saw.
+  it('trusts Sec-Fetch-Site same-origin even when Origin differs from the proxied request URL', async () => {
+    const sent = await upstreamHeaders(
+      new Request('http://app.internal:3000/api/jobs/1/refit', {
+        method: 'POST',
+        headers: { origin: 'https://app.example.com', 'sec-fetch-site': 'same-origin' }
+      })
+    );
+    expect(sent.get('x-pareto-client')).toBe('ui');
+  });
+
+  it('marks a request with Sec-Fetch-Site none (typed URL, bookmark) as the UI', async () => {
+    const sent = await upstreamHeaders(
+      new Request('http://app.test/api/jobs/1', { headers: { 'sec-fetch-site': 'none' } })
+    );
+    expect(sent.get('x-pareto-client')).toBe('ui');
+  });
+
+  it('strips the header for any other Sec-Fetch-Site value, even with a matching Origin', async () => {
+    for (const site of ['cross-site', 'same-site', 'bogus']) {
+      const sent = await upstreamHeaders(
+        new Request('http://app.test/api/jobs/1/refit', {
+          method: 'POST',
+          headers: { origin: 'http://app.test', 'sec-fetch-site': site, 'x-pareto-client': 'ui' }
+        })
+      );
+      expect(sent.has('x-pareto-client'), site).toBe(false);
+    }
+  });
+
+  it('falls back to comparing Origin only when Sec-Fetch-Site is absent', async () => {
+    const matching = await upstreamHeaders(
+      new Request('http://app.test/api/jobs/1/refit', {
+        method: 'POST',
+        headers: { origin: 'http://app.test' }
+      })
+    );
+    expect(matching.get('x-pareto-client')).toBe('ui');
+
+    const foreign = await upstreamHeaders(
+      new Request('http://app.test/api/jobs/1/refit', {
+        method: 'POST',
+        headers: { origin: 'http://evil.test', 'x-pareto-client': 'ui' }
+      })
+    );
+    expect(foreign.has('x-pareto-client')).toBe(false);
   });
 });

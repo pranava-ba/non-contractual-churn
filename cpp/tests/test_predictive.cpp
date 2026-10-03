@@ -45,8 +45,11 @@ TEST_CASE("simulated counts have the spread of a larger reference simulation", "
     const auto ref = SimulatePredictiveCounts(kParams, x, T, h, pa, 1000000, ref_rng);
     std::mt19937_64 rng(7);
     const auto draws = SimulatePredictiveCounts(kParams, x, T, h, pa, 200000, rng);
-    // The sample's 95th percentile must sit between the reference's 93rd and 97th percentiles
-    // (~20 standard errors of the sample's empirical CDF at 200,000 draws).
+    // The sample's 95th percentile must sit between the reference's 93rd and 97th percentiles:
+    // +-0.02 in CDF terms, ~40 standard errors of the sample's empirical CDF at the 95th
+    // percentile (sqrt(0.95 * 0.05 / 200000) ~ 0.00049). The reference comes from the same
+    // simulator with another seed, so this guards sampling stability (no seed-dependent
+    // collapse or blow-up of the spread), not the correctness of the distribution's shape.
     const double q95 = Quantile(draws, 0.95);
     INFO("q95 " << q95 << " ref band [" << Quantile(ref, 0.93) << ", " << Quantile(ref, 0.97)
                 << "]");

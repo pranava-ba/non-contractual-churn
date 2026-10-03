@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -59,10 +60,28 @@ TEST_CASE("the upload concurrency cap defaults to 4 and follows the environment"
         ScopedEnv cap("PARETO_MAX_CONCURRENT_UPLOADS", "2");
         REQUIRE(pareto_nbd::MaxConcurrentUploadsFromEnv() == 2);
     }
-    // Junk or a non-positive value falls back to the default rather than disabling uploads.
-    for (const char* bad : {"abc", "0", "-3"}) {
+    // Junk or a non-positive value falls back to the default rather than disabling uploads, and
+    // says so (Task 6b): a typo must not be silently ignored.
+    for (const char* bad : {"abc", "0", "-3", "8x"}) {
+        INFO(bad);
         ScopedEnv cap("PARETO_MAX_CONCURRENT_UPLOADS", std::string(bad));
-        REQUIRE(pareto_nbd::MaxConcurrentUploadsFromEnv() == 4);
+        std::ostringstream warn;
+        REQUIRE(pareto_nbd::MaxConcurrentUploadsFromEnv(warn) == 4);
+        REQUIRE(warn.str().find("PARETO_MAX_CONCURRENT_UPLOADS") != std::string::npos);
+        REQUIRE(warn.str().find(std::string("'") + bad + "'") != std::string::npos);
+    }
+    // Valid or unset values warn about nothing.
+    {
+        ScopedEnv cap("PARETO_MAX_CONCURRENT_UPLOADS", "3");
+        std::ostringstream warn;
+        REQUIRE(pareto_nbd::MaxConcurrentUploadsFromEnv(warn) == 3);
+        REQUIRE(warn.str().empty());
+    }
+    {
+        ScopedEnv cap("PARETO_MAX_CONCURRENT_UPLOADS", std::nullopt);
+        std::ostringstream warn;
+        REQUIRE(pareto_nbd::MaxConcurrentUploadsFromEnv(warn) == 4);
+        REQUIRE(warn.str().empty());
     }
 }
 
