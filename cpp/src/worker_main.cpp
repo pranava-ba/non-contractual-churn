@@ -44,11 +44,26 @@ int main() {
 
     std::atomic<bool> stop{false};  // never set: the process runs until killed
     // Reaper: one sweep straight away (jobs a previous worker process left 'running' when it
-    // died), then every kReaperIntervalSeconds -- or every quarter lease when a shorter lease is
-    // configured, so a dead job is still failed soon after its lease runs out.
-    const int reaper_interval_s =
+    // died, and queued jobs whose queue entry was lost), then every kReaperIntervalSeconds -- or
+    // every quarter lease when a shorter lease is configured, so a dead job is still failed soon
+    // after its lease runs out. PARETO_REQUEUE_AFTER_S (default 180 s) is how long a queued job
+    // may be missing from both queues before it is re-pushed.
+    pareto_nbd::ReaperConfig reaper_cfg;
+    reaper_cfg.lease_seconds = lease_s;
+    reaper_cfg.requeue_after_seconds = pareto_nbd::RequeueAfterSeconds();
+    reaper_cfg.interval_seconds =
         (std::min)(pareto_nbd::kReaperIntervalSeconds, (std::max)(1, lease_s / 4));
-    std::thread reaper([&] { pareto_nbd::RunReaperLoop(db, lease_s, reaper_interval_s, stop); });
+    // The reaper's own Redis client (each lane's client is blocked in BLPOP), for re-enqueueing
+    // queued jobs whose queue entry was lost.
+    reaper_cfg.redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!reaper_cfg.redis) {
+        pareto_nbd::LogLine("worker: Postgres/Redis unreachable, exiting");
+        return 1;
+    }
+    reaper_cfg.fast_queue_key = pareto_nbd::kJobQueueKey;
+    reaper_cfg.slow_queue_key = pareto_nbd::kSlowJobQueueKey;
+    const int reaper_interval_s = reaper_cfg.interval_seconds;
+    std::thread reaper([&] { pareto_nbd::RunReaperLoop(db, reaper_cfg, stop); });
 
     auto threads = pareto_nbd::StartLanes(lanes, db, storage, pareto_nbd::kJobQueueKey,
                                           pareto_nbd::kSlowJobQueueKey, stop,
@@ -62,7 +77,8 @@ int main() {
     pareto_nbd::LogLine("worker: " + std::to_string(lanes.fast) + " fast + " +
                         std::to_string(lanes.slow) + " slow lane thread(s), lease " +
                         std::to_string(lease_s) + " s, heartbeat " + std::to_string(heartbeat_s) +
-                        " s, reaper every " + std::to_string(reaper_interval_s) +
+                        " s, reaper every " + std::to_string(reaper_interval_s) + " s, requeue after " +
+                        std::to_string(reaper_cfg.requeue_after_seconds) +
                         " s, polling for jobs...");
     for (auto& t : threads) { t.join(); }
     reaper.join();

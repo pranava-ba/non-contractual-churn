@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -714,18 +715,26 @@ TEST_CASE("the job heartbeat is refreshed while a job is processing and stops af
 
     std::thread t([&] { pareto_nbd::ProcessOneJob(job_id, db, storage); });
     bool running = WaitForStatus(db, job_id, "running", std::chrono::seconds(10));
-    std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+    // Poll (rather than sleep a fixed time) until the heartbeat has advanced at least 1.5 s past
+    // the claim while the job is still running. The fake CLI keeps the job running for 10 s, so
+    // beats every 1 s have ample time; a scheduling hiccup only delays the observation.
     std::string mid_status;
     double lead = -1.0;
-    try {
-        auto mid = db->execSqlSync(
-            "SELECT status, EXTRACT(EPOCH FROM heartbeat_at - started_at)::float8 AS lead "
-            "FROM jobs WHERE id = $1::uuid",
-            job_id);
-        mid_status = mid[0]["status"].as<std::string>();
-        lead = mid[0]["lead"].isNull() ? -1.0 : mid[0]["lead"].as<double>();
-    } catch (const std::exception& e) {
-        mid_status = std::string("query failed: ") + e.what();
+    const auto poll_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (std::chrono::steady_clock::now() < poll_deadline) {
+        try {
+            auto mid = db->execSqlSync(
+                "SELECT status, EXTRACT(EPOCH FROM heartbeat_at - started_at)::float8 AS lead "
+                "FROM jobs WHERE id = $1::uuid",
+                job_id);
+            mid_status = mid[0]["status"].as<std::string>();
+            lead = mid[0]["lead"].isNull() ? -1.0 : mid[0]["lead"].as<double>();
+        } catch (const std::exception& e) {
+            mid_status = std::string("query failed: ") + e.what();
+            break;
+        }
+        if (mid_status != "running" || lead >= 1.5) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
     t.join();
     SetEnvW("PARETO_HEARTBEAT_S", "");
@@ -733,10 +742,13 @@ TEST_CASE("the job heartbeat is refreshed while a job is processing and stops af
 
     REQUIRE(running);
     REQUIRE(mid_status == "running");
-    // Beats at ~1 s, 2 s, 3 s after the claim: at least two must have landed by 3.5 s.
+    // At least two 1 s beats landed while the job was still running.
     REQUIRE(lead >= 1.5);
     REQUIRE(JobStatus(db, job_id) == "done");
-    // The heartbeat thread was joined before the final status update: no beat lands after.
+    // The heartbeat thread was joined before the final status update, beats only touch a
+    // 'running' row, and completed_at is the wall-clock time of that update (clock_timestamp,
+    // not the transaction start), so no beat can be stamped after completion -- even one that
+    // was in flight when the result transaction began. Wait out two more beat intervals.
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
     auto end = db->execSqlSync(
         "SELECT heartbeat_at <= completed_at AS ok FROM jobs WHERE id = $1::uuid", job_id);
@@ -1007,4 +1019,194 @@ TEST_CASE("LogLine writes whole lines even from many threads at once", "[worker]
         REQUIRE(line.substr(line.size() - 64) == std::string(64, 'x'));
     }
     REQUIRE(n == kThreads * kLines);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hardening Task 2 fix round: re-enqueue of lost 'queued' jobs.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+std::vector<std::string> DrainQueue(drogon::nosql::RedisClientPtr redis, const std::string& key) {
+    std::vector<std::string> ids;
+    while (auto id = pareto_nbd::DequeueJob(redis, 1, key)) ids.push_back(*id);
+    return ids;
+}
+bool Contains(const std::vector<std::string>& v, const std::string& x) {
+    return std::find(v.begin(), v.end(), x) != v.end();
+}
+// A queued job created `age_seconds` ago; n_customers "" = NULL.
+std::string InsertQueuedJob(drogon::orm::DbClientPtr db, const std::string& fit_mode,
+                            const std::string& n_customers, int age_seconds) {
+    return db->execSqlSync(
+               "INSERT INTO jobs (business_id, status, upload_path, fit_mode, n_customers, created_at) "
+               "VALUES ($1::uuid, 'queued', 'uploads/requeue-unused.csv', $2, NULLIF($3, '')::int, "
+               " now() - $4::int * interval '1 second') RETURNING id",
+               pareto_nbd::kDefaultBusinessId, fit_mode, n_customers, age_seconds)[0]["id"]
+        .as<std::string>();
+}
+}  // namespace
+
+TEST_CASE("requeue defaults and env override", "[worker][requeue]") {
+    STATIC_REQUIRE(pareto_nbd::kRequeueAfterSeconds == 180);
+    STATIC_REQUIRE(pareto_nbd::kRequeueBatchLimit == 500);
+    SetEnvW("PARETO_REQUEUE_AFTER_S", "");
+    REQUIRE(pareto_nbd::RequeueAfterSeconds() == 180);
+    SetEnvW("PARETO_REQUEUE_AFTER_S", "45");
+    REQUIRE(pareto_nbd::RequeueAfterSeconds() == 45);
+    SetEnvW("PARETO_REQUEUE_AFTER_S", "nope");
+    REQUIRE(pareto_nbd::RequeueAfterSeconds() == 180);
+    SetEnvW("PARETO_REQUEUE_AFTER_S", "");
+}
+
+TEST_CASE("IsInQueue reports whether a job id is on a Redis list", "[worker][requeue]") {
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!redis) { SKIP("Redis not reachable"); }
+    DrainQueue(redis, pareto_nbd::kTestJobQueueKey);
+    REQUIRE(pareto_nbd::IsInQueue(redis, "isinqueue-a", pareto_nbd::kTestJobQueueKey) == false);
+    REQUIRE(pareto_nbd::EnqueueJob(redis, "isinqueue-a", pareto_nbd::kTestJobQueueKey));
+    REQUIRE(pareto_nbd::IsInQueue(redis, "isinqueue-a", pareto_nbd::kTestJobQueueKey) == true);
+    REQUIRE(pareto_nbd::IsInQueue(redis, "isinqueue-b", pareto_nbd::kTestJobQueueKey) == false);
+    DrainQueue(redis, pareto_nbd::kTestJobQueueKey);
+}
+
+TEST_CASE("RequeueLostJobs re-pushes old queued jobs that are on neither list",
+          "[worker][requeue]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db) { SKIP("Postgres not reachable"); }
+    if (!redis) { SKIP("Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    const std::string& fast = pareto_nbd::kTestJobQueueKey;
+    const std::string& slow = pareto_nbd::kTestSlowJobQueueKey;
+    const int kAfter = 600;
+    // Flush the backlog of old queued rows earlier test runs left in the shared dev database (the
+    // sweep is bounded per call), so this test's own rows are within the next sweep's batch.
+    for (int i = 0; i < 50; ++i) {
+        int n = pareto_nbd::RequeueLostJobs(db, redis, fast, slow, kAfter);
+        DrainQueue(redis, fast);
+        DrainQueue(redis, slow);
+        if (n == 0) break;
+    }
+
+    std::string old_fast = InsertQueuedJob(db, "fast", "500", 3600);
+    std::string old_auto_mid = InsertQueuedJob(db, "auto", "500", 3600);   // IsSlowLane -> slow
+    std::string old_auto_tiny = InsertQueuedJob(db, "auto", "10", 3600);   // -> fast
+    std::string legacy_mcmc = InsertQueuedJob(db, "mcmc", "", 3600);       // NULL size, mcmc -> slow
+    std::string legacy_auto = InsertQueuedJob(db, "auto", "", 3600);       // NULL size, auto -> fast
+    std::string already = InsertQueuedJob(db, "fast", "5", 3600);
+    std::string young = InsertQueuedJob(db, "fast", "5", 10);
+    std::string done_old = InsertQueuedJob(db, "fast", "5", 3600);
+    db->execSqlSync("UPDATE jobs SET status = 'done' WHERE id = $1::uuid", done_old);
+    REQUIRE(pareto_nbd::EnqueueJob(redis, already, fast));  // still waiting on its list
+
+    int pushed = pareto_nbd::RequeueLostJobs(db, redis, fast, slow, kAfter);
+    auto on_fast = DrainQueue(redis, fast);
+    auto on_slow = DrainQueue(redis, slow);
+
+    REQUIRE(pushed == 5);
+    CHECK(Contains(on_fast, old_fast));
+    CHECK(Contains(on_slow, old_auto_mid));
+    CHECK(Contains(on_fast, old_auto_tiny));
+    CHECK(Contains(on_slow, legacy_mcmc));
+    CHECK(Contains(on_fast, legacy_auto));
+    // Present already: not duplicated (exactly the one original entry).
+    CHECK(std::count(on_fast.begin(), on_fast.end(), already) == 1);
+    CHECK_FALSE(Contains(on_fast, young));
+    CHECK_FALSE(Contains(on_slow, young));
+    CHECK_FALSE(Contains(on_fast, done_old));
+    CHECK_FALSE(Contains(on_slow, done_old));
+    CHECK(on_fast.size() + on_slow.size() == 6);
+
+    // `already` was only drained just now and was never re-pushed, so it is not rate-limited:
+    // take it out of the picture before checking the rate limit on the re-pushed ones.
+    db->execSqlSync("UPDATE jobs SET status = 'failed' WHERE id = $1::uuid", already);
+    // Rate limit: the re-pushed jobs were drained (lost again), but they were re-pushed less
+    // than one requeue interval ago, so the next sweep leaves them alone...
+    REQUIRE(pareto_nbd::RequeueLostJobs(db, redis, fast, slow, kAfter) == 0);
+    REQUIRE(DrainQueue(redis, fast).empty());
+    REQUIRE(DrainQueue(redis, slow).empty());
+    // ...until a full interval has passed since the last push.
+    db->execSqlSync("UPDATE jobs SET requeued_at = now() - interval '2 hours' WHERE id = $1::uuid",
+                    old_fast);
+    REQUIRE(pareto_nbd::RequeueLostJobs(db, redis, fast, slow, kAfter) == 1);
+    auto again = DrainQueue(redis, fast);
+    REQUIRE(again.size() == 1);
+    REQUIRE(again[0] == old_fast);
+    REQUIRE(DrainQueue(redis, slow).empty());
+
+    // Leave nothing 'queued' behind for later sweeps (a live worker would otherwise retry these).
+    db->execSqlSync(
+        "UPDATE jobs SET status = 'failed' WHERE id IN ($1::uuid, $2::uuid, $3::uuid, $4::uuid, "
+        "$5::uuid, $6::uuid, $7::uuid)",
+        old_fast, old_auto_mid, old_auto_tiny, legacy_mcmc, legacy_auto, already, young);
+}
+
+TEST_CASE("RunReaperLoop also re-enqueues lost queued jobs", "[worker][requeue]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    auto redis_check = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db) { SKIP("Postgres not reachable"); }
+    if (!redis || !redis_check) { SKIP("Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    const std::string& fast = pareto_nbd::kTestJobQueueKey;
+    const std::string& slow = pareto_nbd::kTestSlowJobQueueKey;
+    for (int i = 0; i < 50; ++i) {
+        int n = pareto_nbd::RequeueLostJobs(db, redis_check, fast, slow, 600);
+        DrainQueue(redis_check, fast);
+        DrainQueue(redis_check, slow);
+        if (n == 0) break;
+    }
+    std::string lost = InsertQueuedJob(db, "fast", "5", 3600);
+
+    std::atomic<bool> stop{false};
+    pareto_nbd::ReaperConfig cfg;
+    cfg.lease_seconds = 3600;  // reap nothing that belongs to other tests
+    cfg.requeue_after_seconds = 600;
+    cfg.interval_seconds = 1;
+    cfg.redis = redis;
+    cfg.fast_queue_key = fast;
+    cfg.slow_queue_key = slow;
+    std::thread loop([&] { pareto_nbd::RunReaperLoop(db, cfg, stop); });
+    bool seen = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!seen && std::chrono::steady_clock::now() < deadline) {
+        seen = pareto_nbd::IsInQueue(redis_check, lost, fast) == true;
+        if (!seen) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    stop = true;
+    loop.join();
+    DrainQueue(redis_check, fast);
+    DrainQueue(redis_check, slow);
+    db->execSqlSync("UPDATE jobs SET status = 'failed' WHERE id = $1::uuid", lost);
+    REQUIRE(seen);
+}
+
+TEST_CASE("schema dedupe keeps a running pending refit over an older queued one",
+          "[worker][schema]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    const std::string schema = std::string(PROJECT_ROOT_DIR) + "/db/schema.sql";
+    pareto_nbd::ApplySchema(db, schema);
+    std::string src = InsertBareJob(db, "done");
+    // Recreate the pre-index state (duplicates the old check-then-insert race could leave):
+    // drop the index, add an older queued and a newer running refit, then re-apply the schema.
+    db->execSqlSync(std::string("DROP INDEX IF EXISTS ") + pareto_nbd::kPendingRefitIndex);
+    auto refit = [&](const std::string& status, int age_seconds) {
+        return db->execSqlSync(
+                   "INSERT INTO jobs (business_id, status, upload_path, fit_mode, source_job_id, "
+                   "created_at) VALUES ($1::uuid, $2, 'uploads/unused.csv', 'mcmc', $3::uuid, "
+                   "now() - $4::int * interval '1 second') RETURNING id",
+                   pareto_nbd::kDefaultBusinessId, status, src, age_seconds)[0]["id"]
+            .as<std::string>();
+    };
+    std::string older_queued = refit("queued", 120);
+    std::string newer_running = refit("running", 60);
+    pareto_nbd::ApplySchema(db, schema);
+
+    REQUIRE(JobStatus(db, newer_running) == "running");
+    REQUIRE(JobStatus(db, older_queued) == "failed");
+    auto idx = db->execSqlSync("SELECT count(*) AS n FROM pg_indexes WHERE indexname = $1",
+                               std::string(pareto_nbd::kPendingRefitIndex));
+    REQUIRE(idx[0]["n"].as<int>() == 1);
+    db->execSqlSync("UPDATE jobs SET status = 'failed' WHERE id = $1::uuid", newer_running);
 }

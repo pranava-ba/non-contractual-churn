@@ -51,4 +51,10 @@ drogon::nosql::RedisClientPtr ConnectRedis(const std::string& redis_uri);
 std::optional<std::string> DequeueJob(drogon::nosql::RedisClientPtr redis, int timeout_seconds,
                                       const std::string& queue_key = kJobQueueKey);
 
+// Whether job_id is currently an entry of the Redis list queue_key: true / false, or nullopt
+// when Redis could not answer (error reply, broken connection, 5-second timeout). Uses LPOS
+// (Redis >= 6.0.6) and falls back to scanning the list with LRANGE if LPOS is rejected.
+std::optional<bool> IsInQueue(drogon::nosql::RedisClientPtr redis, const std::string& job_id,
+                              const std::string& queue_key);
+
 }  // namespace pareto_nbd

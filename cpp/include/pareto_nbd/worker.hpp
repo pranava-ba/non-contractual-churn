@@ -26,6 +26,12 @@ static_assert(kJobLeaseSeconds >= 3 * kHeartbeatSeconds, "lease must cover two m
 // Customers are upserted and their forecast_results inserted this many per statement.
 inline constexpr size_t kResultWriteChunkSize = 5000;
 
+// A job still 'queued' this long after creation, and on neither Redis list, is assumed to have
+// lost its queue entry and is re-pushed (at most once per this interval). At most
+// kRequeueBatchLimit jobs are considered per sweep.
+inline constexpr int kRequeueAfterSeconds = 180;
+inline constexpr size_t kRequeueBatchLimit = 500;
+
 // The error_reason the reaper records on a job whose worker stopped heartbeating.
 inline const std::string kWorkerInterruptedReason = "worker interrupted, please resubmit";
 
@@ -35,6 +41,9 @@ int HeartbeatIntervalSeconds();
 // kJobLeaseSeconds, overridable via PARETO_JOB_LEASE_S (a whole number in [1, 86400]; anything
 // else falls back to the default). Read on every call.
 int JobLeaseSeconds();
+// kRequeueAfterSeconds, overridable via PARETO_REQUEUE_AFTER_S (a whole number in [1, 86400];
+// anything else falls back to the default). Read on every call.
+int RequeueAfterSeconds();
 
 // Writes `line` plus a newline to stderr as one unit, under a process-wide mutex, so lines from
 // concurrent lane threads never interleave. Never throws.
@@ -59,9 +68,31 @@ void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, Uploa
 // deleted, all in one statement. Returns how many jobs were reaped. Throws on a DB error.
 int ReapStaleJobs(drogon::orm::DbClientPtr db, int lease_seconds);
 
-// Runs ReapStaleJobs once immediately and then every interval_seconds until `stop` is true.
-// Errors are logged, never thrown.
-void RunReaperLoop(drogon::orm::DbClientPtr db, int lease_seconds, int interval_seconds,
+// Re-pushes lost queued jobs. Considers at most `limit` jobs (oldest first) that are 'queued',
+// were created more than after_seconds ago, and were not re-pushed within the last after_seconds
+// (jobs.requeued_at). Each one that is on neither fast_queue_key nor slow_queue_key is RPUSHed
+// onto the lane the API would pick: IsSlowLane(fit_mode, n_customers), or, for a legacy job
+// without n_customers, the slow lane only when fit_mode is 'mcmc'. requeued_at is then set. A job
+// whose list membership cannot be checked is skipped this sweep. Duplicate delivery is harmless
+// (ProcessOneJob's claim is atomic). Returns the number of jobs pushed. Throws on a DB error.
+int RequeueLostJobs(drogon::orm::DbClientPtr db, drogon::nosql::RedisClientPtr redis,
+                    const std::string& fast_queue_key, const std::string& slow_queue_key,
+                    int after_seconds, size_t limit = kRequeueBatchLimit);
+
+struct ReaperConfig {
+    int lease_seconds = kJobLeaseSeconds;
+    int requeue_after_seconds = kRequeueAfterSeconds;
+    int interval_seconds = kReaperIntervalSeconds;
+    // The re-enqueue sweep runs only when `redis` is set. It must be the reaper's own client
+    // (a lane's client is blocked in BLPOP).
+    drogon::nosql::RedisClientPtr redis;
+    std::string fast_queue_key = kJobQueueKey;
+    std::string slow_queue_key = kSlowJobQueueKey;
+};
+
+// Runs ReapStaleJobs and then RequeueLostJobs once immediately, and again every
+// cfg.interval_seconds until `stop` is true. Errors are logged, never thrown.
+void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
                    const std::atomic<bool>& stop);
 
 // One worker lane: repeatedly BLPOPs a job id from queue_key (waiting at most

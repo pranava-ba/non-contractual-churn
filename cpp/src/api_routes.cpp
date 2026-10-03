@@ -146,6 +146,20 @@ nlohmann::json BuildHistogram(const drogon::orm::DbClientPtr& db, const std::str
 
 }  // namespace
 
+bool IsPendingRefitConflict(drogon::orm::DbClientPtr db, const std::string& source_job_id,
+                            const std::string& error_message) {
+    // Drogon's Postgres driver reports server errors as a plain Failure carrying only the
+    // message, so the violation is first recognised by the index name (Postgres quotes the
+    // constraint name in the message whatever the server locale)...
+    if (error_message.find(kPendingRefitIndex) != std::string::npos) return true;
+    // ...and otherwise by asking the database whether the conflict it would report exists.
+    auto rows = db->execSqlSync(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE source_job_id = $1::uuid "
+        "AND status IN ('queued','running')) AS pending",
+        source_job_id);
+    return rows[0]["pending"].as<bool>();
+}
+
 void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                         drogon::orm::DbClientPtr db,
                         drogon::nosql::RedisClientPtr redis,
@@ -373,7 +387,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             }
             // One pending refit per source job, so repeated clicks (or two tabs) cannot pile
             // refits up on the slow lane. Enforced by the partial unique index
-            // jobs_one_pending_refit (db/schema.sql) rather than a check-then-insert, which two
+            // kPendingRefitIndex (db/schema.sql) rather than a check-then-insert, which two
             // concurrent requests could both pass: the losing INSERT raises a unique violation.
             std::string new_id;
             try {
@@ -383,15 +397,14 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                     "SELECT $1::uuid, 'queued', upload_path, 'mcmc', interval_mode, id, n_customers "
                     "FROM jobs WHERE id = $2::uuid RETURNING id",
                     pareto_nbd::kDefaultBusinessId, id);
+                if (ins.empty()) {
+                    // The source row vanished between the SELECT above and this INSERT.
+                    callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
+                    return;
+                }
                 new_id = ins[0]["id"].as<std::string>();
             } catch (const drogon::orm::Failure& e) {
-                // Drogon's Postgres driver reports server errors as a plain Failure carrying only
-                // the message (no SQLSTATE), so the violation is recognised by the index name,
-                // which Postgres always quotes in the message whatever the server locale.
-                if (std::string_view(e.what()).find("jobs_one_pending_refit") ==
-                    std::string_view::npos) {
-                    throw;
-                }
+                if (!IsPendingRefitConflict(db, id, e.what())) throw;
                 callback(JsonResponse({{"error", "a refit of this job is already in progress"}},
                                        drogon::k409Conflict));
                 return;

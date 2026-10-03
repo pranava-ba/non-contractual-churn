@@ -107,22 +107,37 @@ public:
     }
 
 private:
-    void Run() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        while (!cv_.wait_for(lock, interval_, [this] { return stop_; })) {
-            try {
-                const std::string id = job_id_;
-                db_->execSqlAsync(
-                    "UPDATE jobs SET heartbeat_at = now() WHERE id = $1::uuid AND status = 'running'",
-                    [](const drogon::orm::Result&) {},
-                    [id](const drogon::orm::DrogonDbException& e) {
-                        LogLine("worker: heartbeat for job '" + id + "' failed: " + e.base().what());
-                    },
-                    id);
-            } catch (const std::exception& e) {
-                LogLine("worker: heartbeat for job '" + job_id_ + "' failed: " + e.what());
-            } catch (...) {
+    // The whole body is guarded: nothing may escape a std::thread (that calls std::terminate).
+    // Handlers only call LogLine inside their own try, since building a message can throw too.
+    void Run() noexcept {
+        try {
+            std::unique_lock<std::mutex> lock(mutex_);
+            while (!cv_.wait_for(lock, interval_, [this] { return stop_; })) {
+                try {
+                    const std::string id = job_id_;
+                    db_->execSqlAsync(
+                        "UPDATE jobs SET heartbeat_at = now() "
+                        "WHERE id = $1::uuid AND status = 'running'",
+                        [](const drogon::orm::Result&) {},
+                        // Runs on Drogon's loop thread: must not throw either.
+                        [id](const drogon::orm::DrogonDbException& e) {
+                            try {
+                                LogLine("worker: heartbeat for job '" + id +
+                                        "' failed: " + e.base().what());
+                            } catch (...) {
+                            }
+                        },
+                        id);
+                } catch (...) {
+                    try {
+                        LogLine("worker: heartbeat for job '" + job_id_ + "' could not be sent");
+                    } catch (...) {
+                    }
+                }
             }
+        } catch (...) {
+            // A failing wait/lock (std::system_error) ends the heartbeat, never the process. The
+            // job then simply stops beating and the reaper judges it by its last beat.
         }
     }
 
@@ -138,6 +153,14 @@ private:
 // Thrown inside the result transaction when the job is no longer 'running' (the reaper failed
 // it while this worker was still busy): the transaction rolls back, so the job keeps no results.
 class JobNoLongerRunning : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// Thrown when COMMIT was sent but its outcome never came back in time: the results may or may
+// not have been saved. ProcessOneJob only marks the job failed if it is still 'running' (an
+// uncommitted transaction left it so); a job that did commit is already 'done' and kept.
+class CommitResultUnknown : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -243,7 +266,9 @@ void WriteCohortForecast(const std::string& job_id, drogon::orm::DbClientPtr db,
     }
     trans.reset();  // the last reference: Drogon sends COMMIT now
     if (commit_result.wait_for(std::chrono::minutes(5)) != std::future_status::ready) {
-        throw std::runtime_error("timed out waiting for the forecast results to commit");
+        throw CommitResultUnknown(
+            "commit result unknown: no confirmation within 5 minutes that the forecast results "
+            "were saved");
     }
     if (!commit_result.get()) {
         throw std::runtime_error("could not commit the forecast results");
@@ -258,6 +283,10 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
 int HeartbeatIntervalSeconds() { return EnvSeconds("PARETO_HEARTBEAT_S", kHeartbeatSeconds, 3600); }
 
 int JobLeaseSeconds() { return EnvSeconds("PARETO_JOB_LEASE_S", kJobLeaseSeconds, 86400); }
+
+int RequeueAfterSeconds() {
+    return EnvSeconds("PARETO_REQUEUE_AFTER_S", kRequeueAfterSeconds, 86400);
+}
 
 void LogLine(const std::string& line) noexcept {
     static std::mutex log_mutex;
@@ -416,13 +445,23 @@ void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, Uploa
     // MarkFailedBestEffort), never crashes the worker. The heartbeat (a local of
     // ProcessOneJobUnguarded) is already stopped and joined when a handler below runs.
     try {
+    try {
         ProcessOneJobUnguarded(job_id, db, storage);
+    } catch (const CommitResultUnknown& e) {
+        LogLine("worker: job '" + job_id + "': " + e.what() +
+                "; marking it failed only if it is still running");
+        MarkFailedBestEffort(db, job_id,
+                             "the worker could not confirm the results were saved, please resubmit");
     } catch (const std::exception& e) {
         LogLine("worker: job '" + job_id + "' failed: " + e.what());
         MarkFailedBestEffort(db, job_id, e.what());
     } catch (...) {
         LogLine("worker: job '" + job_id + "' failed with a non-standard exception");
         MarkFailedBestEffort(db, job_id, "internal error");
+    }
+    } catch (...) {
+        // Only reachable if a handler above could not even build its log message (out of
+        // memory): the never-throws contract still holds.
     }
 }
 
@@ -517,7 +556,9 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
     WriteCohortForecast(job_id, db, cohort, forecast, [&](drogon::orm::DbClient& tx) {
         heartbeat.Stop();
         auto updated = tx.execSqlSync(
-            "UPDATE jobs SET status = 'done', completed_at = now(), fit_method = $2, "
+            // clock_timestamp(), not now(): now() is the transaction's start, before the chunks
+            // were written, while a heartbeat during the write would carry a later time.
+            "UPDATE jobs SET status = 'done', completed_at = clock_timestamp(), fit_method = $2, "
             "fit_note = NULLIF($3, ''), mcmc_draws_path = NULLIF($4, ''), "
             "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, '') "
             "WHERE id = $1::uuid AND status = 'running'",
@@ -548,11 +589,47 @@ int ReapStaleJobs(drogon::orm::DbClientPtr db, int lease_seconds) {
     return r[0]["n"].as<int>();
 }
 
-void RunReaperLoop(drogon::orm::DbClientPtr db, int lease_seconds, int interval_seconds,
+int RequeueLostJobs(drogon::orm::DbClientPtr db, drogon::nosql::RedisClientPtr redis,
+                    const std::string& fast_queue_key, const std::string& slow_queue_key,
+                    int after_seconds, size_t limit) {
+    if (!redis) return 0;
+    auto rows = db->execSqlSync(
+        "SELECT id::text AS id, fit_mode, n_customers FROM jobs "
+        "WHERE status = 'queued' AND created_at < now() - $1::int * interval '1 second' "
+        "AND (requeued_at IS NULL OR requeued_at < now() - $1::int * interval '1 second') "
+        "ORDER BY created_at, id LIMIT $2::bigint",
+        after_seconds, static_cast<int64_t>(limit));
+    int pushed = 0;
+    for (const auto& row : rows) {
+        const std::string id = row["id"].as<std::string>();
+        // Waiting on either list already: a worker will get to it. Unknown (Redis trouble):
+        // try again next sweep rather than guess.
+        const auto on_fast = IsInQueue(redis, id, fast_queue_key);
+        const auto on_slow = IsInQueue(redis, id, slow_queue_key);
+        if (!on_fast || !on_slow || *on_fast || *on_slow) continue;
+
+        const std::string fit_mode = row["fit_mode"].as<std::string>();
+        bool slow = false;
+        if (row["n_customers"].isNull()) {
+            slow = fit_mode == "mcmc";  // legacy row: no cohort size to route by
+        } else {
+            const auto n = row["n_customers"].as<int64_t>();
+            slow = IsSlowLane(ParseFitMode(fit_mode).value_or(FitMode::Auto),
+                              static_cast<size_t>((std::max)(int64_t{0}, n)));
+        }
+        if (!EnqueueJob(redis, id, slow ? slow_queue_key : fast_queue_key)) continue;
+        db->execSqlSync(
+            "UPDATE jobs SET requeued_at = now() WHERE id = $1::uuid AND status = 'queued'", id);
+        ++pushed;
+    }
+    return pushed;
+}
+
+void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
                    const std::atomic<bool>& stop) {
     while (!stop.load()) {
         try {
-            const int n = ReapStaleJobs(db, lease_seconds);
+            const int n = ReapStaleJobs(db, cfg.lease_seconds);
             if (n > 0) {
                 LogLine("worker: reaper failed " + std::to_string(n) +
                         " job(s) whose worker stopped heartbeating");
@@ -562,8 +639,22 @@ void RunReaperLoop(drogon::orm::DbClientPtr db, int lease_seconds, int interval_
         } catch (...) {
             LogLine("worker: reaper sweep failed with a non-standard error (continuing)");
         }
+        if (cfg.redis) {
+            try {
+                const int n = RequeueLostJobs(db, cfg.redis, cfg.fast_queue_key,
+                                              cfg.slow_queue_key, cfg.requeue_after_seconds);
+                if (n > 0) {
+                    LogLine("worker: re-enqueued " + std::to_string(n) +
+                            " queued job(s) missing from both queues");
+                }
+            } catch (const std::exception& e) {
+                LogLine(std::string("worker: requeue sweep failed (continuing): ") + e.what());
+            } catch (...) {
+                LogLine("worker: requeue sweep failed with a non-standard error (continuing)");
+            }
+        }
         const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(interval_seconds);
+            std::chrono::steady_clock::now() + std::chrono::seconds(cfg.interval_seconds);
         while (!stop.load() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }

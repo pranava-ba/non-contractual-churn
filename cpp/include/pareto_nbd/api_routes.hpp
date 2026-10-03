@@ -14,6 +14,14 @@ namespace pareto_nbd {
 // everywhere else; Drogon's own newHttpJsonResponse expects JsonCpp, a different library).
 drogon::HttpResponsePtr JsonResponse(const nlohmann::json& body, drogon::HttpStatusCode code);
 
+// Decides whether a failed refit INSERT for source_job_id means "a refit is already pending"
+// (the caller answers 409) or a real error (the caller rethrows). True when error_message names
+// kPendingRefitIndex. Otherwise -- e.g. a reworded or truncated server message, since Drogon's
+// Postgres driver exposes only the message and no SQLSTATE -- the database is asked whether a
+// queued/running refit of source_job_id exists. Throws if that lookup itself fails.
+bool IsPendingRefitConflict(drogon::orm::DbClientPtr db, const std::string& source_job_id,
+                            const std::string& error_message);
+
 // Registers every API route (/healthz, /uploads, and any added by later tasks) onto
 // drogon::app(). Called exactly once per process by api_main.cpp's main(), and exactly
 // once per test binary by the shared test server fixture -- never call this twice against

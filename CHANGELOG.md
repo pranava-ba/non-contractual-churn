@@ -41,6 +41,24 @@ All notable changes to this project are documented here. The format is based on
   longer disables the slow lane, which used to leave every refit and mid-sized auto upload `queued` forever.
 - **Lane plumbing.** Lane threads are started by `StartLanes` (tested end to end on the test queues) and
   all worker log lines go through `LogLine`, serialised by a process-wide mutex.
+- **Lost queued jobs are re-enqueued (review follow-up).** A job can stay `queued` with no queue entry: a
+  worker popped it and died before claiming it, the API died between the INSERT and the RPUSH, or Redis
+  was restarted or flushed. Each reaper sweep now also takes up to 500 `queued` jobs older than
+  `PARETO_REQUEUE_AFTER_S` (default 180 s) and RPUSHes those found on neither list (checked with `LPOS`;
+  an `LRANGE` scan is used if `LPOS` is rejected) onto the lane the API would pick. A legacy job without
+  `n_customers` goes to the slow lane only when `fit_mode` is `mcmc`. New `jobs.requeued_at` limits this to
+  one push per job per interval. A duplicate delivery is harmless because the claim is atomic. The reaper
+  uses its own Redis client. Note: on a shared dev database, old `queued` rows left by test runs are
+  pushed onto the production queues the first time the worker starts, and then fail or finish normally.
+- **Other review fixes.** `completed_at` on the done flip uses `clock_timestamp()` (wall time of the
+  update, not the transaction start). The refit handler, when its INSERT fails, also asks the database
+  whether a refit is pending if the error does not name the index (`IsPendingRefitConflict`; the index
+  name is the shared constant `kPendingRefitIndex`). A source row that vanished mid-request now returns
+  404 instead of 500. When the schema resolves old duplicate pending refits, it keeps a running refit over
+  a queued one. The heartbeat thread body can no longer throw. A commit that is never confirmed is
+  logged as "commit result unknown", and the job is marked failed only if it is still running.
+  `ApplySchema` runs in one transaction with `client_min_messages = warning`, so idempotent re-applies no
+  longer print `NOTICE ... already exists, skipping`.
 
 ### 2026-10-03 — C++ SaaS app: MCMC file hygiene and refit upload check
 - **Closes two Phase 6 caveats.** (1) `mcmc/<job>_cohort.csv` and `mcmc/<job>_fit.json` were never

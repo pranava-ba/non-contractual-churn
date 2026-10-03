@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <memory>
 #include <future>
 #include <sstream>
 #include <stdexcept>
@@ -39,16 +40,34 @@ void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path
     buf << f.rdbuf();
     std::string sql = buf.str();
 
-    size_t start = 0;
-    while (start < sql.size()) {
-        size_t end = sql.find(';', start);
-        if (end == std::string::npos) break;
-        std::string stmt = sql.substr(start, end - start);
-        // skip whitespace-only/comment-only fragments between real statements
-        if (stmt.find_first_not_of(" \t\r\n") != std::string::npos) {
-            db->execSqlSync(stmt);
+    // One transaction: SET LOCAL only lasts for it, and it pins every statement to the same
+    // pooled connection (a plain session SET would only affect whichever connection ran it).
+    auto trans = db->newTransaction();
+    auto committed = std::make_shared<std::promise<bool>>();
+    auto commit_result = committed->get_future();
+    trans->setCommitCallback([committed](bool ok) { committed->set_value(ok); });
+    try {
+        trans->execSqlSync("SET LOCAL client_min_messages TO warning");
+        size_t start = 0;
+        while (start < sql.size()) {
+            size_t end = sql.find(';', start);
+            if (end == std::string::npos) break;
+            std::string stmt = sql.substr(start, end - start);
+            // skip whitespace-only/comment-only fragments between real statements
+            if (stmt.find_first_not_of(" \t\r\n") != std::string::npos) {
+                trans->execSqlSync(stmt);
+            }
+            start = end + 1;
         }
-        start = end + 1;
+    } catch (...) {
+        trans->rollback();
+        throw;
+    }
+    trans.reset();  // the last reference: Drogon sends COMMIT now
+    if (commit_result.wait_for(std::chrono::seconds(60)) != std::future_status::ready ||
+        !commit_result.get()) {
+        throw std::runtime_error("ApplySchema: could not commit the schema from '" +
+                                 schema_sql_path + "'");
     }
 }
 

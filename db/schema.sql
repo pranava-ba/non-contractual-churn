@@ -87,12 +87,14 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS n_customers INTEGER;
 
 -- At most one pending refit per source job, enforced by the database (the refit handler turns
 -- a violation into its 409). Before the index can exist, any duplicates left by the old
--- check-then-insert race are resolved: every pending refit but the oldest is marked failed.
-UPDATE jobs SET status = 'failed', error_reason = 'superseded by an earlier pending refit',
+-- check-then-insert race are resolved: one pending refit per source is kept (a running one
+-- over a queued one, then the oldest) and the others are marked failed.
+UPDATE jobs SET status = 'failed', error_reason = 'superseded by another pending refit',
        completed_at = now()
 WHERE id IN (
     SELECT id FROM (
-        SELECT id, row_number() OVER (PARTITION BY source_job_id ORDER BY created_at, id) AS rn
+        SELECT id, row_number() OVER (PARTITION BY source_job_id
+                                  ORDER BY (status = 'running') DESC, created_at, id) AS rn
         FROM jobs
         WHERE source_job_id IS NOT NULL AND status IN ('queued','running')
     ) ranked
@@ -100,3 +102,9 @@ WHERE id IN (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_pending_refit ON jobs(source_job_id)
     WHERE source_job_id IS NOT NULL AND status IN ('queued','running');
+
+-- requeued_at is when the worker's sweep last re-pushed a still-queued job onto Redis (a job
+-- whose queue entry was lost: popped by a worker that died before claiming it, never pushed
+-- because the API died between INSERT and RPUSH, or wiped by a Redis restart). It rate-limits
+-- the sweep to one push per job per requeue interval.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS requeued_at TIMESTAMPTZ;

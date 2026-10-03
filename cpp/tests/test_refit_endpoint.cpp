@@ -5,6 +5,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "pareto_nbd/api_routes.hpp"
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/queue.hpp"
 #include "pareto_nbd/storage.hpp"
@@ -227,4 +228,25 @@ TEST_CASE("POST /jobs/{id}/refit refuses a cohort above the MCMC size limit", "[
     auto dequeued = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestSlowJobQueueKey);
     REQUIRE(dequeued.has_value());
     REQUIRE(*dequeued == new_id);
+}
+
+TEST_CASE("a failed refit INSERT is a 409 exactly when a refit is pending", "[api][refit][m1]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    std::string src = InsertJob(db, "done");
+    const std::string named = std::string("ERROR:  duplicate key value violates unique constraint \"") +
+                              pareto_nbd::kPendingRefitIndex + "\"";
+    const std::string other = "ERROR:  something else went wrong";
+
+    // The index name in the message is enough on its own.
+    REQUIRE(pareto_nbd::IsPendingRefitConflict(db, src, named));
+    // Otherwise (e.g. a localised or reworded message) the database is asked directly.
+    REQUIRE_FALSE(pareto_nbd::IsPendingRefitConflict(db, src, other));
+    db->execSqlSync(
+        "INSERT INTO jobs (business_id, status, upload_path, fit_mode, source_job_id) "
+        "VALUES ($1::uuid, 'queued', 'uploads/x.csv', 'mcmc', $2::uuid)",
+        pareto_nbd::kDefaultBusinessId, src);
+    REQUIRE(pareto_nbd::IsPendingRefitConflict(db, src, other));
+    db->execSqlSync("UPDATE jobs SET status = 'failed' WHERE source_job_id = $1::uuid", src);
 }

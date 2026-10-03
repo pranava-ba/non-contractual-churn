@@ -102,4 +102,60 @@ std::optional<std::string> DequeueJob(drogon::nosql::RedisClientPtr redis, int t
     return future.get();
 }
 
+namespace {
+
+// Runs one Redis command and hands its reply to `read` on the Redis loop thread; returns what
+// `read` produced, or nullopt on an error reply, a broken connection or a 5-second timeout.
+template <typename Read, typename... Args>
+std::optional<bool> QueryBool(const drogon::nosql::RedisClientPtr& redis, Read read,
+                              const char* format, Args... args) {
+    auto promise = std::make_shared<std::promise<std::optional<bool>>>();
+    auto future = promise->get_future();
+    redis->execCommandAsync(
+        [promise, read](const drogon::nosql::RedisResult& r) {
+            try {
+                promise->set_value(read(r));
+            } catch (...) {
+                promise->set_value(std::nullopt);
+            }
+        },
+        [promise](const drogon::nosql::RedisException&) { promise->set_value(std::nullopt); },
+        format, args...);
+    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        return std::nullopt;
+    }
+    return future.get();
+}
+
+}  // namespace
+
+std::optional<bool> IsInQueue(drogon::nosql::RedisClientPtr redis, const std::string& job_id,
+                              const std::string& queue_key) {
+    if (!redis) { return std::nullopt; }
+    // LPOS replies with the index (integer) or nil.
+    auto found = QueryBool(
+        redis,
+        [](const drogon::nosql::RedisResult& r) -> std::optional<bool> {
+            if (r.type() == drogon::nosql::RedisResultType::kNil) return false;
+            if (r.type() == drogon::nosql::RedisResultType::kInteger) return true;
+            return std::nullopt;
+        },
+        "LPOS %s %s", queue_key.c_str(), job_id.c_str());
+    if (found) { return found; }
+    // Fallback for a Redis without LPOS (before 6.0.6): scan the whole list.
+    return QueryBool(
+        redis,
+        [job_id](const drogon::nosql::RedisResult& r) -> std::optional<bool> {
+            if (r.type() != drogon::nosql::RedisResultType::kArray) return std::nullopt;
+            for (const auto& item : r.asArray()) {
+                if (item.type() == drogon::nosql::RedisResultType::kString &&
+                    item.asString() == job_id) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        "LRANGE %s 0 -1", queue_key.c_str());
+}
+
 }  // namespace pareto_nbd
