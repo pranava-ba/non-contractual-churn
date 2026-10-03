@@ -530,6 +530,18 @@ TEST_CASE("a busy slow-lane job does not block the fast lane", "[worker][lanes]"
     std::string slow_id = InsertJobWithMode(db, "uploads/lane-slow.csv", "mcmc");
     std::string fast_id = InsertJobWithMode(db, "uploads/lane-fast.csv", "fast");
 
+    // A separate client for the test's own enqueues: the loop threads block in BLPOP on
+    // redis_slow / redis_fast, and a Redis client must not be shared between threads.
+    auto redis_enq = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!redis_enq) { SKIP("Redis not reachable"); }
+    // Drain stale ids (other tests, aborted runs) so they can't eat into the timing budget.
+    auto drain_queues = [&] {
+        for (const std::string& q : {pareto_nbd::kTestJobQueueKey, pareto_nbd::kTestSlowJobQueueKey}) {
+            while (pareto_nbd::DequeueJob(redis_enq, 1, q)) {}
+        }
+    };
+    drain_queues();
+
     std::atomic<bool> stop{false};
     std::thread slow_loop([&] {
         pareto_nbd::RunWorkerLoop(redis_slow, db, storage, pareto_nbd::kTestSlowJobQueueKey, stop, 1);
@@ -538,11 +550,11 @@ TEST_CASE("a busy slow-lane job does not block the fast lane", "[worker][lanes]"
         pareto_nbd::RunWorkerLoop(redis_fast, db, storage, pareto_nbd::kTestJobQueueKey, stop, 1);
     });
 
-    auto enq = pareto_nbd::EnqueueJob(redis_slow, slow_id, pareto_nbd::kTestSlowJobQueueKey);
+    auto enq = pareto_nbd::EnqueueJob(redis_enq, slow_id, pareto_nbd::kTestSlowJobQueueKey);
     // Only enqueue the fast job once the slow lane is demonstrably busy with the MCMC job.
     bool slow_running = enq && WaitForStatus(db, slow_id, "running", std::chrono::seconds(20));
     bool enq_fast = slow_running &&
-                    pareto_nbd::EnqueueJob(redis_fast, fast_id, pareto_nbd::kTestJobQueueKey);
+                    pareto_nbd::EnqueueJob(redis_enq, fast_id, pareto_nbd::kTestJobQueueKey);
     // The 10 s sleep would force a serial worker to take >10 s here; 8 s is generous for the
     // fast job yet still fails a serial implementation.
     bool fast_done = enq_fast && WaitForStatus(db, fast_id, "done", std::chrono::seconds(8));
@@ -553,6 +565,7 @@ TEST_CASE("a busy slow-lane job does not block the fast lane", "[worker][lanes]"
     stop = true;
     slow_loop.join();
     fast_loop.join();
+    drain_queues();
     SetEnvW("PARETO_MCMC_CLI", std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/fake_mcmc_cli.py");
 
     REQUIRE(enq);
