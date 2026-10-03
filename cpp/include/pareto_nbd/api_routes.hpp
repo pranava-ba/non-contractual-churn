@@ -8,7 +8,9 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <ostream>
+#include <string_view>
 #include <string>
 
 #include "pareto_nbd/db.hpp"
@@ -31,6 +33,16 @@ inline constexpr size_t kDefaultMaxConcurrentUploads = 4;
 // A set but invalid value (junk, 0, negative) also falls back to the default, and a warning
 // naming the bad value is written to `warn` (stderr by default).
 size_t MaxConcurrentUploadsFromEnv(std::ostream& warn = std::cerr);
+
+// api_server's log level: PARETO_LOG_LEVEL (trace|debug|info|warn|error, any letter case),
+// default info. Any other value falls back to info and a warning naming it is written to `warn`.
+// ParseLogLevel is the parser behind it (nullopt for anything else).
+std::optional<trantor::Logger::LogLevel> ParseLogLevel(std::string_view name);
+trantor::Logger::LogLevel LogLevelFromEnv(std::ostream& warn = std::cerr);
+
+// True when an HTTP Connection header value lists the "close" token (comma-separated tokens,
+// any letter case, surrounding spaces ignored): "close", "Keep-Alive, Close", ...
+bool ConnectionHeaderRequestsClose(std::string_view header);
 
 // Test seam for GET /jobs/{id}/export.csv (never set in production). page_rows > 0 replaces
 // the 10,000-row keyset page size; fail_on_page > 0 makes the fetch of that 1-based page throw,

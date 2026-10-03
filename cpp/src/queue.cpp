@@ -1,5 +1,14 @@
 #include "pareto_nbd/queue.hpp"
 
+// inet_pton. queue.hpp's Drogon/trantor headers already include these (trantor/net/
+// InetAddress.h), so on Windows <ws2tcpip.h> is in the right place relative to <windows.h>.
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
+
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -116,8 +125,26 @@ RedisEndpoint ParseRedisUri(const std::string& redis_uri) {
     if (out.host.empty()) {
         throw std::invalid_argument("invalid Redis URI: the host is empty");
     }
+    // trantor::InetAddress does not resolve names: a host inet_pton cannot parse silently
+    // becomes 0.0.0.0 (possibly the LOCAL Redis), so anything but an IP literal is an error.
+    in6_addr addr_buf{};
+    if (inet_pton(out.ipv6 ? AF_INET6 : AF_INET, out.host.c_str(), &addr_buf) != 1) {
+        throw std::invalid_argument(
+            "invalid Redis URI: host '" + out.host + "' is not an " +
+            (out.ipv6 ? "IPv6" : "IPv4") +
+            " address (host names are not resolved; use an IP literal, IPv6 in brackets)");
+    }
     if (has_port) out.port = ParseRedisPort(port);
     return out;
+}
+
+std::string RedactRedisUri(const std::string& redis_uri) {
+    const auto at = redis_uri.rfind('@');
+    if (at == std::string::npos) return redis_uri;
+    constexpr std::string_view kScheme = "redis://";
+    const std::string_view uri = redis_uri;
+    const size_t start = uri.substr(0, kScheme.size()) == kScheme ? kScheme.size() : 0;
+    return redis_uri.substr(0, start) + "***" + redis_uri.substr(at);
 }
 
 drogon::nosql::RedisClientPtr ConnectRedis(const std::string& redis_uri, std::ostream& err) {

@@ -9,6 +9,30 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app hardening (Task 6b review fixes)
+- **Redis host must be an IP literal.** `ParseRedisUri` checks the host with `inet_pton` (IPv6 when
+  bracketed, else IPv4) and rejects anything else, e.g. `redis://localhost`, `redis://cache.internal:6379`
+  or `redis://10.0.0.5/0` (whose host used to parse as `10.0.0.5/0`). trantor does not resolve names and
+  silently turned such a host into `0.0.0.0`, i.e. possibly the local Redis. The error names the host, never
+  the password.
+- **Redacted Redis URIs in logs.** `RedactRedisUri` replaces the credentials with `***`; the worker's
+  "Redis unreachable at ..." line uses it (the only place a URI was logged).
+- **Every export closes its connection**, also over HTTP/1.0: an HTTP/1.0 keep-alive client used to get a
+  length-less body that only ended at the idle timeout.
+- **`Connection` header tokens.** A request whose `Connection` header lists `close` among other tokens
+  (`keep-alive, close`, any case) is treated as asking for close.
+- **Keep-alive trade-off.** Because an HTTP/1.1 export says `connection: keep-alive` but the server closes
+  afterwards, a pooling client (undici) can occasionally reuse the socket before it sees the close; that one
+  follow-up request then fails. The proxy does not retry it (a retry would have to buffer or replay the
+  request and could not tell this case from a real API failure reliably), so this is a documented
+  trade-off.
+- **`PARETO_LOG_LEVEL`** (`trace|debug|info|warn|error`, any case; default `info`) sets `api_server`'s log
+  level; an invalid value warns on stderr and uses `info`.
+- **Known build issue (not hidden):** the first ONNX Runtime environment creation prints about 611
+  `Schema error: Trying to register schema ... already registered` lines on stderr, because the vcpkg
+  `onnx` and `onnxruntime` packages both register the ONNX operator schemas. Harmless, tracked as a
+  follow-up (link onnxruntime without the duplicate onnx registration).
+
 ### 2026-10-03 — C++ SaaS app hardening (Task 6b): export failure contract, strict Redis URI, proxy origin check, notes
 - **Export failures are visible as failed downloads.** `GET /jobs/{id}/export.csv` used to end an export
   whose database read failed after the first page with an in-band `#ERROR: export interrupted` line inside

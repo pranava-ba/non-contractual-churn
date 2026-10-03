@@ -62,8 +62,8 @@ TEST_CASE("RedisUriFromEnv defaults to the dev URI and follows PARETO_REDIS_URI"
         REQUIRE(pareto_nbd::RedisUriFromEnv() == pareto_nbd::kTestRedisUri);
     }
     {
-        pareto_nbd::test::ScopedEnv env("PARETO_REDIS_URI", "redis://cache.internal:6380");
-        REQUIRE(pareto_nbd::RedisUriFromEnv() == "redis://cache.internal:6380");
+        pareto_nbd::test::ScopedEnv env("PARETO_REDIS_URI", "redis://10.20.30.40:6380");
+        REQUIRE(pareto_nbd::RedisUriFromEnv() == "redis://10.20.30.40:6380");
     }
 }
 
@@ -158,6 +158,41 @@ TEST_CASE("ParseRedisUri rejects empty hosts and foreign schemes with a clear me
     } catch (const std::invalid_argument& e) {
         REQUIRE(std::string(e.what()).find("topsecret") == std::string::npos);
     }
+}
+
+// 6b review fix: trantor::InetAddress silently turns a host it cannot parse into 0.0.0.0 --
+// possibly the LOCAL Redis -- so a host that is not an IP literal must be rejected up front.
+TEST_CASE("ParseRedisUri accepts only IP-literal hosts", "[queue][6b]") {
+    REQUIRE(pareto_nbd::ParseRedisUri("redis://127.0.0.1:6379").host == "127.0.0.1");
+    REQUIRE(pareto_nbd::ParseRedisUri("redis://[::1]:6379").host == "::1");
+    REQUIRE(pareto_nbd::ParseRedisUri("redis://[fd00::5]").host == "fd00::5");
+    for (const char* bad : {"redis://10.0.0.5/0", "redis://localhost", "redis://cache.internal:6379",
+                            "redis://300.1.1.1", "redis://10.0.0", "redis://[10.0.0.5]:6379",
+                            "redis://[not-ipv6]"}) {
+        INFO(bad);
+        REQUIRE_THROWS_AS(pareto_nbd::ParseRedisUri(bad), std::invalid_argument);
+    }
+    try {
+        pareto_nbd::ParseRedisUri("redis://:topsecret@cache.internal:6379");
+        FAIL("no exception");
+    } catch (const std::invalid_argument& e) {
+        const std::string msg = e.what();
+        INFO(msg);
+        REQUIRE(msg.find("cache.internal") != std::string::npos);
+        REQUIRE(msg.find("IP") != std::string::npos);
+        REQUIRE(msg.find("topsecret") == std::string::npos);
+    }
+}
+
+TEST_CASE("RedactRedisUri hides the credentials of a Redis URI", "[queue][6b]") {
+    using pareto_nbd::RedactRedisUri;
+    REQUIRE(RedactRedisUri("redis://:s3cret@10.0.0.5:6380") == "redis://***@10.0.0.5:6380");
+    REQUIRE(RedactRedisUri("redis://default:pw@10.0.0.5") == "redis://***@10.0.0.5");
+    REQUIRE(RedactRedisUri("pw@10.0.0.5") == "***@10.0.0.5");
+    // An unencoded '@' in the password: everything up to the LAST '@' is hidden.
+    REQUIRE(RedactRedisUri("redis://:a@b@10.0.0.5") == "redis://***@10.0.0.5");
+    REQUIRE(RedactRedisUri("redis://127.0.0.1:6379") == "redis://127.0.0.1:6379");
+    REQUIRE(RedactRedisUri("") == "");
 }
 
 TEST_CASE("ConnectRedis returns nullptr for an invalid URI instead of throwing", "[queue][6b]") {

@@ -512,6 +512,13 @@ TEST_CASE("GET /jobs/{id}/export.csv pages through every row and ends cleanly wh
     REQUIRE(closing.head.find("transfer-encoding: chunked") != std::string::npos);
     REQUIRE(closing.head.find("connection: close") != std::string::npos);
     REQUIRE(closing.closed_by_server);
+    // "close" as one token of a list counts too.
+    const RawExchange listed = RawGet("/jobs/" + job_id + "/export.csv", "HTTP/1.1",
+                                      "Connection: keep-alive, Close\r\n");
+    REQUIRE(listed.head.find("connection: close") != std::string::npos);
+    REQUIRE(listed.head.find("connection: keep-alive") == std::string::npos);
+    REQUIRE(listed.closed_by_server);
+    REQUIRE(Dechunk(listed.body).payload == expected);
     const Dechunked closing_wire = Dechunk(closing.body);
     REQUIRE(closing_wire.complete);
     REQUIRE(closing_wire.payload == expected);
@@ -548,6 +555,18 @@ TEST_CASE("GET /jobs/{id}/export.csv over HTTP/1.0 is unframed and ends with an 
         std::string expected = kHeader;
         for (int i = 1; i <= 5; ++i) expected += RowFor(prefix, i);
         REQUIRE(raw.body == expected);
+    }
+    {
+        // An HTTP/1.0 keep-alive request: the unframed body has no length, so only the server
+        // closing the connection can end it (it used to stay open until the idle timeout).
+        ScopedExportHooks hooks({2, 0});
+        const RawExchange raw = RawGet(path, "HTTP/1.0", "Connection: Keep-Alive\r\n");
+        INFO("raw response head:\n" << raw.head);
+        REQUIRE(raw.head.rfind("http/1.0 200", 0) == 0);
+        REQUIRE_FALSE(raw.timed_out);
+        REQUIRE(raw.closed_by_server);
+        REQUIRE(raw.body.rfind(kHeader, 0) == 0);
+        REQUIRE(raw.body.size() == kHeader.size() + 5 * RowFor(prefix, 1).size());
     }
     {
         FailureLog log;

@@ -812,7 +812,7 @@ std::vector<std::thread> StartLanes(const LaneCounts& counts, drogon::orm::DbCli
     for (int i = 0; i < total; ++i) {
         auto redis = ConnectRedis(redis_uri);
         if (!redis) {
-            LogLine("worker: Redis unreachable at " + redis_uri);
+            LogLine("worker: Redis unreachable at " + RedactRedisUri(redis_uri));
             return {};
         }
         clients.push_back(redis);

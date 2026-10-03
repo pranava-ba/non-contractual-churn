@@ -69,6 +69,54 @@ size_t MaxConcurrentUploadsFromEnv(std::ostream& warn) {
 }
 
 namespace {
+bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+std::optional<trantor::Logger::LogLevel> ParseLogLevel(std::string_view name) {
+    if (EqualsIgnoreCase(name, "trace")) return trantor::Logger::kTrace;
+    if (EqualsIgnoreCase(name, "debug")) return trantor::Logger::kDebug;
+    if (EqualsIgnoreCase(name, "info")) return trantor::Logger::kInfo;
+    if (EqualsIgnoreCase(name, "warn")) return trantor::Logger::kWarn;
+    if (EqualsIgnoreCase(name, "error")) return trantor::Logger::kError;
+    return std::nullopt;
+}
+
+trantor::Logger::LogLevel LogLevelFromEnv(std::ostream& warn) {
+    const char* env = std::getenv("PARETO_LOG_LEVEL");
+    if (env == nullptr || *env == '\0') return trantor::Logger::kInfo;
+    if (const auto level = ParseLogLevel(env)) return *level;
+    warn << "api_server: warning: PARETO_LOG_LEVEL='" << env
+         << "' is not one of trace|debug|info|warn|error; using info\n";
+    return trantor::Logger::kInfo;
+}
+
+bool ConnectionHeaderRequestsClose(std::string_view header) {
+    while (!header.empty()) {
+        const size_t comma = header.find(',');
+        std::string_view token = header.substr(0, comma);
+        while (!token.empty() && std::isspace(static_cast<unsigned char>(token.front()))) {
+            token.remove_prefix(1);
+        }
+        while (!token.empty() && std::isspace(static_cast<unsigned char>(token.back()))) {
+            token.remove_suffix(1);
+        }
+        if (EqualsIgnoreCase(token, "close")) return true;
+        if (comma == std::string_view::npos) break;
+        header.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
+namespace {
 std::mutex g_export_hooks_mutex;
 ExportTestHooks g_export_hooks;  // guarded by g_export_hooks_mutex
 
@@ -406,9 +454,10 @@ private:
     bool finished_ = false;
 };
 
-// Marks an export response whose body CsvExportStream frames itself; the pre-sending advice
-// registered with the export route removes it again before the response is sent.
-constexpr const char* kSelfFramedExportHeader = "x-pareto-self-framed-export";
+// Marks every export response: its connection must be closed after the body (which also makes
+// Drogon send an HTTP/1.1 body exactly as CsvExportStream frames it). The pre-sending advice
+// registered with the export route acts on it and removes it before the response is sent.
+constexpr const char* kCloseAfterExportHeader = "x-pareto-close-after-export";
 
 }  // namespace
 
@@ -959,16 +1008,18 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // that terminating chunk be written to the still-open socket. So for HTTP/1.1 the export
     // frames its own chunks (CsvExportStream::Read) and the response is marked close-connection,
     // which makes Drogon pass the bytes through unwrapped and shut the connection down when the
-    // stream ends (see the handler for why the response header still says keep-alive). A failure then ends the stream without the
-    // terminating chunk: a truncated chunked body, which clients report as an error. Drogon
-    // resets the response's close flag from the request's keep-alive state after this handler
-    // returns, so a pre-sending advice (registered below) sets it again for responses carrying
-    // kSelfFramedExportHeader. HTTP/1.0 responses are never chunked; there a failure still ends
-    // the body with an "#ERROR" line.
+    // stream ends (see the handler for why the response header still says keep-alive). A
+    // failure then ends the stream without the terminating chunk: a truncated chunked body,
+    // which clients report as an error. HTTP/1.0 responses are never chunked; there a failure
+    // still ends the body with an "#ERROR" line, and closing the connection is what ends the
+    // (length-less) body at all, also for an HTTP/1.0 keep-alive client. Drogon resets the
+    // response's close flag from the request's keep-alive state after this handler returns, so
+    // a pre-sending advice (registered below) sets it again for every response carrying
+    // kCloseAfterExportHeader, i.e. every export.
     drogon::app().registerPreSendingAdvice(
         [](const drogon::HttpRequestPtr&, const drogon::HttpResponsePtr& resp) {
-            if (!resp->getHeader(kSelfFramedExportHeader).empty()) {
-                resp->removeHeader(kSelfFramedExportHeader);
+            if (!resp->getHeader(kCloseAfterExportHeader).empty()) {
+                resp->removeHeader(kCloseAfterExportHeader);
                 resp->setCloseConnection(true);
             }
         });
@@ -1008,19 +1059,19 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             // Drogon adds "transfer-encoding: chunked" itself (no content-length is known);
             // with the connection closing it sends the chunks Read() frames unchanged.
             resp->setCloseConnection(true);
-            if (framed) {
-                resp->addHeader(kSelfFramedExportHeader, "1");
-                // The connection is closed after the export all the same, but the response must
-                // not SAY "connection: close" unless the client asked for that: Node's fetch
-                // (undici, used by the SvelteKit proxy) then treats the server's close as the end
-                // of the body and accepts a cut-short chunked export as complete. Without that
-                // header it reports the missing terminating chunk as an error (verified against
-                // undici in Node 24; curl reports both cases as error 18). A server may close a
-                // persistent connection after any complete response, so this is still valid HTTP.
-                std::string connection = req->getHeader("connection");
-                std::transform(connection.begin(), connection.end(), connection.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (connection != "close") resp->addHeader("connection", "keep-alive");
+            resp->addHeader(kCloseAfterExportHeader, "1");
+            // The connection is closed after the export all the same, but an HTTP/1.1 response
+            // must not SAY "connection: close" unless the client asked for that: Node's fetch
+            // (undici, used by the SvelteKit proxy) then treats the server's close as the end of
+            // the body and accepts a cut-short chunked export as complete. Without that header it
+            // reports the missing terminating chunk as an error (verified against undici in Node
+            // 24; curl reports both cases as error 18). A server may close a persistent
+            // connection after any complete response, so this is still valid HTTP. Trade-off: a
+            // pooling client (undici) may try to reuse that socket for its next request before it
+            // has seen the close; such a request fails on the dead socket (undici retries only
+            // some idempotent cases), so an occasional follow-up request can error spuriously.
+            if (framed && !ConnectionHeaderRequestsClose(req->getHeader("connection"))) {
+                resp->addHeader("connection", "keep-alive");
             }
             callback(resp);
         },

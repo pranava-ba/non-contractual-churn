@@ -34,7 +34,10 @@ own origin instead.
 - `PARETO_DB_CONN`, `PARETO_REDIS_URI` (both binaries): the Redis URI is
   `redis://[[user]:password@]host[:port]` with an IP host (IPv6 in brackets, `redis://[::1]:6379`),
   a port in 1-65535 and a percent-encoded password (`@` as `%40`, `:` as `%3A`, `%` as `%25`).
-  An invalid URI is reported on stderr and the binary exits 1.
+  An invalid URI (including a host name such as `localhost` instead of an IP) is reported on
+  stderr and the binary exits 1; logged URIs never show the password.
+- `PARETO_LOG_LEVEL` (`api_server`, default `info`): `trace`, `debug`, `info`, `warn` or `error`
+  in any letter case. Any other value is reported on stderr and `info` is used.
 
 ### CSV export (`GET /jobs/{id}/export.csv`)
 
@@ -43,7 +46,9 @@ own origin instead.
   its terminating chunk and the connection is closed, so curl, browsers and `fetch()` report a
   failed download rather than a complete file. (HTTP/1.0 clients, which get an unframed body, see
   a last line `#ERROR: export interrupted, please download again` instead.) The export response
-  always closes its connection.
+  always closes its connection, although an HTTP/1.1 response says `connection: keep-alive`
+  (Node's fetch would otherwise accept a cut-short body); a pooling client may occasionally try
+  to reuse that socket before noticing the close, and that one follow-up request then fails.
 - **Cost.** Rows are read in keyset pages of 10,000, and each page is a fresh query that re-scans
   the job's results (the sort key lives in `customers`, so no index serves the page order); the
   total work therefore grows with (rows x pages). That is fine up to hundreds of thousands of

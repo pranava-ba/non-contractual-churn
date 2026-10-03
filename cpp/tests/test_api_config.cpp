@@ -85,6 +85,51 @@ TEST_CASE("the upload concurrency cap defaults to 4 and follows the environment"
     }
 }
 
+TEST_CASE("PARETO_LOG_LEVEL selects api_server's log level, default info", "[api][config][6b]") {
+    using L = trantor::Logger;
+    REQUIRE(pareto_nbd::ParseLogLevel("trace") == L::kTrace);
+    REQUIRE(pareto_nbd::ParseLogLevel("DEBUG") == L::kDebug);
+    REQUIRE(pareto_nbd::ParseLogLevel("Info") == L::kInfo);
+    REQUIRE(pareto_nbd::ParseLogLevel("warn") == L::kWarn);
+    REQUIRE(pareto_nbd::ParseLogLevel("error") == L::kError);
+    for (const char* bad : {"", "verbose", "fatal", "info ", "warning"}) {
+        INFO(bad);
+        REQUIRE_FALSE(pareto_nbd::ParseLogLevel(bad).has_value());
+    }
+    {
+        ScopedEnv lvl("PARETO_LOG_LEVEL", std::nullopt);
+        std::ostringstream warn;
+        REQUIRE(pareto_nbd::LogLevelFromEnv(warn) == L::kInfo);
+        REQUIRE(warn.str().empty());
+    }
+    {
+        ScopedEnv lvl("PARETO_LOG_LEVEL", "WARN");
+        std::ostringstream warn;
+        REQUIRE(pareto_nbd::LogLevelFromEnv(warn) == L::kWarn);
+        REQUIRE(warn.str().empty());
+    }
+    {
+        ScopedEnv lvl("PARETO_LOG_LEVEL", "loud");
+        std::ostringstream warn;
+        REQUIRE(pareto_nbd::LogLevelFromEnv(warn) == L::kInfo);
+        REQUIRE(warn.str().find("PARETO_LOG_LEVEL") != std::string::npos);
+        REQUIRE(warn.str().find("'loud'") != std::string::npos);
+    }
+}
+
+TEST_CASE("ConnectionHeaderRequestsClose matches the close token in a token list",
+          "[api][config][6b]") {
+    using pareto_nbd::ConnectionHeaderRequestsClose;
+    REQUIRE(ConnectionHeaderRequestsClose("close"));
+    REQUIRE(ConnectionHeaderRequestsClose("Close"));
+    REQUIRE(ConnectionHeaderRequestsClose("keep-alive, close"));
+    REQUIRE(ConnectionHeaderRequestsClose(" CLOSE ,TE"));
+    REQUIRE_FALSE(ConnectionHeaderRequestsClose(""));
+    REQUIRE_FALSE(ConnectionHeaderRequestsClose("keep-alive"));
+    REQUIRE_FALSE(ConnectionHeaderRequestsClose("closed"));
+    REQUIRE_FALSE(ConnectionHeaderRequestsClose("x-close, upgrade"));
+}
+
 TEST_CASE("ConcurrencyGuard acquires up to the limit and releases on destruction",
           "[api][config][m3]") {
     pareto_nbd::ConcurrencyLimiter limiter(2);

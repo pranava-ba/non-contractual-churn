@@ -19,8 +19,9 @@ inline const std::string kTestRedisUri = "redis://127.0.0.1:6379";
 std::string RedisUriFromEnv();
 
 // "redis://[[user]:password@]host[:port]" (scheme optional, port default 6379) split into the
-// parts RedisClient::newRedisClient takes. host must be an IP address (trantor::InetAddress
-// does not resolve names); an IPv6 address must be bracketed ("redis://[::1]:6379"). The
+// parts RedisClient::newRedisClient takes. host must be an IP literal, checked with inet_pton
+// (trantor::InetAddress does not resolve names and would silently turn one into 0.0.0.0, i.e.
+// possibly the local Redis); an IPv6 address must be bracketed ("redis://[::1]:6379"). The
 // password is percent-decoded (write '@' as %40, ':' as %3A, '%' as %25); a user name is
 // accepted and ignored. The port must be a plain integer in 1..65535 with nothing after it (no
 // "/db" path). Anything else -- another scheme, an empty host, a malformed port or percent
@@ -33,6 +34,11 @@ struct RedisEndpoint {
     bool ipv6 = false;  // host was a bracketed IPv6 literal
 };
 RedisEndpoint ParseRedisUri(const std::string& redis_uri);
+
+// redis_uri with everything before the host's '@' (user name and password) replaced by "***",
+// for logging: "redis://:pw@10.0.0.5:6379" -> "redis://***@10.0.0.5:6379". A URI without
+// credentials is returned unchanged.
+std::string RedactRedisUri(const std::string& redis_uri);
 
 // The production job queue: POST /uploads pushes here and the real `worker` binary consumes
 // from here. Every production caller uses this key via EnqueueJob/DequeueJob's defaults.
