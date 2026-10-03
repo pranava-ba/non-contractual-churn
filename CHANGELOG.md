@@ -22,20 +22,26 @@ All notable changes to this project are documented here. The format is based on
   levels, and applies the warp to the final forecast so the 90% band is calibrated on the user's own
   history.
 - **Fallbacks.** `auto` uses `conformal` when the history allows and otherwise falls back to
-  `parametric` with an `interval_note` (e.g. history not longer than 26 weeks, fewer than
-  `kMinCalibrationCustomers = 100`); explicit `conformal` falls back the same way; above
+  `parametric` with an `interval_note` (e.g. history not longer than 26 weeks, or too few
+  customers with pre-backtest history; the `kMinCalibrationCustomers = 100` threshold is taken from
+  the constants and was not exercised live); explicit `conformal` falls back the same way; above
   `kIntervalMaxCustomers = 100000` no interval is fitted.
 - **Limits.** Spend uncertainty is excluded (expected spend is a point value); the backtest always
   uses the fast estimator, so with `fit_mode=mcmc` the warp is approximate for the MCMC-fitted
   forecasts; the backtest PITs could later feed the deferred PIT diagnostic.
-- **Measured** (live stack, `fit_mode=fast`). The 3-customer `models/ingest_sample.csv` smoke upload
-  under `auto` produced `parametric` with note "Calibrated range unavailable: the upload does not
-  contain more than 26 weeks of history. Showing an uncalibrated model-based range instead." (1.0 s).
-  On the 1,525-customer grocery log (`data/groceryElog.csv` plus a synthetic `amount` column), `auto`
-  produced `conformal`, no note, in 9.1 s wall-clock end to end (upload to done; `conformal` and
-  `parametric` jobs took the same 9.1 s), so `kIntervalDraws = 500` stays. Suite: C++ 109 test cases /
-  9564 assertions, frontend 76 tests; `smoke.mjs` gained a parametric-interval leg and a bogus
-  `interval_mode` 400 leg.
+- **Measured** (live stack; ad-hoc runs outside `smoke.mjs`, wall-clock upload to done).
+  `smoke.mjs` uploads the 3-customer `models/ingest_sample.csv`, so it only ever exercises the
+  parametric fallback (the 26-week rule: `auto` gave `parametric` with "Calibrated range unavailable:
+  the upload does not contain more than 26 weeks of history...") and never `conformal`. Conformal was
+  checked ad hoc on the 1,525-customer `data/groceryElog.csv` plus a synthetic `amount` column, with
+  `fit_mode=fast` (`fit_method=amortized` on every run), two passes: `none` 10.2 / 9.3 s,
+  `parametric` 8.5 / 9.2 s, `conformal` 9.4 / 10.4 s (`interval_method` as requested, no note). So the
+  interval stage adds roughly 0-1 s over `none`, within run-to-run noise, and `kIntervalDraws = 500`
+  stays; the ~9 s is the fast fit/job pipeline itself at this size (a 50-customer job takes 0.5 s). The
+  default `fit_mode=auto` picks MCMC here (`fit_method=mcmc`, 15.9 s with `interval_mode=none`).
+  A 50-customer ad-hoc upload (`conformal`) hit the too-few-customers fallback: giving `parametric` with "too few customers (50) had history before the
+  26-week backtest window", 0.5 s. Suite: C++ 109 test cases / 9564 assertions, frontend 76 tests;
+  `smoke.mjs` gained a parametric-interval leg and a bogus `interval_mode` 400 leg.
 
 ### 2026-10-02 — C++ SaaS app: spec phase 6, high-precision MCMC path
 - **Optional MCMC fit via a Python subprocess** (branch `worktree-amortized-onnx-cpp-inference`).
