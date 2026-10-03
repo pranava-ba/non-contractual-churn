@@ -50,7 +50,8 @@ public:
 
         // kTestJobQueueKey, NOT the production kJobQueueKey: POST /uploads in this test
         // binary must never feed (or be drained by) a real `worker` process sharing Redis.
-        pareto_nbd::RegisterApiRoutes(storage, db, redis, pareto_nbd::kTestJobQueueKey);
+        pareto_nbd::RegisterApiRoutes(storage, db, redis, pareto_nbd::kTestJobQueueKey,
+                                       pareto_nbd::kTestSlowJobQueueKey);
         // Mirror api_main.cpp's production server settings (see its comments for the
         // reasoning) so endpoint tests exercise the same body-size limit and multi-threaded
         // event loop the real binary runs with.

@@ -6,6 +6,7 @@
 #include <string>
 
 #include "pareto_nbd/db.hpp"
+#include "pareto_nbd/fit_policy.hpp"
 #include "pareto_nbd/queue.hpp"
 #include "test_server_fixture.hpp"
 
@@ -191,6 +192,44 @@ TEST_CASE("POST /uploads stores the requested fit_mode and defaults to auto", "[
     // Drain the two ids this test pushed, so they don't leak to tests that dequeue next.
     REQUIRE(pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey).has_value());
     REQUIRE(pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey).has_value());
+}
+
+TEST_CASE("POST /uploads routes fast jobs to the fast queue and MCMC jobs to the slow queue",
+          "[api][uploads][lanes]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    const std::string tiny =
+        "customer_id,transaction_date,amount\n"
+        "A,2024-01-01,10.0\n"
+        "A,2024-01-08,5.0\n";
+    std::string cohort = "customer_id,transaction_date,amount\n";
+    for (size_t i = 0; i < pareto_nbd::kAutoMcmcMinCustomers; ++i) {
+        cohort += "c" + std::to_string(i) + ",2024-01-01,10.0\n";
+        cohort += "c" + std::to_string(i) + ",2024-01-08,5.0\n";
+    }
+
+    SECTION("fast mode lands on the fast queue only") {
+        auto resp = PostUpload(tiny, "?fit_mode=fast");
+        REQUIRE(resp->getStatusCode() == drogon::k200OK);
+        std::string job_id = nlohmann::json::parse(resp->getBody())["job_id"].get<std::string>();
+        auto fast = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey);
+        REQUIRE(fast.has_value());
+        REQUIRE(*fast == job_id);
+        REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestSlowJobQueueKey).has_value());
+    }
+
+    SECTION("mcmc mode on a real cohort lands on the slow queue only") {
+        auto resp = PostUpload(cohort, "?fit_mode=mcmc");
+        REQUIRE(resp->getStatusCode() == drogon::k200OK);
+        std::string job_id = nlohmann::json::parse(resp->getBody())["job_id"].get<std::string>();
+        auto slow = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestSlowJobQueueKey);
+        REQUIRE(slow.has_value());
+        REQUIRE(*slow == job_id);
+        REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestJobQueueKey).has_value());
+    }
 }
 
 TEST_CASE("POST /uploads rejects an unknown fit_mode", "[api][uploads]") {

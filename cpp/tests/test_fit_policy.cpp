@@ -32,3 +32,12 @@ TEST_CASE("explicit mcmc above the hard cap falls back with an explanatory note"
     REQUIRE(d.method == FitMethod::Amortized);
     REQUIRE(d.note.find("20000") != std::string::npos);
 }
+
+TEST_CASE("IsSlowLane is true exactly when the fit will be MCMC", "[fit_policy]") {
+    REQUIRE_FALSE(IsSlowLane(FitMode::Fast, 100));
+    REQUIRE_FALSE(IsSlowLane(FitMode::Auto, 10));
+    REQUIRE(IsSlowLane(FitMode::Auto, 100));
+    REQUIRE_FALSE(IsSlowLane(FitMode::Auto, kAutoMcmcMaxCustomers + 1));
+    REQUIRE(IsSlowLane(FitMode::Mcmc, 100));
+    REQUIRE_FALSE(IsSlowLane(FitMode::Mcmc, kMcmcMaxCustomers + 1));
+}

@@ -20,10 +20,13 @@ drogon::HttpResponsePtr JsonResponse(const nlohmann::json& body, drogon::HttpSta
 // the same drogon::app() instance. queue_key is the Redis list POST /uploads pushes job ids
 // onto: production (api_main.cpp) uses the default kJobQueueKey -- the key the real `worker`
 // consumes -- while the test fixture passes kTestJobQueueKey so test runs never interfere
-// with a live worker process.
+// with a live worker process. slow_queue_key is the slow lane: jobs whose fit will be MCMC
+// (IsSlowLane) and every refit go there instead, defaulting to kSlowJobQueueKey (the test
+// fixture passes kTestSlowJobQueueKey).
 void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                         drogon::orm::DbClientPtr db,
                         drogon::nosql::RedisClientPtr redis,
-                        const std::string& queue_key = kJobQueueKey);
+                        const std::string& queue_key = kJobQueueKey,
+                        const std::string& slow_queue_key = kSlowJobQueueKey);
 
 }  // namespace pareto_nbd

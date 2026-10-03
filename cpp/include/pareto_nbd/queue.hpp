@@ -19,6 +19,15 @@ inline const std::string kJobQueueKey = "pareto_nbd:jobs:queue";
 // that worker steal a test's job (or a test steal a real job) -- both share one Redis.
 inline const std::string kTestJobQueueKey = "pareto_nbd:jobs:test_queue";
 
+// The production slow lane: every job whose fit will be MCMC (explicit/auto high-precision fits
+// and all refits) is pushed here, so a long MCMC run (up to PARETO_MCMC_TIMEOUT_S) never blocks
+// quick jobs waiting on kJobQueueKey. The real `worker` runs separate loops per lane.
+inline const std::string kSlowJobQueueKey = "pareto_nbd:jobs:slow_queue";
+
+// The slow-lane counterpart of kTestJobQueueKey, isolated for the same reason: a live `worker`
+// consuming kSlowJobQueueKey must never steal a test's job (or vice versa).
+inline const std::string kTestSlowJobQueueKey = "pareto_nbd:jobs:test_slow_queue";
+
 // Connects synchronously (a short-timeout PING) so callers can detect "Redis isn't running"
 // up front and SKIP their test, rather than hanging on Drogon's async retry loop. Returns
 // nullptr on failure instead of throwing -- this is a reachability probe, not a runtime

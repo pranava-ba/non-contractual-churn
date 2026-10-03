@@ -26,4 +26,8 @@ struct FitDecision {
 
 FitDecision ChooseFitMethod(FitMode mode, size_t n_customers);
 
+// True exactly when ChooseFitMethod(mode, n_customers) picks MCMC, i.e. the job belongs on the
+// slow lane (kSlowJobQueueKey) so it cannot block fast jobs.
+bool IsSlowLane(FitMode mode, size_t n_customers);
+
 }  // namespace pareto_nbd

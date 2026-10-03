@@ -46,9 +46,10 @@ TEST_CASE("POST /jobs/{id}/refit queues an mcmc job linked to the source", "[api
     REQUIRE(row[0]["src"].as<std::string>() == src);
     REQUIRE(row[0]["upload_path"].as<std::string>() == "uploads/x.csv");
 
-    // The new job was pushed onto the test queue. Consume it so it can't leak to later tests.
+    // Refits are always MCMC, so the new job went onto the test slow queue. Consume it so it
+    // can't leak to later tests.
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
-    auto dequeued = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey);
+    auto dequeued = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestSlowJobQueueKey);
     REQUIRE(dequeued.has_value());
     REQUIRE(*dequeued == new_id);
 }
@@ -81,7 +82,7 @@ TEST_CASE("POST /jobs/{id}/refit refuses a duplicate while a refit is already pe
 
     auto n = db->execSqlSync("SELECT count(*) AS n FROM jobs WHERE source_job_id = $1::uuid", src);
     REQUIRE(n[0]["n"].as<int>() == 1);
-    REQUIRE(pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey).has_value());
+    REQUIRE(pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestSlowJobQueueKey).has_value());
 }
 
 TEST_CASE("POST /jobs/{id}/refit refuses a job that was already fitted with MCMC", "[api][refit]") {

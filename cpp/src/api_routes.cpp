@@ -149,7 +149,8 @@ nlohmann::json BuildHistogram(const drogon::orm::DbClientPtr& db, const std::str
 void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                         drogon::orm::DbClientPtr db,
                         drogon::nosql::RedisClientPtr redis,
-                        const std::string& queue_key) {
+                        const std::string& queue_key,
+                        const std::string& slow_queue_key) {
     drogon::app().registerHandler(
         "/healthz",
         [](const drogon::HttpRequestPtr&,
@@ -178,7 +179,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // synchronous in the request path matters more than saving one parse pass.
     drogon::app().registerHandler(
         "/uploads",
-        [storage, db, redis, queue_key](
+        [storage, db, redis, queue_key, slow_queue_key](
             const drogon::HttpRequestPtr& req,
             std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
             std::string body(req->getBody());
@@ -212,8 +213,11 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             std::string key = "uploads/" + drogon::utils::getUuid() + ".csv";
             storage->Put(key, body);
 
+            // The validation parse also tells us the cohort size, which is all the lane routing
+            // needs (the worker re-decides the method itself via ChooseFitMethod).
+            size_t n_customers = 0;
             try {
-                pareto_nbd::ingest_csv(storage->GetPath(key));
+                n_customers = pareto_nbd::ingest_csv(storage->GetPath(key)).x.size();
             } catch (const pareto_nbd::IngestError& e) {
                 callback(JsonResponse({{"error", std::string(e.what())}},
                                        drogon::k400BadRequest));
@@ -229,7 +233,9 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
 
             // If the push to Redis fails, no worker will ever see this job: see
             // EnqueueOrFailResponse (marks the row failed and answers 503 with the job id).
-            if (auto fail = EnqueueOrFailResponse(db, redis, queue_key, job_id)) {
+            const std::string& lane_key =
+                pareto_nbd::IsSlowLane(*mode, n_customers) ? slow_queue_key : queue_key;
+            if (auto fail = EnqueueOrFailResponse(db, redis, lane_key, job_id)) {
                 callback(fail);
                 return;
             }
@@ -285,7 +291,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // and a failed one failed for reasons a refit won't fix).
     drogon::app().registerHandler(
         "/jobs/{id}/refit",
-        [db, redis, queue_key](const drogon::HttpRequestPtr&,
+        [db, redis, slow_queue_key](const drogon::HttpRequestPtr&,
                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                const std::string& id) {
             if (!IsValidUuidFormat(id)) {
@@ -325,7 +331,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 pareto_nbd::kDefaultBusinessId, rows[0]["upload_path"].as<std::string>(),
                 rows[0]["interval_mode"].as<std::string>(), id);
             std::string new_id = ins[0]["id"].as<std::string>();
-            if (auto fail = EnqueueOrFailResponse(db, redis, queue_key, new_id)) {
+            if (auto fail = EnqueueOrFailResponse(db, redis, slow_queue_key, new_id)) {
                 callback(fail);
                 return;
             }

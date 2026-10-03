@@ -36,4 +36,8 @@ FitDecision ChooseFitMethod(FitMode mode, size_t n) {
     return {FitMethod::Amortized, ""};
 }
 
+bool IsSlowLane(FitMode mode, size_t n) {
+    return ChooseFitMethod(mode, n).method == FitMethod::Mcmc;
+}
+
 }  // namespace pareto_nbd
