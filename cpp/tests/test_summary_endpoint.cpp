@@ -4,9 +4,14 @@
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <string>
+#include <vector>
 
+#include "pareto_nbd/api_routes.hpp"
 #include "pareto_nbd/db.hpp"
+#include "pareto_nbd/interval.hpp"
+#include "pareto_nbd/worker.hpp"
 #include "job_cleanup.hpp"
 #include "test_server_fixture.hpp"
 
@@ -260,4 +265,79 @@ TEST_CASE("summary never reports a CLV interval for a job without CLV", "[api][s
     db->execSqlSync("UPDATE jobs SET has_clv = true WHERE id = $1::uuid", with_clv);
     AddRow(db, with_clv, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
     REQUIRE(nlohmann::json::parse(GetSummary(with_clv)->getBody())["has_clv_interval"] == true);
+}
+
+// ---- PIT calibration diagnostic ----
+
+TEST_CASE("PitSummaryResponse adds calibrated = ks <= ks_critical_5pct", "[api][summary][pit]") {
+    // Point mass at 0.5, n = 200: far from uniform.
+    pareto_nbd::PitSummary mass = pareto_nbd::SummarizePits(std::vector<double>(200, 0.5));
+    auto m = pareto_nbd::PitSummaryResponse(nlohmann::json::parse(pareto_nbd::PitSummaryJson(mass)));
+    REQUIRE(m["calibrated"] == false);
+    REQUIRE(m["n"] == 200);
+    REQUIRE(m["bins"][5] == 200);
+    REQUIRE(m["ks"].get<double>() == mass.ks);
+    REQUIRE(m["ks_critical_5pct"].get<double>() == 1.36 / std::sqrt(200.0));
+    REQUIRE(m.size() == 5);
+
+    std::vector<double> grid(400);
+    for (size_t i = 0; i < grid.size(); ++i) grid[i] = (static_cast<double>(i) + 0.5) / 400.0;
+    pareto_nbd::PitSummary flat = pareto_nbd::SummarizePits(grid);
+    REQUIRE(pareto_nbd::PitSummaryResponse(
+                nlohmann::json::parse(pareto_nbd::PitSummaryJson(flat)))["calibrated"] == true);
+
+    // Boundary: equality counts as calibrated.
+    nlohmann::json eq{{"bins", {0, 0, 0, 0, 0, 0, 0, 0, 0, 100}}, {"n", 100}, {"ks", 0.136},
+                      {"ks_critical_5pct", 0.136}};
+    REQUIRE(pareto_nbd::PitSummaryResponse(eq)["calibrated"] == true);
+}
+
+TEST_CASE("summary serves the stored PIT summary, or null when there is none",
+          "[api][summary][pit]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+
+    // A done job with a stored summary: the exact object, with calibrated derived from it.
+    std::string with_pit = MakeDoneJob(db, cleanup);
+    db->execSqlSync(
+        "UPDATE jobs SET pit_summary = $2::jsonb WHERE id = $1::uuid", with_pit,
+        std::string(R"({"bins":[30,25,20,20,20,20,20,20,15,10],"n":200,)"
+                    R"("ks":0.125,"ks_critical_5pct":0.09616652224137046})"));
+    AddRow(db, with_pit, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
+    auto b1 = nlohmann::json::parse(GetSummary(with_pit)->getBody());
+    const nlohmann::json expected{{"bins", {30, 25, 20, 20, 20, 20, 20, 20, 15, 10}},
+                                  {"n", 200},
+                                  {"ks", 0.125},
+                                  {"ks_critical_5pct", 0.09616652224137046},
+                                  {"calibrated", false}};
+    REQUIRE(b1["pit"] == expected);
+    // Additive: the existing fields are all still there.
+    REQUIRE(b1["has_clv_interval"] == true);
+    REQUIRE(b1["n_customers"] == 1);
+
+    // A calibrated one.
+    std::string ok_pit = MakeDoneJob(db, cleanup);
+    db->execSqlSync(
+        "UPDATE jobs SET pit_summary = $2::jsonb WHERE id = $1::uuid", ok_pit,
+        std::string(R"({"bins":[20,20,20,20,20,20,20,20,20,20],"n":200,)"
+                    R"("ks":0.01,"ks_critical_5pct":0.09616652224137046})"));
+    REQUIRE(nlohmann::json::parse(GetSummary(ok_pit)->getBody())["pit"]["calibrated"] == true);
+
+    // A done job without one (backtest did not run, or a legacy row): null, not zeros.
+    std::string without = MakeDoneJob(db, cleanup);
+    AddRow(db, without, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
+    auto b2 = nlohmann::json::parse(GetSummary(without)->getBody());
+    REQUIRE(b2.contains("pit"));
+    REQUIRE(b2["pit"].is_null());
+
+    // Not done: still a 404, whatever is stored.
+    auto rows = db->execSqlSync(
+        "INSERT INTO jobs (business_id, status, upload_path, pit_summary) "
+        "VALUES ($1::uuid, 'failed', 'x', '{\"bins\":[],\"n\":0,\"ks\":0,\"ks_critical_5pct\":0}') "
+        "RETURNING id",
+        pareto_nbd::kDefaultBusinessId);
+    REQUIRE(GetSummary(cleanup.Track(rows[0]["id"].as<std::string>()))->getStatusCode() ==
+            drogon::k404NotFound);
 }

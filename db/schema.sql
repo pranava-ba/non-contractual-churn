@@ -113,6 +113,13 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS requeued_at TIMESTAMPTZ;
 -- not done yet. The API treats a NULL on a done job as quality_counts.ok > 0.
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS has_clv BOOLEAN;
 
+-- pit_summary is the calibration diagnostic: a summary of the raw (pre-warp) randomized PITs
+-- from the conformal interval backtest, as {"bins":[10 counts],"n":..,"ks":..,
+-- "ks_critical_5pct":..}. Like has_clv it is written in the same transaction as the done flip.
+-- NULL when the backtest did not run (interval mode parametric or none, no CLV, short history,
+-- too few customers), for jobs not done, and for jobs finished before this column existed.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS pit_summary JSONB;
+
 -- Idempotent for databases where forecast_results already existed before this column was
 -- added (CREATE TABLE IF NOT EXISTS above is a no-op against an existing table, so new
 -- columns must also be added here). Values: ok (normal forecast), insufficient_history

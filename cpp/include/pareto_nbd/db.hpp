@@ -2,6 +2,7 @@
 #include <drogon/orm/DbClient.h>
 
 #include <chrono>
+#include <exception>
 #include <iostream>
 #include <ostream>
 #include <string>
@@ -35,7 +36,7 @@ drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size
 // The schema version this binary's db/schema.sql produces, recorded in the single-row table
 // schema_version once the file has been applied. BUMP IT WHENEVER db/schema.sql CHANGES
 // (test_db.cpp pins the file's content to this number and fails until both are updated).
-inline constexpr int kSchemaVersion = 1;
+inline constexpr int kSchemaVersion = 2;  // 2: jobs.pit_summary
 
 // The version recorded in schema_version, or 0 when that table or its row does not exist yet
 // (a database set up before versioning, or a brand-new one). Plain SELECTs only: takes no lock
@@ -74,6 +75,12 @@ void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path
 // message is matched: "lock timeout" (Postgres' "canceling statement due to lock timeout"; in a
 // non-English lc_messages locale the text differs and the error is then treated as permanent).
 bool IsLockTimeoutError(const std::exception& e);
+
+// api_server's message when ApplySchemaWithRetry gave up: "api_server: failed to apply schema
+// from '<path>': <e.what()>", plus a hint that a long-running transaction may be holding the
+// tables ONLY when `e` is a lock timeout (IsLockTimeoutError). Any other error (missing file,
+// SQL error) is reported as itself.
+std::string SchemaApplyFailureMessage(const std::string& schema_path, const std::exception& e);
 
 // ApplySchema with up to `attempts` tries, but ONLY for lock timeouts (IsLockTimeoutError): any
 // other error -- a missing schema file, an SQL error -- is rethrown at once, since retrying

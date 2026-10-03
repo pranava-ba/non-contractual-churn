@@ -28,12 +28,36 @@ std::optional<IntervalMode> ParseIntervalMode(const std::string& s);
 std::string ToString(IntervalMode m);
 std::string ToString(IntervalMethod m);
 
+// PIT calibration diagnostic. The conformal backtest's randomized PITs (raw, before any warp)
+// are Uniform(0,1) under a calibrated model: their summary is shown to the user.
+inline constexpr int kPitBins = 10;
+// Below this many PITs the UI shows no verdict (the backtest itself needs this many to run).
+inline constexpr int64_t kMinPitSamples = static_cast<int64_t>(kMinCalibrationCustomers);
+
+struct PitSummary {
+    // Counts in kPitBins equal-width bins on [0,1]: bin k is [k/10, (k+1)/10), except the last,
+    // which is [0.9, 1.0] (u == 1.0 counts there). sum(bins) == n.
+    std::vector<int64_t> bins;
+    int64_t n = 0;
+    // One-sample Kolmogorov-Smirnov statistic against Uniform(0,1):
+    // max_i max(i/n - u_(i), u_(i) - (i-1)/n) over the sorted PITs.
+    double ks = 0.0;
+    // Asymptotic 5% critical value of that statistic, 1.36 / sqrt(n).
+    double ks_critical_5pct = 0.0;
+};
+
+// Pure. Throws std::invalid_argument on empty input or any value that is NaN or outside [0,1].
+PitSummary SummarizePits(const std::vector<double>& pits);
+
 struct CountIntervals {
     IntervalMethod method = IntervalMethod::None;
     std::string note;  // non-empty when the result is not what was asked for
     // Per-customer bounds on the purchase COUNT over the horizon, parallel to the cohort.
     // 0.0 for customers whose closed-form forecast is unavailable. Empty when method == None.
     std::vector<double> lower, upper;
+    // Summary of the conformal backtest's raw calibration PITs. Set only when that backtest
+    // produced them (method == Conformal), nullopt otherwise. Never influences lower/upper.
+    std::optional<PitSummary> pit;
 };
 
 // Fits the population parameters for a cohort (the worker passes the amortized estimator).

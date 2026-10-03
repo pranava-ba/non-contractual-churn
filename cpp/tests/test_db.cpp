@@ -104,8 +104,8 @@ uint64_t SchemaFileHash() {
 TEST_CASE("db/schema.sql is pinned to kSchemaVersion", "[db][schema]") {
     // When this fails you changed db/schema.sql: bump kSchemaVersion in db.hpp (so existing
     // databases get the change applied) and then update both numbers below.
-    constexpr int kPinnedVersion = 1;
-    constexpr uint64_t kPinnedHash = 14824777654727010851ULL;
+    constexpr int kPinnedVersion = 2;
+    constexpr uint64_t kPinnedHash = 9325789698366223471ULL;
     INFO("schema.sql FNV-1a (CR-stripped): " << SchemaFileHash() << "ULL");
     REQUIRE(pareto_nbd::kSchemaVersion == kPinnedVersion);
     REQUIRE(SchemaFileHash() == kPinnedHash);
@@ -234,6 +234,29 @@ TEST_CASE("IsLockTimeoutError recognises only lock timeouts", "[db][schema]") {
         std::runtime_error("ERROR:  relation \"x\" does not exist")));
     REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(
         std::runtime_error("ApplySchema: cannot open schema file 'x'")));
+}
+
+TEST_CASE("SchemaApplyFailureMessage hints at a long transaction only for lock timeouts",
+          "[db][schema]") {
+    const std::string hint = "a long-running transaction may be holding the tables";
+    // What ApplySchemaWithRetry throws when every attempt timed out.
+    const std::string lock = pareto_nbd::SchemaApplyFailureMessage(
+        "db/schema.sql",
+        std::runtime_error("schema could not be applied after 6 attempt(s): ERROR:  canceling "
+                           "statement due to lock timeout"));
+    REQUIRE(lock.rfind("api_server: failed to apply schema from 'db/schema.sql': schema could "
+                       "not be applied after 6 attempt(s)", 0) == 0);
+    REQUIRE(lock.find(hint) != std::string::npos);
+
+    for (const char* other : {"ApplySchema: cannot open schema file 'db/schema.sql'",
+                              "ERROR:  relation \"x\" does not exist"}) {
+        INFO(other);
+        const std::string m =
+            pareto_nbd::SchemaApplyFailureMessage("db/schema.sql", std::runtime_error(other));
+        REQUIRE(m == std::string("api_server: failed to apply schema from 'db/schema.sql': ") +
+                         other);
+        REQUIRE(m.find(hint) == std::string::npos);
+    }
 }
 
 // The table is created unqualified by schema.sql, so it lives in the first schema of the

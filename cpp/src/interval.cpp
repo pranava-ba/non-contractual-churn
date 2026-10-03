@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <unordered_map>
 
 #include "pareto_nbd/conformal.hpp"
@@ -184,6 +185,40 @@ CountIntervals Quantiles(const ParetoNbdParams& params, const CustomerFeatures& 
 
 }  // namespace
 
+PitSummary SummarizePits(const std::vector<double>& pits) {
+    if (pits.empty()) throw std::invalid_argument("SummarizePits: no PITs");
+    for (double u : pits) {
+        // !(0 <= u <= 1) also rejects NaN.
+        if (!(u >= 0.0 && u <= 1.0)) {
+            throw std::invalid_argument("SummarizePits: PIT outside [0,1] or NaN");
+        }
+    }
+    PitSummary s;
+    s.n = static_cast<int64_t>(pits.size());
+    s.bins.assign(kPitBins, 0);
+    for (double u : pits) {
+        // Bin k is [k/kPitBins, (k+1)/kPitBins): floor(u * kPitBins), nudged so that the edges
+        // compared are exactly the doubles k/kPitBins (u * 10 can round across an edge), and
+        // u == 1.0 goes in the last bin.
+        int k = static_cast<int>(std::floor(u * kPitBins));
+        k = (std::min)((std::max)(k, 0), kPitBins - 1);
+        while (k > 0 && u < static_cast<double>(k) / kPitBins) --k;
+        while (k < kPitBins - 1 && u >= static_cast<double>(k + 1) / kPitBins) ++k;
+        ++s.bins[static_cast<size_t>(k)];
+    }
+    std::vector<double> sorted(pits);
+    std::sort(sorted.begin(), sorted.end());
+    const double n = static_cast<double>(sorted.size());
+    double d = 0.0;
+    for (size_t i = 1; i <= sorted.size(); ++i) {
+        d = (std::max)(d, static_cast<double>(i) / n - sorted[i - 1]);
+        d = (std::max)(d, sorted[i - 1] - static_cast<double>(i - 1) / n);
+    }
+    s.ks = d;
+    s.ks_critical_5pct = 1.36 / std::sqrt(n);
+    return s;
+}
+
 std::vector<double> AliveProbabilities(const ParetoNbdParams& params,
                                        const CustomerFeatures& cohort) {
     return AliveProbs(params, cohort);
@@ -216,8 +251,16 @@ CountIntervals ComputeCountIntervals(IntervalMode mode, const std::string& csv_p
                 auto pits = BacktestPits(csv_path, cohort, fit_params, horizon_weeks, seed,
                                          fallback_reason);
                 if (pits) {
-                    return Quantiles(params, cohort, horizon_weeks, seed, &*pits,
-                                     IntervalMethod::Conformal, *cohort_alive);
+                    CountIntervals r = Quantiles(params, cohort, horizon_weeks, seed, &*pits,
+                                                 IntervalMethod::Conformal, *cohort_alive);
+                    // The calibration diagnostic: the same raw (pre-warp) PITs, summarized. Read
+                    // only, after the band is built, and a failure here only drops the summary.
+                    try {
+                        r.pit = SummarizePits(*pits);
+                    } catch (const std::exception&) {
+                        r.pit.reset();
+                    }
+                    return r;
                 }
             } catch (const std::exception& e) {
                 fallback_reason = std::string("the calibration backtest failed (") + e.what() + ")";

@@ -71,6 +71,10 @@ bool MarkJobFailed(drogon::orm::DbClientPtr db, const std::string& job_id,
 // loads at most one, on first use, shared by its cohort fit and its interval backtest. Test hook.
 uint64_t AmortizedModelLoadCount();
 
+// The JSON stored in jobs.pit_summary: {"bins":[...],"n":..,"ks":..,"ks_critical_5pct":..}, or
+// "" for nullopt (stored as SQL NULL). Derived fields (the API's "calibrated") are not stored.
+std::string PitSummaryJson(const std::optional<PitSummary>& pit);
+
 // Claims the job atomically (only a 'queued' job is claimed, so a duplicate delivery, or a job
 // that was failed or finished meanwhile, is skipped untouched), loads its CSV, runs the full
 // estimation pipeline (ingest -> Pareto/NBD fit -> closed-form P(alive)/E[x*] -> Gamma-Gamma

@@ -469,6 +469,16 @@ constexpr const char* kCloseAfterExportHeader = "x-pareto-close-after-export";
 
 }  // namespace
 
+nlohmann::json PitSummaryResponse(const nlohmann::json& stored) {
+    const double ks = stored.at("ks").get<double>();
+    const double crit = stored.at("ks_critical_5pct").get<double>();
+    return nlohmann::json{{"bins", stored.at("bins")},
+                          {"n", stored.at("n").get<int64_t>()},
+                          {"ks", ks},
+                          {"ks_critical_5pct", crit},
+                          {"calibrated", ks <= crit}};
+}
+
 bool IsPendingRefitConflict(drogon::orm::DbClientPtr db, const std::string& source_job_id,
                             const std::string& error_message) {
     // Drogon's Postgres driver reports server errors as a plain Failure carrying only the
@@ -930,7 +940,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             }
             auto job_rows = db->execSqlSync(
                 "SELECT j.status, " + std::string(kHasClvSql) +
-                    " AS has_clv FROM jobs j WHERE j.id = $1::uuid",
+                    " AS has_clv, j.pit_summary::text AS pit_summary "
+                    "FROM jobs j WHERE j.id = $1::uuid",
                 id);
             if (job_rows.empty() || job_rows[0]["status"].as<std::string>() != "done") {
                 callback(
@@ -988,6 +999,17 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                    BuildHistogram(db, id, "expected_purchases", kValidForecast, 20, nullptr)},
                   {"clv_point", has_clv ? BuildHistogram(db, id, "clv_point", kValidClv, 20, nullptr)
                                         : nlohmann::json(nullptr)}}}};
+            // Calibration diagnostic (raw backtest PITs): null when the backtest did not run,
+            // and for jobs finished before jobs.pit_summary existed. A stored value of the wrong
+            // shape (only the worker writes it) is reported as null rather than failing the page.
+            body["pit"] = nullptr;
+            if (!job_rows[0]["pit_summary"].isNull()) {
+                try {
+                    body["pit"] = PitSummaryResponse(
+                        nlohmann::json::parse(job_rows[0]["pit_summary"].as<std::string>()));
+                } catch (const nlohmann::json::exception&) {
+                }
+            }
             callback(JsonResponse(body, drogon::k200OK));
         },
         {drogon::Get});

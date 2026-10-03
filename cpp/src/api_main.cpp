@@ -99,11 +99,8 @@ int main() {
     try {
         pareto_nbd::ApplySchemaWithRetry(db, schema_path, 6, std::chrono::seconds(1), std::cerr);
     } catch (const std::exception& e) {
-        std::cerr << "api_server: failed to apply schema from '" << schema_path
-                  << "': " << e.what()
-                  << " -- a long-running transaction may be holding the tables (e.g. a worker "
-                     "writing a large job); retry when it has finished, or stop the workers "
-                     "for the upgrade\n";
+        // The long-transaction hint only when the failure really was a lock timeout.
+        std::cerr << pareto_nbd::SchemaApplyFailureMessage(schema_path, e) << "\n";
         return 1;
     }
 

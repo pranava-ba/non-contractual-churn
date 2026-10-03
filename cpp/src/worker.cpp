@@ -643,6 +643,9 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
     if (!no_clv_note.empty()) intervals.note = no_clv_note;
 
     const CohortForecast forecast = ComputeCohortForecast(cohort, params, &intervals, &alive);
+    // The backtest's PIT summary (calibration diagnostic), "" -> NULL when the backtest did not
+    // run. Only a conformal result carries one.
+    const std::string pit_json = PitSummaryJson(intervals.pit);
     // The results and the 'done' flip commit together, and only if this worker still holds the
     // job: if the reaper failed it meanwhile, the transaction rolls back and nothing is kept.
     WriteCohortForecast(job_id, db, cohort, forecast, [&](drogon::orm::DbClient& tx) {
@@ -652,10 +655,11 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
             // were written, while a heartbeat during the write would carry a later time.
             "UPDATE jobs SET status = 'done', completed_at = clock_timestamp(), fit_method = $2, "
             "fit_note = NULLIF($3, ''), mcmc_draws_path = NULLIF($4, ''), "
-            "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, ''), has_clv = $7 "
+            "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, ''), has_clv = $7, "
+            "pit_summary = NULLIF($8, '')::jsonb "
             "WHERE id = $1::uuid AND status = 'running'",
             job_id, fit_method, fit_note, draws_key, ToString(intervals.method), intervals.note,
-            forecast.has_clv);
+            forecast.has_clv, pit_json);
         if (updated.affectedRows() == 0) {
             throw JobNoLongerRunning("job is no longer running (reaped after its lease expired); "
                                      "results discarded");
@@ -664,6 +668,15 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
 }
 
 }  // namespace
+
+std::string PitSummaryJson(const std::optional<PitSummary>& pit) {
+    if (!pit) return "";
+    return nlohmann::json{{"bins", pit->bins},
+                          {"n", pit->n},
+                          {"ks", pit->ks},
+                          {"ks_critical_5pct", pit->ks_critical_5pct}}
+        .dump();
+}
 
 int ReapStaleJobs(drogon::orm::DbClientPtr db, int lease_seconds) {
     // One statement: the status flip and the cleanup of any partial results happen together.

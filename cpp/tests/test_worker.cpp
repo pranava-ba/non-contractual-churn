@@ -16,6 +16,8 @@
 #include <thread>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "pareto_nbd/clv.hpp"
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/forecast.hpp"
@@ -1464,6 +1466,136 @@ TEST_CASE("ProcessOneJob loads the ONNX model once per job, even when the backte
     // Conformal means the backtest fitted the calibration cohort too: two fits, one model.
     REQUIRE(j[0]["interval_method"].as<std::string>() == "conformal");
     REQUIRE(loads == 1);
+}
+
+// ---- PIT calibration diagnostic: jobs.pit_summary is stored with the done flip ----
+
+TEST_CASE("PitSummaryJson renders the summary, and empty for none", "[worker][pit]") {
+    REQUIRE(pareto_nbd::PitSummaryJson(std::nullopt).empty());
+    pareto_nbd::PitSummary s;
+    s.bins = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    s.n = 55;
+    s.ks = 0.125;
+    s.ks_critical_5pct = 1.36 / std::sqrt(55.0);
+    const auto j = nlohmann::json::parse(pareto_nbd::PitSummaryJson(s));
+    REQUIRE(j["bins"] == nlohmann::json({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+    REQUIRE(j["n"] == 55);
+    REQUIRE(j["ks"].get<double>() == 0.125);
+    REQUIRE(j["ks_critical_5pct"].get<double>() == s.ks_critical_5pct);
+    REQUIRE(j.size() == 4);
+}
+
+namespace {
+std::string PitSummaryOf(drogon::orm::DbClientPtr db, const std::string& job_id,
+                         std::string* status = nullptr) {
+    auto r = db->execSqlSync(
+        "SELECT status, pit_summary::text AS pit FROM jobs WHERE id = $1::uuid", job_id);
+    if (status) *status = r[0]["status"].as<std::string>();
+    return r[0]["pit"].isNull() ? std::string("<null>") : r[0]["pit"].as<std::string>();
+}
+}  // namespace
+
+TEST_CASE("a conformal job stores its backtest PIT summary with the done flip",
+          "[worker][interval][pit]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/pit-conformal.csv", LongHistoryCsv());
+    std::string job_id = InsertJobWithIntervalMode(db, cleanup, "uploads/pit-conformal.csv", "auto");
+
+    pareto_nbd::ProcessOneJob(job_id, db, storage);
+
+    auto j = db->execSqlSync("SELECT status, interval_method FROM jobs WHERE id=$1::uuid", job_id);
+    REQUIRE(j[0]["status"].as<std::string>() == "done");
+    REQUIRE(j[0]["interval_method"].as<std::string>() == "conformal");
+    const std::string pit = PitSummaryOf(db, job_id);
+    INFO("pit_summary " << pit);
+    REQUIRE(pit != "<null>");
+    const auto s = nlohmann::json::parse(pit);
+    REQUIRE(s["bins"].is_array());
+    REQUIRE(s["bins"].size() == static_cast<size_t>(pareto_nbd::kPitBins));
+    int64_t total = 0;
+    for (const auto& b : s["bins"]) total += b.get<int64_t>();
+    REQUIRE(s["n"].get<int64_t>() == total);
+    REQUIRE(total >= pareto_nbd::kMinPitSamples);
+    REQUIRE(s["ks"].get<double>() >= 0.0);
+    REQUIRE(s["ks"].get<double>() <= 1.0);
+    REQUIRE(s["ks_critical_5pct"].get<double>() ==
+            1.36 / std::sqrt(static_cast<double>(total)));
+    // Stored exactly as PitSummaryJson renders it (no derived fields: calibrated is the API's).
+    REQUIRE_FALSE(s.contains("calibrated"));
+}
+
+TEST_CASE("pit_summary stays NULL when the backtest cannot run, intervals are off, or the job fails",
+          "[worker][interval][pit]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    std::string status;
+
+    SECTION("tiny upload: the backtest is infeasible, parametric fallback") {
+        storage.Put("uploads/pit-tiny.csv", kSmallCsv);
+        const std::string id = InsertJobWithIntervalMode(db, cleanup, "uploads/pit-tiny.csv", "auto");
+        pareto_nbd::ProcessOneJob(id, db, storage);
+        REQUIRE(PitSummaryOf(db, id, &status) == "<null>");
+        REQUIRE(status == "done");
+    }
+    SECTION("interval_mode none on a long upload") {
+        storage.Put("uploads/pit-none.csv", LongHistoryCsv());
+        const std::string id = InsertJobWithIntervalMode(db, cleanup, "uploads/pit-none.csv", "none");
+        pareto_nbd::ProcessOneJob(id, db, storage);
+        REQUIRE(PitSummaryOf(db, id, &status) == "<null>");
+        REQUIRE(status == "done");
+    }
+    SECTION("interval_mode parametric on a long upload") {
+        storage.Put("uploads/pit-para.csv", LongHistoryCsv());
+        const std::string id =
+            InsertJobWithIntervalMode(db, cleanup, "uploads/pit-para.csv", "parametric");
+        pareto_nbd::ProcessOneJob(id, db, storage);
+        REQUIRE(PitSummaryOf(db, id, &status) == "<null>");
+        REQUIRE(status == "done");
+    }
+    SECTION("failed job (missing upload)") {
+        const std::string id =
+            InsertJobWithIntervalMode(db, cleanup, "uploads/pit-missing-file.csv", "auto");
+        pareto_nbd::ProcessOneJob(id, db, storage);
+        REQUIRE(PitSummaryOf(db, id, &status) == "<null>");
+        REQUIRE(status == "failed");
+    }
+}
+
+TEST_CASE("a conformal job reaped mid-run never exposes a PIT summary", "[worker][interval][pit]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString, 2);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    // A slow (10 s) fake MCMC fit keeps the job running long enough to reap it; the upload is
+    // long enough that, unreaped, the job would end conformal with a PIT summary.
+    SetEnvW("PARETO_MCMC_CLI",
+            std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/lane_sleepy_mcmc_cli.py");
+    storage.Put("uploads/pit-reaped.csv", LongHistoryCsv());
+    const std::string id = InsertJobWithMode(db, cleanup, "uploads/pit-reaped.csv", "mcmc");
+
+    std::thread t([&] { pareto_nbd::ProcessOneJob(id, db, storage); });
+    const bool running = WaitForStatus(db, id, "running", std::chrono::seconds(10));
+    db->execSqlSync(
+        "UPDATE jobs SET started_at = now() - interval '1 hour', "
+        "heartbeat_at = now() - interval '1 hour' WHERE id = $1::uuid",
+        id);
+    const int reaped = pareto_nbd::ReapStaleJobs(db, 600);
+    t.join();
+    SetEnvW("PARETO_MCMC_CLI", std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/fake_mcmc_cli.py");
+
+    REQUIRE(running);
+    REQUIRE(reaped >= 1);
+    std::string status;
+    REQUIRE(PitSummaryOf(db, id, &status) == "<null>");
+    REQUIRE(status == "failed");
 }
 
 TEST_CASE("ComputeCohortForecast gives identical rows with a precomputed P(alive)",

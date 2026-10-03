@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <unordered_map>
 #include "pareto_nbd/ingest.hpp"
 #include "pareto_nbd/interval.hpp"
@@ -303,4 +305,153 @@ TEST_CASE("ComputeCountIntervals uses the precomputed P(alive) it is given", "[i
     auto own = ComputeCountIntervals(IntervalMode::Parametric, f.path, cohort, kTrue, TrueFitter(),
                                      26.0, 777);
     REQUIRE(std::any_of(own.upper.begin(), own.upper.end(), [](double u) { return u > 0.0; }));
+}
+
+// ---- PIT calibration diagnostic: SummarizePits and CountIntervals::pit ----
+
+namespace {
+// Brute-force one-sample KS statistic against Uniform(0,1): max_i max(i/n - u_(i), u_(i) - (i-1)/n).
+double BruteForceKs(std::vector<double> u) {
+    std::sort(u.begin(), u.end());
+    const double n = static_cast<double>(u.size());
+    double d = 0.0;
+    for (size_t i = 1; i <= u.size(); ++i) {
+        d = (std::max)(d, static_cast<double>(i) / n - u[i - 1]);
+        d = (std::max)(d, u[i - 1] - static_cast<double>(i - 1) / n);
+    }
+    return d;
+}
+int64_t Sum(const std::vector<int64_t>& v) {
+    int64_t s = 0;
+    for (int64_t x : v) s += x;
+    return s;
+}
+}  // namespace
+
+TEST_CASE("SummarizePits bins PITs into 10 equal bins with 1.0 in the last bin", "[interval][pit]") {
+    // Bin k is [k/10, (k+1)/10), except the last, which is [0.9, 1.0].
+    const std::vector<double> u{0.0, 0.05, 0.1, 0.1, 0.15, 0.2, 0.35, 0.5, 0.55, 0.999, 1.0, 0.9};
+    const PitSummary s = SummarizePits(u);
+    REQUIRE(kPitBins == 10);
+    REQUIRE(kMinPitSamples == static_cast<int64_t>(kMinCalibrationCustomers));
+    REQUIRE(s.bins == std::vector<int64_t>{2, 3, 1, 1, 0, 2, 0, 0, 0, 3});
+    REQUIRE(s.n == static_cast<int64_t>(u.size()));
+    REQUIRE(Sum(s.bins) == s.n);
+    REQUIRE(s.ks == BruteForceKs(u));
+    REQUIRE(s.ks_critical_5pct == 1.36 / std::sqrt(static_cast<double>(u.size())));
+}
+
+TEST_CASE("SummarizePits KS matches a brute-force computation on random PITs", "[interval][pit]") {
+    std::mt19937_64 rng(4242);
+    std::uniform_real_distribution<double> unif(0.0, 1.0);
+    std::vector<double> u(537);
+    for (double& x : u) x = unif(rng) * unif(rng);  // deliberately non-uniform
+    const PitSummary s = SummarizePits(u);
+    REQUIRE(s.n == 537);
+    REQUIRE(Sum(s.bins) == 537);
+    REQUIRE(std::fabs(s.ks - BruteForceKs(u)) < 1e-15);
+}
+
+TEST_CASE("SummarizePits: a uniform grid passes the 5% KS check, a point mass does not",
+          "[interval][pit]") {
+    std::vector<double> grid(1000);
+    for (size_t i = 0; i < grid.size(); ++i) grid[i] = (static_cast<double>(i) + 0.5) / 1000.0;
+    const PitSummary g = SummarizePits(grid);
+    REQUIRE(g.ks < 1e-3);
+    REQUIRE(g.ks <= g.ks_critical_5pct);
+    for (int64_t b : g.bins) REQUIRE(b == 100);
+
+    const PitSummary p = SummarizePits(std::vector<double>(200, 0.5));
+    REQUIRE(p.n == 200);
+    REQUIRE(p.bins[5] == 200);
+    REQUIRE(p.ks >= 0.5);
+    REQUIRE(p.ks > p.ks_critical_5pct);
+}
+
+TEST_CASE("SummarizePits rejects empty, NaN and out-of-range input", "[interval][pit]") {
+    REQUIRE_THROWS_AS(SummarizePits({}), std::invalid_argument);
+    REQUIRE_THROWS_AS(SummarizePits({0.2, std::nan(""), 0.4}), std::invalid_argument);
+    REQUIRE_THROWS_AS(SummarizePits({0.2, 1.0000001}), std::invalid_argument);
+    REQUIRE_THROWS_AS(SummarizePits({-1e-9, 0.5}), std::invalid_argument);
+    REQUIRE_THROWS_AS(SummarizePits({std::numeric_limits<double>::infinity()}),
+                      std::invalid_argument);
+}
+
+TEST_CASE("conformal mode returns the backtest's PIT summary; intervals are unchanged",
+          "[interval][pit]") {
+    TempFile f("interval_pit_conf.csv");
+    WriteSyntheticCsv(f.path, 1500, 5);
+    const CustomerFeatures full = ingest_csv(f.path);
+    for (IntervalMode m : {IntervalMode::Conformal, IntervalMode::Auto}) {
+        INFO("mode " << ToString(m));
+        auto a = ComputeCountIntervals(m, f.path, full, kTrue, TrueFitter(), 26.0, 99);
+        auto b = ComputeCountIntervals(m, f.path, full, kTrue, TrueFitter(), 26.0, 99);
+        REQUIRE(a.method == IntervalMethod::Conformal);
+        REQUIRE(a.pit.has_value());
+        REQUIRE(a.pit->bins.size() == static_cast<size_t>(kPitBins));
+        REQUIRE(a.pit->n >= kMinPitSamples);
+        REQUIRE(Sum(a.pit->bins) == a.pit->n);
+        // Every scorable calibration customer that is in the cohort contributes one PIT: with
+        // the true parameters nothing overflows, so n is the calibration cohort's size.
+        const CustomerFeatures cal = ingest_csv(f.path, ShiftIsoDate(full.as_of_date, -182));
+        REQUIRE(a.pit->n == static_cast<int64_t>(cal.x.size()));
+        REQUIRE(a.pit->ks_critical_5pct == 1.36 / std::sqrt(static_cast<double>(a.pit->n)));
+        // The true model is calibrated: the raw PITs pass the 5% check.
+        INFO("ks " << a.pit->ks << " crit " << a.pit->ks_critical_5pct);
+        REQUIRE(a.pit->ks <= a.pit->ks_critical_5pct);
+        // Deterministic, and the summary does not perturb the intervals.
+        REQUIRE(a.pit->bins == b.pit->bins);
+        REQUIRE(a.pit->ks == b.pit->ks);
+        REQUIRE(a.lower == b.lower);
+        REQUIRE(a.upper == b.upper);
+    }
+}
+
+TEST_CASE("the PIT summary is null whenever the backtest did not produce PITs", "[interval][pit]") {
+    TempFile f("interval_pit_null.csv");
+    WriteSyntheticCsv(f.path, 600, 37);
+    const CustomerFeatures full = ingest_csv(f.path);
+    auto para = ComputeCountIntervals(IntervalMode::Parametric, f.path, full, kTrue, TrueFitter(), 26.0);
+    REQUIRE(para.method == IntervalMethod::Parametric);
+    REQUIRE_FALSE(para.pit.has_value());
+    auto none = ComputeCountIntervals(IntervalMode::None, f.path, full, kTrue, TrueFitter(), 26.0);
+    REQUIRE_FALSE(none.pit.has_value());
+
+    // Fallback to parametric (too few calibration customers).
+    TempFile few("interval_pit_few.csv");
+    WriteSyntheticCsv(few.path, 50, 3);
+    const CustomerFeatures small = ingest_csv(few.path);
+    auto fb = ComputeCountIntervals(IntervalMode::Conformal, few.path, small, kTrue, TrueFitter(), 26.0);
+    REQUIRE(fb.method == IntervalMethod::Parametric);
+    REQUIRE_FALSE(fb.pit.has_value());
+
+    // Fallback because the backtest's fit throws.
+    const ParamFitter boom = [](const CustomerFeatures&) -> ParetoNbdParams {
+        throw std::runtime_error("fit exploded");
+    };
+    auto thrown = ComputeCountIntervals(IntervalMode::Auto, f.path, full, kTrue, boom, 26.0);
+    REQUIRE(thrown.method == IntervalMethod::Parametric);
+    REQUIRE_FALSE(thrown.pit.has_value());
+}
+
+TEST_CASE("conformal intervals equal the pre-PIT-summary computation", "[interval][pit]") {
+    // The conformal band is apply_conformal_warp(raw PITs, ...) of the same simulations: the
+    // summary is computed on a copy and must never feed back into the warp. Pin it against the
+    // misspecified-model behaviour: a run whose PITs are far from uniform still yields the
+    // same band twice and a non-calibrated summary.
+    TempFile f("interval_pit_misspec.csv");
+    WriteSyntheticCsv(f.path, 2000, 23);
+    const CustomerFeatures full = ingest_csv(f.path);
+    const CustomerFeatures cohort1 = ingest_csv(f.path, ShiftIsoDate(full.as_of_date, -182));
+    const ParetoNbdParams bad{kTrue.r, kTrue.alpha * 10.0, kTrue.s, kTrue.beta};
+    const ParamFitter fitter = [bad](const CustomerFeatures&) { return bad; };
+    auto a = ComputeCountIntervals(IntervalMode::Conformal, f.path, cohort1, bad, fitter, 26.0);
+    auto b = ComputeCountIntervals(IntervalMode::Conformal, f.path, cohort1, bad, fitter, 26.0);
+    REQUIRE(a.method == IntervalMethod::Conformal);
+    REQUIRE(a.lower == b.lower);
+    REQUIRE(a.upper == b.upper);
+    REQUIRE(a.pit.has_value());
+    INFO("ks " << a.pit->ks << " crit " << a.pit->ks_critical_5pct);
+    REQUIRE(a.pit->ks > a.pit->ks_critical_5pct);  // under-predicting model: PITs pile up near 1
+    REQUIRE(a.pit->bins[9] > a.pit->bins[0]);
 }

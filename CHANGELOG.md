@@ -9,6 +9,34 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app: PIT calibration diagnostic (backend)
+- **What it is.** The conformal CLV-interval mode already backtests the upload (re-ingest as of
+  `max_date − 26 weeks`, fit with the fast estimator, simulate each customer's purchase count over the next
+  26 weeks, compare with what they actually bought) and computes a randomized PIT per customer. Under a
+  calibrated model those PITs are Uniform(0,1). `ComputeCountIntervals` now also returns a summary of them
+  (`CountIntervals::pit`, from the new pure `SummarizePits`): counts in 10 equal-width bins on [0,1] (bin k is
+  [k/10, (k+1)/10), and u = 1.0 counts in the last bin), `n`, the one-sample Kolmogorov–Smirnov statistic
+  against Uniform(0,1), and its asymptotic 5% critical value **1.36 / √n**.
+- **Raw, pre-warp PITs.** The summary is of the PITs exactly as the backtest produced them, before they are
+  used to warp the band, so it measures the model, not the recalibrated band. It is computed on the same
+  vector after the band is built and never feeds back: the CLV intervals are byte-identical with and without
+  it (tested). A failure in `SummarizePits` only drops the summary, never the interval.
+- **Stored with the done flip.** New column `jobs.pit_summary JSONB` (schema version 1 → 2, pin test
+  updated), written by the worker in the same guarded `UPDATE` as `status = 'done'` and `has_clv`, so a job
+  the reaper failed meanwhile never exposes one.
+- **Served on `/jobs/{id}/summary`** as an additive field `pit`: `{"bins":[10 ints],"n":…,"ks":…,
+  "ks_critical_5pct":…,"calibrated":bool}` with `calibrated = ks <= ks_critical_5pct`, or `null`.
+- **When it is null.** Interval mode `parametric` or `none`; no CLV (no amount column, or the spend model
+  could not be fitted); conformal infeasible and fell back to parametric (history no longer than the 26-week
+  window, fewer than 100 calibration customers or scorable PITs, an invalid as-of date, a failed backtest
+  fit); cohorts above the interval size limit; jobs not done; and jobs finished before the column existed.
+- **Caveat for the UI.** The backtest always uses the fast (amortized) estimator fitted on the earlier
+  window, so the diagnostic checks the model's calibration on the user's earlier history, not the exact
+  production fit (relevant when the job used MCMC).
+- **`api_server` schema-failure message.** The "a long-running transaction may be holding the tables" hint
+  is appended only when the failure was a lock timeout (`IsLockTimeoutError`); a missing schema file or an
+  SQL error is reported as itself (`SchemaApplyFailureMessage`, unit-tested).
+
 ### 2026-10-03 — C++ SaaS app hardening (final-review re-review minors)
 - **Schema retry only on lock timeouts.** `ApplySchemaWithRetry` retries only Postgres lock_not_available
   (`IsLockTimeoutError`: SQLSTATE 55P03 when Drogon exposes it, else the "lock timeout" message text). A

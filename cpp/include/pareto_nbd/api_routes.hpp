@@ -99,6 +99,10 @@ private:
 // everywhere else; Drogon's own newHttpJsonResponse expects JsonCpp, a different library).
 drogon::HttpResponsePtr JsonResponse(const nlohmann::json& body, drogon::HttpStatusCode code);
 
+// The "pit" object of GET /jobs/{id}/summary from a stored jobs.pit_summary (PitSummaryJson):
+// bins, n, ks and ks_critical_5pct copied through, plus calibrated = ks <= ks_critical_5pct.
+nlohmann::json PitSummaryResponse(const nlohmann::json& stored);
+
 // Decides whether a failed refit INSERT for source_job_id means "a refit is already pending"
 // (the caller answers 409) or a real error (the caller rethrows). True when error_message names
 // kPendingRefitIndex. Otherwise -- e.g. a reworded or truncated server message, since Drogon's

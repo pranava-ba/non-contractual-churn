@@ -62,6 +62,16 @@ bool IsLockTimeoutError(const std::exception& e) {
            msg.find("55P03") != std::string_view::npos;
 }
 
+std::string SchemaApplyFailureMessage(const std::string& schema_path, const std::exception& e) {
+    std::string msg =
+        "api_server: failed to apply schema from '" + schema_path + "': " + e.what();
+    if (IsLockTimeoutError(e)) {
+        msg += " -- a long-running transaction may be holding the tables (e.g. a worker writing "
+               "a large job); retry when it has finished, or stop the workers for the upgrade";
+    }
+    return msg;
+}
+
 bool SchemaIsCurrent(drogon::orm::DbClientPtr db) {
     return CurrentSchemaVersion(db) >= kSchemaVersion;
 }
