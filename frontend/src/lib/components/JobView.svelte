@@ -69,6 +69,14 @@
       {/if}
     </p>
     {#if job.fit_note}<p class="note">{job.fit_note}</p>{/if}
+    {#if job.interval_method}
+      <p class="fit" data-testid="interval-info">
+        CLV range: <strong>{job.interval_method === 'conformal'
+          ? 'Calibrated (90%, backtested on your history)'
+          : 'Model-based (90%, uncalibrated)'}</strong>
+      </p>
+    {/if}
+    {#if job.interval_note}<p class="note">{job.interval_note}</p>{/if}
     {#if refitError}<p class="errors" role="alert">{refitError}</p>{/if}
     {#key id}
       <Dashboard jobId={id} />

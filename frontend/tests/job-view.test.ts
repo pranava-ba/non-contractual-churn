@@ -25,6 +25,9 @@ const job = (id: string, over = {}) => ({
   fit_mode: 'auto',
   fit_method: 'amortized',
   fit_note: null,
+  interval_mode: 'auto',
+  interval_method: null,
+  interval_note: null,
   source_job_id: null,
   ...over
 });
@@ -46,6 +49,33 @@ describe('JobView', () => {
     await waitFor(() => expect(getJob).toHaveBeenCalledWith('job-2'));
     expect(await screen.findByText(/high-precision \(mcmc\)/i)).toBeInTheDocument();
     expect(screen.queryByText(/fast estimator/i)).toBeNull();
+  });
+
+  it('shows a calibrated badge for conformal intervals', async () => {
+    getJob.mockResolvedValue(job('job-1', { interval_method: 'conformal' }));
+    render(JobView, { id: 'job-1' });
+    expect(await screen.findByTestId('interval-info')).toHaveTextContent(/Calibrated/);
+  });
+
+  it('shows a model-based badge for parametric intervals', async () => {
+    getJob.mockResolvedValue(job('job-1', { interval_method: 'parametric' }));
+    render(JobView, { id: 'job-1' });
+    expect(await screen.findByTestId('interval-info')).toHaveTextContent(/Model-based/);
+  });
+
+  it('shows no interval badge when intervals are off', async () => {
+    getJob.mockResolvedValue(job('job-1', { interval_mode: 'none', interval_method: null }));
+    render(JobView, { id: 'job-1' });
+    await screen.findByTestId('fit-info');
+    expect(screen.queryByTestId('interval-info')).toBeNull();
+  });
+
+  it('displays the interval note', async () => {
+    getJob.mockResolvedValue(
+      job('job-1', { interval_method: 'parametric', interval_note: 'Too few customers to calibrate.' })
+    );
+    render(JobView, { id: 'job-1' });
+    expect(await screen.findByText(/too few customers to calibrate/i)).toBeInTheDocument();
   });
 
   it('renders the Starting label with a proper ellipsis while a refit is in flight', async () => {

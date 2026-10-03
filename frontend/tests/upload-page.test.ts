@@ -42,7 +42,7 @@ describe('upload page', () => {
     expect(select.value).toBe('auto');
     await fireEvent.change(select, { target: { value: 'mcmc' } });
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
-    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'mcmc'));
+    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'mcmc', 'auto'));
   });
 
   it('shows header problems and does not offer to upload', async () => {

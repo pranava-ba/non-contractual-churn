@@ -29,8 +29,11 @@ async function waitDone(job_id, seconds = 60) {
   return job;
 }
 
-async function upload(csv, mode) {
-  const q = mode ? `?fit_mode=${mode}` : '';
+async function upload(csv, mode, intervalMode) {
+  const params = new URLSearchParams();
+  if (mode) params.set('fit_mode', mode);
+  if (intervalMode) params.set('interval_mode', intervalMode);
+  const q = params.size ? `?${params}` : '';
   const up = await fetch(`${base}/api/uploads${q}`, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: csv });
   if (!up.ok) fail(`upload -> HTTP ${up.status} ${await up.text()}`);
   return (await up.json()).job_id;
@@ -55,9 +58,18 @@ async function main() {
   ok(`refit done with MCMC in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
 
   // fit_mode=auto picks MCMC for a cohort inside the small-cohort window, else the fast path.
+  const tAuto = Date.now();
   const auto_id = await upload(csv);
   const auto = await waitDone(auto_id, 600);
-  ok(`auto upload used '${auto.fit_method}'`);
+  ok(`auto upload used '${auto.fit_method}' in ${((Date.now() - tAuto) / 1000).toFixed(1)} s; interval_method '${auto.interval_method}'${auto.interval_note ? ` (${auto.interval_note})` : ''}`);
+
+  // interval_mode=parametric: model-based CLV range, reported on the job and in the summary.
+  const par_id = await upload(csv, 'fast', 'parametric');
+  const par = await waitDone(par_id, 120);
+  if (par.interval_method !== 'parametric') fail(`parametric job reports interval_method '${par.interval_method}'`);
+  const parSummary = await (await get(`/api/jobs/${par_id}/summary`)).json();
+  if (parSummary.has_clv_interval !== true) fail('parametric summary has_clv_interval is not true');
+  ok('interval_mode=parametric: method reported, summary has a CLV interval');
 
   const summary = await (await get(`/api/jobs/${job_id}/summary`)).json();
   if (!(summary.n_customers > 0)) fail('summary has no customers');
@@ -75,6 +87,10 @@ async function main() {
   const badMode = await fetch(`${base}/api/uploads?fit_mode=bogus`, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: csv });
   if (badMode.status !== 400) fail(`bogus fit_mode should be 400, got ${badMode.status}`);
   ok('unknown fit_mode rejected with 400');
+
+  const badInterval = await fetch(`${base}/api/uploads?interval_mode=bogus`, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: csv });
+  if (badInterval.status !== 400) fail(`bogus interval_mode should be 400, got ${badInterval.status}`);
+  ok('unknown interval_mode rejected with 400');
 
   const bad = await fetch(`${base}/api/uploads`, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: 'a,b\n1,2\n' });
   if (bad.status !== 400) fail(`bad upload should be 400, got ${bad.status}`);

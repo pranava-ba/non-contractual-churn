@@ -10,6 +10,9 @@ const job = (status: JobInfo['status'], error_reason: string | null = null): Job
   fit_mode: 'auto',
   fit_method: null,
   fit_note: null,
+  interval_mode: 'auto',
+  interval_method: null,
+  interval_note: null,
   source_job_id: null
 });
 

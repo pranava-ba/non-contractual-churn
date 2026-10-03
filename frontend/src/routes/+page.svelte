@@ -3,7 +3,7 @@
   import { api, ApiError } from '$lib/api';
   import { validateFile } from '$lib/csvHeader';
   import Dropzone from '$lib/components/Dropzone.svelte';
-  import type { FitMode } from '$lib/types';
+  import type { FitMode, IntervalMode } from '$lib/types';
 
   let file = $state<File | null>(null);
   let problems = $state<string[]>([]);
@@ -11,6 +11,7 @@
   let serverError = $state('');
   let busy = $state(false);
   let fitMode = $state<FitMode>('auto');
+  let intervalMode = $state<IntervalMode>('auto');
 
   async function onselect(f: File) {
     file = null;
@@ -26,7 +27,7 @@
     busy = true;
     serverError = '';
     try {
-      const { job_id } = await api.uploadCsv(file, fitMode);
+      const { job_id } = await api.uploadCsv(file, fitMode, intervalMode);
       await goto(`/jobs/${job_id}`);
     } catch (e) {
       serverError = e instanceof ApiError ? e.message : 'Upload failed';
@@ -66,6 +67,17 @@
         <option value="mcmc">High-precision (MCMC, slower)</option>
       </select>
     </label>
+    {#if hasAmount}
+      <label class="precision">
+        CLV range
+        <select bind:value={intervalMode} disabled={busy}>
+          <option value="auto">Automatic (calibrated when the data allows)</option>
+          <option value="conformal">Calibrated (backtest on your history)</option>
+          <option value="parametric">Model-based (fast, uncalibrated)</option>
+          <option value="none">None (point estimates only)</option>
+        </select>
+      </label>
+    {/if}
     <button onclick={submit} disabled={busy}>{busy ? 'Uploading…' : 'Upload and forecast'}</button>
   </div>
 {/if}

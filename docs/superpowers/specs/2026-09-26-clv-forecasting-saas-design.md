@@ -52,8 +52,11 @@ job queue and job-status cache between the API and workers.
   wrapper), plus a sortable/filterable per-customer table (expected
   purchases, P(alive), CLV point + interval). *(The PIT/calibration
   diagnostic is deferred: it needs a held-out future that production uploads
-  do not have. CLV intervals appear once the worker fits a conformal
-  interval; until then the table shows point CLV only. See
+  do not have. CLV intervals follow the upload's
+  `interval_mode`: `auto` (calibrated when the history allows, else model-based),
+  `conformal` (calibrated by a temporal backtest of the upload itself),
+  `parametric` (model-based predictive quantiles, uncalibrated) or `none`
+  (point CLV only). The job reports the method actually used. See
   `docs/superpowers/plans/2026-10-02-sveltekit-frontend.md`.)*
 - **Export**: button triggers `GET /jobs/{id}/export.csv`.
 
@@ -102,6 +105,9 @@ Picks jobs off the Redis queue and runs the estimation pipeline:
 4. **Interval calibration**: conformal calibration logic
    ([src/conformal.py](../../../src/conformal.py)) is ported to C++
    (order-statistic based, not iterative).
+   The conformal warp is calibrated by a temporal backtest of the upload
+   itself (fit on an early window, score the later one); the PITs that
+   backtest produces could later feed the deferred PIT diagnostic.
 5. Results are written to Postgres; the export CSV is generated on demand
    or cached in MinIO.
 

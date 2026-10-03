@@ -13,7 +13,7 @@ describe('api client', () => {
 
     expect(out).toEqual({ job_id: 'job-1' });
     const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe('/api/uploads?fit_mode=auto');
+    expect(url).toBe('/api/uploads?fit_mode=auto&interval_mode=auto');
     expect(init.method).toBe('POST');
     expect(new Headers(init.headers).get('content-type')).toBe('text/csv');
     expect(init.body).toBe(file);
@@ -22,7 +22,13 @@ describe('api client', () => {
   it('sends the chosen fit mode as a query parameter', async () => {
     const fetchFn = vi.fn(async () => json({ job_id: 'job-1' }));
     await createApi(fetchFn).uploadCsv(new File(['x'], 'a.csv'), 'mcmc');
-    expect((fetchFn.mock.calls[0] as unknown as [string])[0]).toBe('/api/uploads?fit_mode=mcmc');
+    expect((fetchFn.mock.calls[0] as unknown as [string])[0]).toBe('/api/uploads?fit_mode=mcmc&interval_mode=auto');
+  });
+
+  it('sends the chosen interval mode as a query parameter', async () => {
+    const fetchFn = vi.fn(async () => json({ job_id: 'job-1' }));
+    await createApi(fetchFn).uploadCsv(new File(['x'], 'a.csv'), 'fast', 'conformal');
+    expect((fetchFn.mock.calls[0] as unknown as [string])[0]).toBe('/api/uploads?fit_mode=fast&interval_mode=conformal');
   });
 
   it('refitJob POSTs to the refit endpoint', async () => {

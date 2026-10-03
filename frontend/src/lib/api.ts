@@ -1,4 +1,4 @@
-import type { FitMode, JobInfo, JobSummary, ResultsPage, ResultsQuery } from './types';
+import type { FitMode, IntervalMode, JobInfo, JobSummary, ResultsPage, ResultsQuery } from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -33,8 +33,8 @@ export function createApi(fetchFn: typeof fetch = (...a) => fetch(...a)) {
   }
 
   return {
-    uploadCsv: (file: File, fitMode: FitMode = 'auto') =>
-      call<{ job_id: string }>(`/api/uploads?fit_mode=${fitMode}`, {
+    uploadCsv: (file: File, fitMode: FitMode = 'auto', intervalMode: IntervalMode = 'auto') =>
+      call<{ job_id: string }>(`/api/uploads?fit_mode=${fitMode}&interval_mode=${intervalMode}`, {
         method: 'POST',
         headers: { 'content-type': 'text/csv' },
         body: file

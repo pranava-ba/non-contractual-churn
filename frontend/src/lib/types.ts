@@ -4,6 +4,9 @@ export type DataQuality = 'ok' | 'insufficient_history' | 'forecast_unavailable'
 export type FitMode = 'auto' | 'fast' | 'mcmc';
 export type FitMethod = 'amortized' | 'mcmc';
 
+export type IntervalMode = 'auto' | 'conformal' | 'parametric' | 'none';
+export type IntervalMethod = 'conformal' | 'parametric';
+
 export interface JobInfo {
   id: string;
   status: JobStatus;
@@ -11,6 +14,9 @@ export interface JobInfo {
   fit_mode: FitMode;
   fit_method: FitMethod | null;
   fit_note: string | null;
+  interval_mode: IntervalMode;
+  interval_method: IntervalMethod | null;
+  interval_note: string | null;
   source_job_id: string | null;
 }
 

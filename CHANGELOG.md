@@ -9,6 +9,34 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app: CLV interval modes
+- **`interval_mode` = auto | conformal | parametric | none** on `POST /uploads?interval_mode=`
+  (default `auto`; refit inherits it). `GET /jobs/{id}` now also reports `interval_mode`,
+  `interval_method` (what was actually produced, null for `none`) and `interval_note`. The upload
+  page has a "CLV range" selector (hidden without an `amount` column) and the job page shows a
+  "Calibrated" or "Model-based" badge plus any note.
+- **Method.** A C++ simulator draws `kIntervalDraws = 500` predictive (r, alpha, s, beta) samples per
+  customer; CLV bands are quantiles of simulated future purchases times expected spend (`parametric`).
+  `conformal` first runs a temporal backtest on the upload itself (fit on an early window with the
+  fast estimator, score the later one), turns the resulting PITs into a monotone warp of the quantile
+  levels, and applies the warp to the final forecast so the 90% band is calibrated on the user's own
+  history.
+- **Fallbacks.** `auto` uses `conformal` when the history allows and otherwise falls back to
+  `parametric` with an `interval_note` (e.g. history not longer than 26 weeks, fewer than
+  `kMinCalibrationCustomers = 100`); explicit `conformal` falls back the same way; above
+  `kIntervalMaxCustomers = 100000` no interval is fitted.
+- **Limits.** Spend uncertainty is excluded (expected spend is a point value); the backtest always
+  uses the fast estimator, so with `fit_mode=mcmc` the warp is approximate for the MCMC-fitted
+  forecasts; the backtest PITs could later feed the deferred PIT diagnostic.
+- **Measured** (live stack, `fit_mode=fast`). The 3-customer `models/ingest_sample.csv` smoke upload
+  under `auto` produced `parametric` with note "Calibrated range unavailable: the upload does not
+  contain more than 26 weeks of history. Showing an uncalibrated model-based range instead." (1.0 s).
+  On the 1,525-customer grocery log (`data/groceryElog.csv` plus a synthetic `amount` column), `auto`
+  produced `conformal`, no note, in 9.1 s wall-clock end to end (upload to done; `conformal` and
+  `parametric` jobs took the same 9.1 s), so `kIntervalDraws = 500` stays. Suite: C++ 109 test cases /
+  9564 assertions, frontend 76 tests; `smoke.mjs` gained a parametric-interval leg and a bogus
+  `interval_mode` 400 leg.
+
 ### 2026-10-02 — C++ SaaS app: spec phase 6, high-precision MCMC path
 - **Optional MCMC fit via a Python subprocess** (branch `worktree-amortized-onnx-cpp-inference`).
   `src/mcmc_cli.py` wraps `estimate.fit_mcmc` (cohort CSV in, posterior-mean `r, alpha, s, beta`
