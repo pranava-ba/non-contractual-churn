@@ -33,7 +33,7 @@ async function upload(csv, mode, intervalMode) {
   const params = new URLSearchParams();
   if (mode) params.set('fit_mode', mode);
   if (intervalMode) params.set('interval_mode', intervalMode);
-  const q = params.size ? `?${params}` : '';
+  const q = [...params].length ? `?${params}` : '';
   const up = await fetch(`${base}/api/uploads${q}`, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: csv });
   if (!up.ok) fail(`upload -> HTTP ${up.status} ${await up.text()}`);
   return (await up.json()).job_id;

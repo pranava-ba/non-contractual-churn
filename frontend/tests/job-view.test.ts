@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const getJob = vi.fn();
@@ -16,6 +16,7 @@ vi.mock('$lib/api', async (orig) => {
   };
 });
 
+import { ApiError } from '../src/lib/api';
 import JobView from '../src/lib/components/JobView.svelte';
 
 const job = (id: string, over = {}) => ({
@@ -83,5 +84,29 @@ describe('JobView', () => {
     getJob.mockResolvedValue(job('job-1'));
     render(JobView, { id: 'job-1' });
     expect(await screen.findByRole('button', { name: /refit with high-precision/i })).toBeInTheDocument();
+  });
+
+  it('restarts polling when Retry is clicked after a connection error', async () => {
+    let calls = 0;
+    getJob.mockImplementation(async () => {
+      calls++;
+      if (calls <= 5) throw new ApiError(502, 'API unreachable');
+      return job('job-1');
+    });
+    render(JobView, { id: 'job-1', pollOptions: { initialMs: 1, maxMs: 1 } });
+    const retry = await screen.findByRole('button', { name: /retry/i });
+    await fireEvent.click(retry);
+    expect(await screen.findByTestId('job-done')).toBeInTheDocument();
+    expect(screen.queryByText(/connection problem/i)).toBeNull();
+  });
+
+  it('shows a taking-longer state with Check again when the polling deadline passes', async () => {
+    let slow = true;
+    getJob.mockImplementation(async () => job('job-1', { status: slow ? 'running' : 'done' }));
+    render(JobView, { id: 'job-1', pollOptions: { initialMs: 1, maxMs: 1, deadlineMs: 30 } });
+    expect(await screen.findByText(/taking longer than expected/i)).toBeInTheDocument();
+    slow = false;
+    await fireEvent.click(screen.getByRole('button', { name: /check again/i }));
+    expect(await screen.findByTestId('job-done')).toBeInTheDocument();
   });
 });

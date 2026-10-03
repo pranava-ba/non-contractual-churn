@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/lib/api';
-import { pollJob } from '../src/lib/poller';
+import { PollTimeoutError, pollJob } from '../src/lib/poller';
 import type { JobInfo } from '../src/lib/types';
 
 const job = (status: JobInfo['status'], error_reason: string | null = null): JobInfo => ({
@@ -77,6 +77,25 @@ describe('pollJob', () => {
     await vi.advanceTimersByTimeAsync(0);
     ctl.abort();
     await vi.advanceTimersByTimeAsync(500);
+    await assertion;
+  });
+
+  it('gives up with a PollTimeoutError after the overall deadline', async () => {
+    const getJob = vi.fn().mockResolvedValue(job('running'));
+    const p = pollJob('j', { getJob, initialMs: 100, maxMs: 100, deadlineMs: 1000 });
+    const assertion = expect(p).rejects.toBeInstanceOf(PollTimeoutError);
+    await vi.advanceTimersByTimeAsync(5000);
+    await assertion;
+    expect(getJob.mock.calls.length).toBeLessThan(15);
+  });
+
+  it('defaults the deadline to 30 minutes', async () => {
+    const getJob = vi.fn().mockResolvedValue(job('running'));
+    const p = pollJob('j', { getJob });
+    const assertion = expect(p).rejects.toBeInstanceOf(PollTimeoutError);
+    await vi.advanceTimersByTimeAsync(29 * 60 * 1000);
+    expect(getJob).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3 * 60 * 1000);
     await assertion;
   });
 });

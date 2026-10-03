@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
-    "start": "BODY_SIZE_LIMIT=100M node build",
+    "start": "cross-env BODY_SIZE_LIMIT=100M node build",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest"
@@ -17,6 +17,7 @@
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@testing-library/jest-dom": "^6.6.0",
     "@testing-library/svelte": "^5.2.0",
+    "cross-env": "^10.1.0",
     "jsdom": "^25.0.0",
     "svelte": "^5.16.0",
     "svelte-check": "^4.1.0",

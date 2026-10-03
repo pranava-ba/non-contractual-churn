@@ -31,11 +31,15 @@ has no CORS support by design. It requires `Content-Type: text/csv` on uploads a
 ## Production build
 
     npm run build
-    API_BASE_URL=http://api:8080 npm start     # sets BODY_SIZE_LIMIT=100M
+    API_BASE_URL=http://api:8080 npm start     # sets BODY_SIZE_LIMIT=100M via cross-env
 
-`BODY_SIZE_LIMIT` matters: adapter-node rejects request bodies over 512 KB by default, which
-would reject real uploads (the API accepts up to 100 MB). Note that `npm start` uses POSIX
-`VAR=value` syntax; on Windows set `BODY_SIZE_LIMIT=100M` in the environment and run `node build`.
+Environment variables:
+
+- `API_BASE_URL` — where the proxy forwards `/api/*` (default `http://127.0.0.1:8080`).
+- `BODY_SIZE_LIMIT` — max request body adapter-node accepts. `npm start` sets it to `100M` through
+  `cross-env`, so it works the same in cmd.exe, PowerShell and POSIX shells. It matters: adapter-node
+  rejects bodies over 512 KB by default, which would reject real uploads (the API accepts up to
+  100 MB). If you run `node build` directly, set `BODY_SIZE_LIMIT=100M` yourself.
 
 ## Layout
 

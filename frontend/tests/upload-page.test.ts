@@ -53,6 +53,15 @@ describe('upload page', () => {
     await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'none'));
   });
 
+  it('offers the CLV-range selector only when the file has an amount column', async () => {
+    render(Page);
+    await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'a.csv', { type: 'text/csv' }));
+    expect(await screen.findByLabelText(/clv range/i)).toBeInTheDocument();
+    await pick(new File(['customer_id,transaction_date\n1,2024-01-01\n'], 'b.csv', { type: 'text/csv' }));
+    await waitFor(() => expect(screen.queryByLabelText(/clv range/i)).toBeNull());
+    expect(await screen.findByLabelText(/precision/i)).toBeInTheDocument();
+  });
+
   it('shows header problems and does not offer to upload', async () => {
     render(Page);
     await pick(new File(['id,date\n1,2024-01-01\n'], 'log.csv', { type: 'text/csv' }));
