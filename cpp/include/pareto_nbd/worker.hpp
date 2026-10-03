@@ -1,8 +1,11 @@
 #pragma once
 #include <atomic>
+#include <cstddef>
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/orm/DbClient.h>
 #include <string>
+#include <thread>
+#include <vector>
 #include "pareto_nbd/forecast.hpp"
 #include "pareto_nbd/ingest.hpp"
 #include "pareto_nbd/interval.hpp"
@@ -11,15 +14,55 @@
 
 namespace pareto_nbd {
 
-// Loads the job's CSV, runs the full estimation pipeline (ingest -> amortized Pareto/NBD ->
-// closed-form P(alive)/E[x*] -> Gamma-Gamma CLV), writes one forecast_results row per customer
-// (always, regardless of scoring success), and marks the job done or failed. Never throws --
-// every step (including the initial status update and upload_path lookup) runs inside one
-// catch-all; a failure is recorded as the job's error_reason (spec §6: worker exceptions mark
-// the job failed with a user-facing reason string, never a raw stack trace). Marking the job
-// failed is itself best-effort: if that also fails (e.g. job_id is not a valid UUID, or the
-// database is unreachable) the error is logged to stderr and swallowed.
+// Job lifecycle timing. A worker refreshes jobs.heartbeat_at every kHeartbeatSeconds while it
+// processes a job. The reaper fails a running job whose heartbeat (or, before the first beat,
+// started_at) is older than kJobLeaseSeconds, sweeping every kReaperIntervalSeconds. The lease
+// covers at least two missed beats, so a briefly slow database never reaps a live job.
+inline constexpr int kHeartbeatSeconds = 30;
+inline constexpr int kJobLeaseSeconds = 120;
+inline constexpr int kReaperIntervalSeconds = 30;
+static_assert(kJobLeaseSeconds >= 3 * kHeartbeatSeconds, "lease must cover two missed beats");
+
+// Customers are upserted and their forecast_results inserted this many per statement.
+inline constexpr size_t kResultWriteChunkSize = 5000;
+
+// The error_reason the reaper records on a job whose worker stopped heartbeating.
+inline const std::string kWorkerInterruptedReason = "worker interrupted, please resubmit";
+
+// kHeartbeatSeconds, overridable via PARETO_HEARTBEAT_S (a whole number in [1, 3600]; anything
+// else falls back to the default). Read on every call.
+int HeartbeatIntervalSeconds();
+// kJobLeaseSeconds, overridable via PARETO_JOB_LEASE_S (a whole number in [1, 86400]; anything
+// else falls back to the default). Read on every call.
+int JobLeaseSeconds();
+
+// Writes `line` plus a newline to stderr as one unit, under a process-wide mutex, so lines from
+// concurrent lane threads never interleave. Never throws.
+void LogLine(const std::string& line) noexcept;
+
+// Claims the job atomically (only a 'queued' job is claimed, so a duplicate delivery, or a job
+// that was failed or finished meanwhile, is skipped untouched), loads its CSV, runs the full
+// estimation pipeline (ingest -> Pareto/NBD fit -> closed-form P(alive)/E[x*] -> Gamma-Gamma
+// CLV), writes one forecast_results row per customer and marks the job done. The results and the
+// 'done' flip commit in ONE transaction, and only while the job is still 'running' (a job the
+// reaper failed meanwhile keeps no results). While it runs, a heartbeat thread refreshes
+// jobs.heartbeat_at every HeartbeatIntervalSeconds(); it is stopped and joined on every exit path
+// before the final status update. Never throws: every step runs inside one catch-all, and a
+// failure is recorded as the job's error_reason (spec Sec6) on a job that is still 'running'.
+// Marking the job failed is itself best-effort: if that also fails (e.g. job_id is not a valid
+// UUID, or the database is unreachable) the error is logged and swallowed.
 void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, UploadStorage& storage);
+
+// Fails every 'running' job whose last sign of life (the later of heartbeat_at and started_at,
+// or created_at for a legacy row with neither) is older than lease_seconds: status 'failed',
+// error_reason kWorkerInterruptedReason, completed_at now(), and its forecast_results rows
+// deleted, all in one statement. Returns how many jobs were reaped. Throws on a DB error.
+int ReapStaleJobs(drogon::orm::DbClientPtr db, int lease_seconds);
+
+// Runs ReapStaleJobs once immediately and then every interval_seconds until `stop` is true.
+// Errors are logged, never thrown.
+void RunReaperLoop(drogon::orm::DbClientPtr db, int lease_seconds, int interval_seconds,
+                   const std::atomic<bool>& stop);
 
 // One worker lane: repeatedly BLPOPs a job id from queue_key (waiting at most
 // poll_timeout_seconds per attempt) and runs ProcessOneJob on it, until `stop` becomes true
@@ -31,24 +74,65 @@ void RunWorkerLoop(drogon::nosql::RedisClientPtr redis, drogon::orm::DbClientPtr
                    UploadStorage& storage, const std::string& queue_key,
                    const std::atomic<bool>& stop, int poll_timeout_seconds = 5);
 
-// The per-cohort scoring + write step ProcessOneJob runs once it has already-ingested
-// features and an already-predicted population ParetoNbdParams (from AmortizedModel). Split
-// out from ProcessOneJob so tests can exercise the overflow and CLV logic directly with
-// hand-picked parameters (e.g. models/forecast_golden.json's known overflow case), without
-// depending on the real ONNX model happening to predict that exact (alpha, beta) from some
-// crafted CSV. Writes `customers` and `forecast_results` rows for job_id (one per customer,
-// always); does not touch the job's own status (ProcessOneJob marks it done/failed around this
-// call). Never throws for a per-customer ForecastOverflowError -- that customer's
-// forecast_results row is inserted with data_quality='forecast_unavailable' and placeholder
-// 0.0 values (see worker.cpp); additionally, x==0 customers who score successfully get
-// data_quality='insufficient_history'. A customer whose Gamma-Gamma CLV is not finite
-// (posterior_mean_nu's documented NaN when the posterior shape is <= 1) gets 0.0 CLV
-// placeholders and, if they would otherwise have been 'ok', data_quality='clv_unavailable'
-// (a more specific existing flag is kept). All others get 'ok'. An unrelated unexpected
-// exception (e.g. a DB error) propagates to the caller.
-// When `intervals` is non-null with a method other than None, a scorable customer with CLV gets
-// `clv_lower/upper = nu * count bounds`, widened to include `clv_point`; otherwise
+struct LaneCounts {
+    int fast = 2;
+    int slow = 1;
+};
+
+// Parses the PARETO_FAST_WORKERS / PARETO_SLOW_WORKERS values (nullptr or "" = unset). Each is a
+// whole decimal integer clamped to [1, 16]; unset or not a whole integer gives the default
+// (fast 2, slow 1). Neither lane can be disabled: the API routes every refit and every mid-sized
+// auto upload to the slow queue, so a slow lane must always exist (audit I2).
+LaneCounts ParseLaneCounts(const char* fast_value, const char* slow_value);
+
+// Starts counts.fast threads running RunWorkerLoop on fast_queue_key and counts.slow threads on
+// slow_queue_key, each with its own Redis client connected to redis_uri. Returns the started
+// threads (fast lanes first); the caller sets `stop` and joins them. If any Redis connection
+// fails, no thread is started and an empty vector is returned. `db`, `storage` and `stop` must
+// outlive the threads.
+std::vector<std::thread> StartLanes(const LaneCounts& counts, drogon::orm::DbClientPtr db,
+                                    UploadStorage& storage, const std::string& fast_queue_key,
+                                    const std::string& slow_queue_key,
+                                    const std::atomic<bool>& stop,
+                                    const std::string& redis_uri = kTestRedisUri,
+                                    int poll_timeout_seconds = 5);
+
+// One customer's computed forecast_results values (row i belongs to cohort.customer_id[i]).
+struct ForecastRow {
+    double expected_purchases = 0.0;
+    double p_alive = 0.0;
+    double clv_point = 0.0;
+    double clv_lower = 0.0;
+    double clv_upper = 0.0;
+    std::string data_quality;
+};
+
+// Everything ScoreCohortAndWriteResults writes for one cohort: one row per customer, plus the
+// cohort-level model_params JSON that every row shares.
+struct CohortForecast {
+    std::vector<ForecastRow> rows;
+    std::string model_params_json;
+};
+
+// The pure per-customer scoring step (no database access). For every customer: P(alive) and
+// E[x*] over the forecast horizon, and data_quality: 'forecast_unavailable' with 0.0
+// placeholders on ForecastOverflowError (pre-filtered once per cohort for x==0 customers), else
+// 'insufficient_history' for x==0, else 'ok'. CLV = nu * E[x*] from a cohort Gamma-Gamma fit when
+// the cohort has spend data; a non-finite CLV becomes 0.0 placeholders and, if the row would
+// otherwise be 'ok', 'clv_unavailable' (a more specific flag is kept). When `intervals` is
+// non-null with a method other than None, a scorable customer with CLV gets
+// clv_lower/upper = nu * count bounds, widened to include clv_point; otherwise
 // lower == upper == point.
+CohortForecast ComputeCohortForecast(const CustomerFeatures& cohort, const ParetoNbdParams& params,
+                                     const CountIntervals* intervals = nullptr);
+
+// ComputeCohortForecast, then the write: inside ONE transaction, customers are upserted and
+// forecast_results inserted in chunks of kResultWriteChunkSize (ON CONFLICT (job_id, customer_id)
+// DO NOTHING, so a rerun for the same job adds nothing). Any failure rolls the whole write back,
+// so no partial result set survives, and propagates to the caller. Does not touch the job's own
+// status (ProcessOneJob does that). Split out so tests can exercise the overflow and CLV logic
+// directly with hand-picked parameters. Customer ids within one cohort must be unique (ingest
+// guarantees it).
 void ScoreCohortAndWriteResults(const std::string& job_id, drogon::orm::DbClientPtr db,
                                  const CustomerFeatures& cohort, const ParetoNbdParams& params,
                                  const CountIntervals* intervals = nullptr);

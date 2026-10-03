@@ -94,3 +94,55 @@ TEST_CASE("GET /jobs/{id} returns null interval method/note for a fresh queued j
     REQUIRE(body["interval_method"].is_null());
     REQUIRE(body["interval_note"].is_null());
 }
+
+TEST_CASE("GET /jobs/{id} reports n_customers and whether a refit is possible", "[api][jobs][m1]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    // NULL n_customers / fit_method are bound as NULL text and cast.
+    auto insert = [&](const std::string& status, const std::string& fit_method,
+                      const std::string& n_customers) {
+        return db->execSqlSync(
+            "INSERT INTO jobs (business_id, status, upload_path, fit_method, n_customers) "
+            "VALUES ($1::uuid, $2, 'x', NULLIF($3, ''), NULLIF($4, '')::int) RETURNING id",
+            pareto_nbd::kDefaultBusinessId, status, fit_method, n_customers)[0]["id"]
+            .as<std::string>();
+    };
+    auto body_of = [](const std::string& id) {
+        return nlohmann::json::parse(GetJob(id)->getBody());
+    };
+
+    SECTION("a finished amortized job within the size limit can be refit") {
+        auto body = body_of(insert("done", "amortized", "500"));
+        REQUIRE(body["n_customers"] == 500);
+        REQUIRE(body["can_refit"] == true);
+    }
+    SECTION("a legacy job without a stored size can still be refit") {
+        auto body = body_of(insert("done", "amortized", ""));
+        REQUIRE(body["n_customers"].is_null());
+        REQUIRE(body["can_refit"] == true);
+    }
+    SECTION("an unfinished job cannot") {
+        for (const char* st : {"queued", "running", "failed"}) {
+            INFO(st);
+            REQUIRE(body_of(insert(st, "", "500"))["can_refit"] == false);
+        }
+    }
+    SECTION("an MCMC-fitted job cannot") {
+        REQUIRE(body_of(insert("done", "mcmc", "500"))["can_refit"] == false);
+    }
+    SECTION("a cohort above the MCMC limit cannot") {
+        auto body = body_of(insert("done", "amortized", "20001"));
+        REQUIRE(body["n_customers"] == 20001);
+        REQUIRE(body["can_refit"] == false);
+        REQUIRE(body_of(insert("done", "amortized", "20000"))["can_refit"] == true);
+    }
+    SECTION("a job with a refit already pending cannot") {
+        std::string src = insert("done", "amortized", "500");
+        db->execSqlSync(
+            "INSERT INTO jobs (business_id, status, upload_path, fit_mode, source_job_id) "
+            "VALUES ($1::uuid, 'queued', 'x', 'mcmc', $2::uuid)",
+            pareto_nbd::kDefaultBusinessId, src);
+        REQUIRE(body_of(src)["can_refit"] == false);
+    }
+}

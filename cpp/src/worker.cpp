@@ -12,8 +12,18 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <future>
 #include <iostream>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
 
 namespace pareto_nbd {
 namespace {
@@ -25,24 +35,218 @@ namespace {
 // this a per-job parameter (e.g. supplied on upload) rather than a library-wide constant.
 constexpr double kForecastHorizonWeeks = 26.0;
 
+// Parses a whole decimal integer (the entire string, optional leading '-'). nullopt for
+// nullptr, "", trailing junk ("3x", "2.5") or out-of-range input.
+std::optional<long long> ParseWholeNumber(const char* v) {
+    if (v == nullptr || *v == '\0') return std::nullopt;
+    const char* end = v + std::strlen(v);
+    long long out = 0;
+    auto [ptr, ec] = std::from_chars(v, end, out);
+    if (ec != std::errc() || ptr != end) return std::nullopt;
+    return out;
+}
+
+// An env var holding a whole number of seconds in [1, max]; `fallback` otherwise.
+int EnvSeconds(const char* name, int fallback, int max) {
+    auto n = ParseWholeNumber(std::getenv(name));
+    if (!n || *n < 1 || *n > max) return fallback;
+    return static_cast<int>(*n);
+}
+
+int ParseLaneCount(const char* value, int fallback) {
+    auto n = ParseWholeNumber(value);
+    if (!n) return fallback;
+    return static_cast<int>((std::min)(16LL, (std::max)(1LL, *n)));
+}
+
 // Best-effort: marking a job failed can itself fail -- e.g. job_id isn't even a syntactically
 // valid UUID (a malformed id pushed onto the queue makes the ::uuid cast throw), or the DB
 // connection is the very thing that broke. Either way, the failure is logged and swallowed
 // here: ProcessOneJob's contract is that it never throws, and a worker process that exits
-// over one bad job stops processing every other job too.
+// over one bad job stops processing every other job too. Only a job this worker still holds
+// ('running') is marked: a job the reaper already failed keeps the reaper's reason.
 void MarkFailedBestEffort(drogon::orm::DbClientPtr db, const std::string& job_id,
                           const std::string& reason) noexcept {
     try {
         db->execSqlSync(
             "UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now() "
-            "WHERE id = $1::uuid",
+            "WHERE id = $1::uuid AND status = 'running'",
             job_id, reason);
     } catch (const std::exception& e) {
-        std::cerr << "worker: could not mark job '" << job_id << "' failed (" << e.what()
-                  << "); original failure: " << reason << "\n";
+        LogLine("worker: could not mark job '" + job_id + "' failed (" + e.what() +
+                "); original failure: " + reason);
     } catch (...) {
-        std::cerr << "worker: could not mark job '" << job_id
-                  << "' failed (unknown error); original failure: " << reason << "\n";
+        LogLine("worker: could not mark job '" + job_id +
+                "' failed (unknown error); original failure: " + reason);
+    }
+}
+
+// Refreshes jobs.heartbeat_at every interval while a job is being processed, from its own
+// thread. Each beat is fired asynchronously and never waited on, so the thread never blocks on
+// the database: Stop() (and the destructor) returns promptly even while the job's own
+// transaction holds the only pooled connection. A beat only touches a job that is still
+// 'running', so a late beat can never revive a finished or reaped job.
+class JobHeartbeat {
+public:
+    JobHeartbeat(drogon::orm::DbClientPtr db, std::string job_id, int interval_seconds)
+        : db_(std::move(db)), job_id_(std::move(job_id)), interval_(interval_seconds) {
+        thread_ = std::thread([this] { Run(); });
+    }
+    JobHeartbeat(const JobHeartbeat&) = delete;
+    JobHeartbeat& operator=(const JobHeartbeat&) = delete;
+    ~JobHeartbeat() { Stop(); }
+
+    // Idempotent; after it returns no further beat is sent.
+    void Stop() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void Run() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!cv_.wait_for(lock, interval_, [this] { return stop_; })) {
+            try {
+                const std::string id = job_id_;
+                db_->execSqlAsync(
+                    "UPDATE jobs SET heartbeat_at = now() WHERE id = $1::uuid AND status = 'running'",
+                    [](const drogon::orm::Result&) {},
+                    [id](const drogon::orm::DrogonDbException& e) {
+                        LogLine("worker: heartbeat for job '" + id + "' failed: " + e.base().what());
+                    },
+                    id);
+            } catch (const std::exception& e) {
+                LogLine("worker: heartbeat for job '" + job_id_ + "' failed: " + e.what());
+            } catch (...) {
+            }
+        }
+    }
+
+    drogon::orm::DbClientPtr db_;
+    std::string job_id_;
+    std::chrono::seconds interval_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
+// Thrown inside the result transaction when the job is no longer 'running' (the reaper failed
+// it while this worker was still busy): the transaction rolls back, so the job keeps no results.
+class JobNoLongerRunning : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// A Postgres array literal ({"a","b"}) of v[begin, end), every element quoted with '"' and '\'
+// escaped, bound as one text parameter and cast to text[] in SQL.
+std::string PgTextArray(const std::vector<std::string>& v, size_t begin, size_t end) {
+    std::string out = "{";
+    for (size_t i = begin; i < end; ++i) {
+        if (i > begin) out.push_back(',');
+        out.push_back('"');
+        for (char c : v[i]) {
+            if (c == '"' || c == '\\') out.push_back('\\');
+            out.push_back(c);
+        }
+        out.push_back('"');
+    }
+    out.push_back('}');
+    return out;
+}
+
+// A float8[] literal of one ForecastRow field. Shortest round-trip formatting, so every value
+// arrives in Postgres bit-for-bit identical to the double the per-row binary binding used to send.
+std::string PgFloatArray(const std::vector<ForecastRow>& rows, double ForecastRow::*field,
+                         size_t begin, size_t end) {
+    std::string out = "{";
+    char buf[64];
+    for (size_t i = begin; i < end; ++i) {
+        if (i > begin) out.push_back(',');
+        const double value = rows[i].*field;
+        if (std::isnan(value)) {
+            out += "NaN";
+        } else if (std::isinf(value)) {
+            out += value > 0 ? "Infinity" : "-Infinity";
+        } else {
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+            if (ec != std::errc()) throw std::runtime_error("could not format a result value");
+            out.append(buf, ptr);
+        }
+    }
+    out.push_back('}');
+    return out;
+}
+
+std::string PgQualityArray(const std::vector<ForecastRow>& rows, size_t begin, size_t end) {
+    std::vector<std::string> q;
+    q.reserve(end - begin);
+    for (size_t i = begin; i < end; ++i) q.push_back(rows[i].data_quality);
+    return PgTextArray(q, 0, q.size());
+}
+
+// One round trip per chunk: upsert the chunk's customers (RETURNING their ids) and insert their
+// forecast_results joined on the external id. $1 business, $2 job, $3 external ids, $4 the shared
+// model_params, $5-$9 the numeric columns, $10 data_quality -- arrays aligned by position.
+constexpr const char* kWriteChunkSql =
+    "WITH up AS ("
+    " INSERT INTO customers (business_id, external_customer_id, first_seen_job_id)"
+    " SELECT $1::uuid, ext, $2::uuid FROM unnest($3::text[]) AS ext"
+    " ON CONFLICT (business_id, external_customer_id)"
+    " DO UPDATE SET external_customer_id = EXCLUDED.external_customer_id"
+    " RETURNING external_customer_id, id) "
+    "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, clv_point,"
+    " clv_lower, clv_upper, model_params, data_quality) "
+    "SELECT $2::uuid, up.id, u.ep, u.pa, u.cp, u.cl, u.cu, $4::jsonb, u.dq "
+    "FROM unnest($3::text[], $5::float8[], $6::float8[], $7::float8[], $8::float8[],"
+    " $9::float8[], $10::text[]) AS u(ext, ep, pa, cp, cl, cu, dq) "
+    "JOIN up ON up.external_customer_id = u.ext "
+    "ON CONFLICT (job_id, customer_id) DO NOTHING";
+
+// Writes a computed cohort forecast for job_id inside one transaction, kResultWriteChunkSize
+// customers per statement. `before_commit` (optional) runs inside the same transaction after the
+// last chunk; if it or any chunk throws, everything is rolled back and the exception propagates.
+// Returns only once the COMMIT is acknowledged.
+void WriteCohortForecast(const std::string& job_id, drogon::orm::DbClientPtr db,
+                         const CustomerFeatures& cohort, const CohortForecast& forecast,
+                         const std::function<void(drogon::orm::DbClient&)>& before_commit) {
+    const size_t n = cohort.customer_id.size();
+    if (forecast.rows.size() != n) {
+        throw std::logic_error("forecast rows do not match the cohort");
+    }
+    auto trans = db->newTransaction();
+    auto committed = std::make_shared<std::promise<bool>>();
+    auto commit_result = committed->get_future();
+    trans->setCommitCallback([committed](bool ok) { committed->set_value(ok); });
+    try {
+        for (size_t begin = 0; begin < n; begin += kResultWriteChunkSize) {
+            const size_t end = (std::min)(n, begin + kResultWriteChunkSize);
+            const auto& rows = forecast.rows;
+            trans->execSqlSync(kWriteChunkSql, kDefaultBusinessId, job_id,
+                               PgTextArray(cohort.customer_id, begin, end),
+                               forecast.model_params_json,
+                               PgFloatArray(rows, &ForecastRow::expected_purchases, begin, end),
+                               PgFloatArray(rows, &ForecastRow::p_alive, begin, end),
+                               PgFloatArray(rows, &ForecastRow::clv_point, begin, end),
+                               PgFloatArray(rows, &ForecastRow::clv_lower, begin, end),
+                               PgFloatArray(rows, &ForecastRow::clv_upper, begin, end),
+                               PgQualityArray(rows, begin, end));
+        }
+        if (before_commit) before_commit(*trans);
+    } catch (...) {
+        trans->rollback();
+        throw;
+    }
+    trans.reset();  // the last reference: Drogon sends COMMIT now
+    if (commit_result.wait_for(std::chrono::minutes(5)) != std::future_status::ready) {
+        throw std::runtime_error("timed out waiting for the forecast results to commit");
+    }
+    if (!commit_result.get()) {
+        throw std::runtime_error("could not commit the forecast results");
     }
 }
 
@@ -51,9 +255,27 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
 
 }  // namespace
 
-void ScoreCohortAndWriteResults(const std::string& job_id, drogon::orm::DbClientPtr db,
-                                 const CustomerFeatures& cohort, const ParetoNbdParams& params,
-                                 const CountIntervals* intervals) {
+int HeartbeatIntervalSeconds() { return EnvSeconds("PARETO_HEARTBEAT_S", kHeartbeatSeconds, 3600); }
+
+int JobLeaseSeconds() { return EnvSeconds("PARETO_JOB_LEASE_S", kJobLeaseSeconds, 86400); }
+
+void LogLine(const std::string& line) noexcept {
+    static std::mutex log_mutex;
+    try {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        std::cerr << line << '\n';
+        std::cerr.flush();
+    } catch (...) {
+    }
+}
+
+LaneCounts ParseLaneCounts(const char* fast_value, const char* slow_value) {
+    const LaneCounts defaults;
+    return {ParseLaneCount(fast_value, defaults.fast), ParseLaneCount(slow_value, defaults.slow)};
+}
+
+CohortForecast ComputeCohortForecast(const CustomerFeatures& cohort, const ParetoNbdParams& params,
+                                     const CountIntervals* intervals) {
     // Checked ONCE per cohort, not per customer. alpha/beta are population-level
     // parameters (identical for every customer in this cohort); t_x=0 is the
     // hardest-to-converge case for the hypergeometric series inside p_alive, and every
@@ -82,15 +304,16 @@ void ScoreCohortAndWriteResults(const std::string& job_id, drogon::orm::DbClient
         }
     }
 
-    for (size_t i = 0; i < cohort.customer_id.size(); ++i) {
-        auto cust_rows = db->execSqlSync(
-            "INSERT INTO customers (business_id, external_customer_id, first_seen_job_id) "
-            "VALUES ($1::uuid, $2, $3::uuid) "
-            "ON CONFLICT (business_id, external_customer_id) DO UPDATE SET external_customer_id = EXCLUDED.external_customer_id "
-            "RETURNING id",
-            kDefaultBusinessId, cohort.customer_id[i], job_id);
-        std::string customer_id = cust_rows[0]["id"].as<std::string>();
+    CohortForecast out;
+    nlohmann::json model_params{{"r", params.r}, {"alpha", params.alpha},
+                                 {"s", params.s}, {"beta", params.beta}};
+    if (have_clv) {
+        model_params["gamma_gamma"] = {{"p", gg.p}, {"q", gg.q}, {"v", gg.v}};
+    }
+    out.model_params_json = model_params.dump();
+    out.rows.reserve(cohort.customer_id.size());
 
+    for (size_t i = 0; i < cohort.customer_id.size(); ++i) {
         // p_alive and expected_purchases are the real closed-form Pareto/NBD quantities
         // (forecast.hpp, Task 6b, independently verified to ~1e-12 relative accuracy). A
         // customer can still fail to score if this particular (alpha, beta, t_x)
@@ -168,40 +391,37 @@ void ScoreCohortAndWriteResults(const std::string& job_id, drogon::orm::DbClient
             }
         }
 
-        nlohmann::json model_params{{"r", params.r}, {"alpha", params.alpha},
-                                     {"s", params.s}, {"beta", params.beta}};
-        if (have_clv) {
-            model_params["gamma_gamma"] = {{"p", gg.p}, {"q", gg.q}, {"v", gg.v}};
-        }
-
-        db->execSqlSync(
-            "INSERT INTO forecast_results "
-            "(job_id, customer_id, expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params, data_quality) "
-            "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::jsonb, $9) "
-            "ON CONFLICT (job_id, customer_id) DO NOTHING",
-            job_id, customer_id, expected_purchases_value, p_alive_value, clv_point,
-            clv_lower, clv_upper, model_params.dump(), data_quality);
+        out.rows.push_back({expected_purchases_value, p_alive_value, clv_point, clv_lower,
+                            clv_upper, std::move(data_quality)});
     }
+    return out;
+}
+
+void ScoreCohortAndWriteResults(const std::string& job_id, drogon::orm::DbClientPtr db,
+                                 const CustomerFeatures& cohort, const ParetoNbdParams& params,
+                                 const CountIntervals* intervals) {
+    WriteCohortForecast(job_id, db, cohort, ComputeCohortForecast(cohort, params, intervals),
+                        nullptr);
 }
 
 void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, UploadStorage& storage) {
     if (!db) {
-        std::cerr << "worker: no database client, cannot process job '" << job_id << "'\n";
+        LogLine("worker: no database client, cannot process job '" + job_id + "'");
         return;
     }
-    // EVERY step -- the 'running' status update, the upload_path lookup, ingestion, model
-    // load/inference, forecasting, CLV and the Postgres writes -- runs inside this one
-    // try/catch. Before this, the status update and the SELECT ran outside any try, so a
-    // malformed job id on the queue (::uuid cast error) escaped ProcessOneJob and killed the
-    // whole worker process. Per spec Sec6 an unexpected exception marks the job failed with a
-    // reason (best-effort -- see MarkFailedBestEffort), never crashes the worker.
+    // EVERY step -- the claim, ingestion, model load/inference, forecasting, CLV and the
+    // Postgres writes -- runs inside this one try/catch. A malformed job id on the queue
+    // (::uuid cast error) must never escape and kill the whole worker process. Per spec Sec6 an
+    // unexpected exception marks the job failed with a reason (best-effort -- see
+    // MarkFailedBestEffort), never crashes the worker. The heartbeat (a local of
+    // ProcessOneJobUnguarded) is already stopped and joined when a handler below runs.
     try {
         ProcessOneJobUnguarded(job_id, db, storage);
     } catch (const std::exception& e) {
-        std::cerr << "worker: job '" << job_id << "' failed: " << e.what() << "\n";
+        LogLine("worker: job '" + job_id + "' failed: " + e.what());
         MarkFailedBestEffort(db, job_id, e.what());
     } catch (...) {
-        std::cerr << "worker: job '" << job_id << "' failed with a non-standard exception\n";
+        LogLine("worker: job '" + job_id + "' failed with a non-standard exception");
         MarkFailedBestEffort(db, job_id, "internal error");
     }
 }
@@ -210,11 +430,21 @@ namespace {
 
 void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr db,
                             UploadStorage& storage) {
-    db->execSqlSync("UPDATE jobs SET status = 'running' WHERE id = $1::uuid", job_id);
+    // Atomic claim: only a 'queued' job flips to 'running'. A duplicate delivery of the same id,
+    // a job the API already marked failed (e.g. a late RPUSH after an enqueue timeout), a job
+    // another lane is running, or a finished one all come back empty and are left untouched.
+    auto job_rows = db->execSqlSync(
+        "UPDATE jobs SET status = 'running', started_at = now(), heartbeat_at = now() "
+        "WHERE id = $1::uuid AND status = 'queued' "
+        "RETURNING upload_path, fit_mode, interval_mode",
+        job_id);
+    if (job_rows.empty()) {
+        LogLine("worker: job '" + job_id +
+                "' is not queued (unknown, already claimed, finished or failed), skipping");
+        return;
+    }
+    JobHeartbeat heartbeat(db, job_id, HeartbeatIntervalSeconds());
 
-    auto job_rows =
-        db->execSqlSync("SELECT upload_path, fit_mode, interval_mode FROM jobs WHERE id = $1::uuid", job_id);
-    if (job_rows.empty()) { return; }  // job vanished; nothing sensible to do
     std::string csv_path = storage.GetPath(job_rows[0]["upload_path"].as<std::string>());
     const FitMode mode =
         ParseFitMode(job_rows[0]["fit_mode"].as<std::string>()).value_or(FitMode::Auto);
@@ -227,6 +457,7 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
     } catch (const IngestError& e) {
         // A bad upload is an expected, user-facing failure -- recorded with ingest's own
         // message. Anything else thrown from here on propagates to ProcessOneJob's catch-all.
+        heartbeat.Stop();
         MarkFailedBestEffort(db, job_id, e.what());
         return;
     }
@@ -279,16 +510,65 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
     CountIntervals intervals = ComputeCountIntervals(
         effective_mode, csv_path, cohort, params, fit_amortized, kForecastHorizonWeeks);
     if (!no_clv_note.empty()) intervals.note = no_clv_note;
-    ScoreCohortAndWriteResults(job_id, db, cohort, params, &intervals);
 
-    db->execSqlSync(
-        "UPDATE jobs SET status = 'done', completed_at = now(), fit_method = $2, "
-        "fit_note = NULLIF($3, ''), mcmc_draws_path = NULLIF($4, ''), "
-        "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, '') WHERE id = $1::uuid",
-        job_id, fit_method, fit_note, draws_key, ToString(intervals.method), intervals.note);
+    const CohortForecast forecast = ComputeCohortForecast(cohort, params, &intervals);
+    // The results and the 'done' flip commit together, and only if this worker still holds the
+    // job: if the reaper failed it meanwhile, the transaction rolls back and nothing is kept.
+    WriteCohortForecast(job_id, db, cohort, forecast, [&](drogon::orm::DbClient& tx) {
+        heartbeat.Stop();
+        auto updated = tx.execSqlSync(
+            "UPDATE jobs SET status = 'done', completed_at = now(), fit_method = $2, "
+            "fit_note = NULLIF($3, ''), mcmc_draws_path = NULLIF($4, ''), "
+            "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, '') "
+            "WHERE id = $1::uuid AND status = 'running'",
+            job_id, fit_method, fit_note, draws_key, ToString(intervals.method), intervals.note);
+        if (updated.affectedRows() == 0) {
+            throw JobNoLongerRunning("job is no longer running (reaped after its lease expired); "
+                                     "results discarded");
+        }
+    });
 }
 
 }  // namespace
+
+int ReapStaleJobs(drogon::orm::DbClientPtr db, int lease_seconds) {
+    // One statement: the status flip and the cleanup of any partial results happen together.
+    // GREATEST ignores NULLs, so a job that has not beaten yet is judged by started_at, and a
+    // job is never reaped before it is at least a lease old.
+    auto r = db->execSqlSync(
+        "WITH reaped AS ("
+        " UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now()"
+        " WHERE status = 'running'"
+        " AND COALESCE(GREATEST(heartbeat_at, started_at), created_at)"
+        "     < now() - $1::int * interval '1 second'"
+        " RETURNING id), "
+        "cleared AS (DELETE FROM forecast_results WHERE job_id IN (SELECT id FROM reaped)) "
+        "SELECT count(*)::int AS n FROM reaped",
+        lease_seconds, kWorkerInterruptedReason);
+    return r[0]["n"].as<int>();
+}
+
+void RunReaperLoop(drogon::orm::DbClientPtr db, int lease_seconds, int interval_seconds,
+                   const std::atomic<bool>& stop) {
+    while (!stop.load()) {
+        try {
+            const int n = ReapStaleJobs(db, lease_seconds);
+            if (n > 0) {
+                LogLine("worker: reaper failed " + std::to_string(n) +
+                        " job(s) whose worker stopped heartbeating");
+            }
+        } catch (const std::exception& e) {
+            LogLine(std::string("worker: reaper sweep failed (continuing): ") + e.what());
+        } catch (...) {
+            LogLine("worker: reaper sweep failed with a non-standard error (continuing)");
+        }
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(interval_seconds);
+        while (!stop.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    }
+}
 
 void RunWorkerLoop(drogon::nosql::RedisClientPtr redis, drogon::orm::DbClientPtr db,
                    UploadStorage& storage, const std::string& queue_key,
@@ -300,14 +580,42 @@ void RunWorkerLoop(drogon::nosql::RedisClientPtr redis, drogon::orm::DbClientPtr
         try {
             auto job_id = DequeueJob(redis, poll_timeout_seconds, queue_key);
             if (!job_id) { continue; }
-            std::cout << "worker[" << queue_key << "]: processing job " << *job_id << "\n";
+            LogLine("worker[" + queue_key + "]: processing job " + *job_id);
             ProcessOneJob(*job_id, db, storage);
         } catch (const std::exception& e) {
-            std::cerr << "worker: unexpected error in job loop (continuing): " << e.what() << "\n";
+            LogLine(std::string("worker: unexpected error in job loop (continuing): ") + e.what());
         } catch (...) {
-            std::cerr << "worker: unexpected non-standard error in job loop (continuing)\n";
+            LogLine("worker: unexpected non-standard error in job loop (continuing)");
         }
     }
+}
+
+std::vector<std::thread> StartLanes(const LaneCounts& counts, drogon::orm::DbClientPtr db,
+                                    UploadStorage& storage, const std::string& fast_queue_key,
+                                    const std::string& slow_queue_key,
+                                    const std::atomic<bool>& stop, const std::string& redis_uri,
+                                    int poll_timeout_seconds) {
+    // Each lane thread blocks in BLPOP, so each owns its own Redis client. Connect them all
+    // before starting any thread, so a failure leaves nothing running.
+    const int total = counts.fast + counts.slow;
+    std::vector<drogon::nosql::RedisClientPtr> clients;
+    for (int i = 0; i < total; ++i) {
+        auto redis = ConnectRedis(redis_uri);
+        if (!redis) {
+            LogLine("worker: Redis unreachable at " + redis_uri);
+            return {};
+        }
+        clients.push_back(redis);
+    }
+    std::vector<std::thread> threads;
+    for (int i = 0; i < total; ++i) {
+        std::string queue = i < counts.fast ? fast_queue_key : slow_queue_key;
+        threads.emplace_back([redis = clients[static_cast<size_t>(i)], db, &storage,
+                              queue = std::move(queue), &stop, poll_timeout_seconds] {
+            RunWorkerLoop(redis, db, storage, queue, stop, poll_timeout_seconds);
+        });
+    }
+    return threads;
 }
 
 }  // namespace pareto_nbd

@@ -240,11 +240,13 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
 
+            // n_customers (from the validation parse) lets the refit handler and GET /jobs/{id}
+            // refuse an MCMC refit that could never run (above kMcmcMaxCustomers).
             auto rows = db->execSqlSync(
-                "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode) "
-                "VALUES ($1::uuid, 'queued', $2, $3, $4) RETURNING id",
+                "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode, "
+                "n_customers) VALUES ($1::uuid, 'queued', $2, $3, $4, $5::bigint) RETURNING id",
                 pareto_nbd::kDefaultBusinessId, key, pareto_nbd::ToString(*mode),
-                pareto_nbd::ToString(*imode));
+                pareto_nbd::ToString(*imode), static_cast<int64_t>(n_customers));
             file_guard.armed = false;
             std::string job_id = rows[0]["id"].as<std::string>();
 
@@ -277,8 +279,13 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
             auto rows = db->execSqlSync(
-                "SELECT status, error_reason, fit_mode, fit_method, fit_note, "
-                "interval_mode, interval_method, interval_note, source_job_id::text AS source_job_id FROM jobs WHERE id = $1::uuid", id);
+                "SELECT j.status, j.error_reason, j.fit_mode, j.fit_method, j.fit_note, "
+                "j.interval_mode, j.interval_method, j.interval_note, "
+                "j.source_job_id::text AS source_job_id, j.n_customers, "
+                "EXISTS (SELECT 1 FROM jobs r WHERE r.source_job_id = j.id "
+                "        AND r.status IN ('queued','running')) AS refit_pending "
+                "FROM jobs j WHERE j.id = $1::uuid",
+                id);
             if (rows.empty()) {
                 callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
                 return;
@@ -298,6 +305,19 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             body["interval_method"] = nullable("interval_method");
             body["interval_note"] = nullable("interval_note");
             body["source_job_id"] = nullable("source_job_id");
+            // n_customers is NULL for jobs created before it was stored; such a job is treated as
+            // within the MCMC size limit (the refit handler does the same).
+            const bool has_size = !rows[0]["n_customers"].isNull();
+            const int64_t n_customers = has_size ? rows[0]["n_customers"].as<int64_t>() : 0;
+            body["n_customers"] = has_size ? nlohmann::json(n_customers) : nlohmann::json(nullptr);
+            // Mirrors the refit handler's checks (except the upload-still-exists one, which the
+            // handler still reports as a 409).
+            body["can_refit"] =
+                rows[0]["status"].as<std::string>() == "done" &&
+                (rows[0]["fit_method"].isNull() ||
+                 rows[0]["fit_method"].as<std::string>() != "mcmc") &&
+                (!has_size || n_customers <= static_cast<int64_t>(pareto_nbd::kMcmcMaxCustomers)) &&
+                !rows[0]["refit_pending"].as<bool>();
             callback(JsonResponse(body, drogon::k200OK));
         },
         {drogon::Get});
@@ -316,7 +336,9 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
             auto rows = db->execSqlSync(
-                "SELECT status, upload_path, fit_method, interval_mode FROM jobs WHERE id = $1::uuid", id);
+                "SELECT status, upload_path, fit_method, interval_mode, n_customers "
+                "FROM jobs WHERE id = $1::uuid",
+                id);
             if (rows.empty()) {
                 callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
                 return;
@@ -332,6 +354,16 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                                        drogon::k409Conflict));
                 return;
             }
+            // Above the hard MCMC ceiling the refit would only fall back to the same amortized
+            // fit (with a note) after occupying the slow lane, and the UI would offer it again.
+            // A job without a stored size (created before n_customers existed) is allowed.
+            if (!rows[0]["n_customers"].isNull() &&
+                rows[0]["n_customers"].as<int64_t>() >
+                    static_cast<int64_t>(pareto_nbd::kMcmcMaxCustomers)) {
+                callback(JsonResponse({{"error", "this cohort is too large for the high-precision fit"}},
+                                       drogon::k409Conflict));
+                return;
+            }
             // The refit re-reads the original upload, so fail fast (before inserting a job that
             // is certain to fail in the worker) if that file is gone.
             if (!storage->Exists(rows[0]["upload_path"].as<std::string>())) {
@@ -339,22 +371,31 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                                        drogon::k409Conflict));
                 return;
             }
-            // The worker is a single synchronous loop, so each refit blocks every job behind
-            // it. One pending refit per source job keeps repeated clicks from piling them up.
-            auto pending = db->execSqlSync(
-                "SELECT 1 FROM jobs WHERE source_job_id = $1::uuid AND status IN ('queued','running') LIMIT 1",
-                id);
-            if (!pending.empty()) {
+            // One pending refit per source job, so repeated clicks (or two tabs) cannot pile
+            // refits up on the slow lane. Enforced by the partial unique index
+            // jobs_one_pending_refit (db/schema.sql) rather than a check-then-insert, which two
+            // concurrent requests could both pass: the losing INSERT raises a unique violation.
+            std::string new_id;
+            try {
+                auto ins = db->execSqlSync(
+                    "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode, "
+                    "source_job_id, n_customers) "
+                    "SELECT $1::uuid, 'queued', upload_path, 'mcmc', interval_mode, id, n_customers "
+                    "FROM jobs WHERE id = $2::uuid RETURNING id",
+                    pareto_nbd::kDefaultBusinessId, id);
+                new_id = ins[0]["id"].as<std::string>();
+            } catch (const drogon::orm::Failure& e) {
+                // Drogon's Postgres driver reports server errors as a plain Failure carrying only
+                // the message (no SQLSTATE), so the violation is recognised by the index name,
+                // which Postgres always quotes in the message whatever the server locale.
+                if (std::string_view(e.what()).find("jobs_one_pending_refit") ==
+                    std::string_view::npos) {
+                    throw;
+                }
                 callback(JsonResponse({{"error", "a refit of this job is already in progress"}},
                                        drogon::k409Conflict));
                 return;
             }
-            auto ins = db->execSqlSync(
-                "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode, source_job_id) "
-                "VALUES ($1::uuid, 'queued', $2, 'mcmc', $3, $4::uuid) RETURNING id",
-                pareto_nbd::kDefaultBusinessId, rows[0]["upload_path"].as<std::string>(),
-                rows[0]["interval_mode"].as<std::string>(), id);
-            std::string new_id = ins[0]["id"].as<std::string>();
             if (auto fail = EnqueueOrFailResponse(db, redis, slow_queue_key, new_id)) {
                 callback(fail);
                 return;

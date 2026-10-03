@@ -352,3 +352,23 @@ TEST_CASE("POST /uploads keeps the file when enqueueing fails, because the job r
     REQUIRE(std::filesystem::exists("./data/test_server_uploads/" +
                                     rows[0]["upload_path"].as<std::string>()));
 }
+
+TEST_CASE("POST /uploads stores the cohort size on the job", "[api][uploads][m1]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+
+    auto response = PostUpload(
+        "customer_id,transaction_date,amount\n"
+        "A,2024-01-01,10.0\nA,2024-01-08,5.0\nB,2024-01-02,3.0\nC,2024-01-03,4.0\n",
+        "?fit_mode=fast");
+    REQUIRE(response->getStatusCode() == drogon::k200OK);
+    std::string job_id = nlohmann::json::parse(response->getBody())["job_id"];
+    auto dequeued = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey);
+    REQUIRE(dequeued.has_value());
+    REQUIRE(*dequeued == job_id);
+
+    auto rows = db->execSqlSync("SELECT n_customers FROM jobs WHERE id = $1::uuid", job_id);
+    REQUIRE(rows[0]["n_customers"].as<int>() == 3);
+}

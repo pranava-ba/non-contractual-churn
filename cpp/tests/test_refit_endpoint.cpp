@@ -3,6 +3,8 @@
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <thread>
+#include <vector>
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/queue.hpp"
 #include "pareto_nbd/storage.hpp"
@@ -124,4 +126,105 @@ TEST_CASE("POST /jobs/{id}/refit returns 409 when the original upload is gone", 
     auto n = db->execSqlSync("SELECT count(*) AS n FROM jobs WHERE source_job_id = $1::uuid", src);
     REQUIRE(n[0]["n"].as<int>() == 0);
     REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestSlowJobQueueKey).has_value());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hardening Task 2 (M1): one pending refit enforced by the database, size gate, n_customers.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+std::string InsertDoneJobWithSize(drogon::orm::DbClientPtr db, const std::string& upload_path,
+                                  int n_customers) {
+    return db->execSqlSync(
+        "INSERT INTO jobs (business_id, status, upload_path, n_customers) "
+        "VALUES ($1::uuid, 'done', $2, $3::int) RETURNING id",
+        pareto_nbd::kDefaultBusinessId, upload_path, n_customers)[0]["id"].as<std::string>();
+}
+// Thread-safe variant of PostRefit (no Catch2 assertions off the main thread): the status code,
+// or 0 when the request itself failed.
+int PostRefitStatus(const std::string& id) {
+    auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Post);
+    req->setPath("/jobs/" + id + "/refit");
+    auto [result, response] = client->sendRequest(req, 10.0);
+    if (result != drogon::ReqResult::Ok) return 0;
+    return static_cast<int>(response->getStatusCode());
+}
+}  // namespace
+
+TEST_CASE("the database allows at most one pending refit per source job", "[api][refit][m1]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    std::string src = InsertJob(db, "done");
+    auto insert_refit = [&](const std::string& status) {
+        db->execSqlSync(
+            "INSERT INTO jobs (business_id, status, upload_path, fit_mode, source_job_id) "
+            "VALUES ($1::uuid, $2, 'uploads/x.csv', 'mcmc', $3::uuid)",
+            pareto_nbd::kDefaultBusinessId, status, src);
+    };
+    insert_refit("done");    // finished refits never count
+    insert_refit("failed");
+    insert_refit("queued");
+    REQUIRE_THROWS(insert_refit("queued"));
+    REQUIRE_THROWS(insert_refit("running"));
+}
+
+TEST_CASE("concurrent refit requests queue exactly one refit", "[api][refit][m1]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    StoreUpload("uploads/x.csv");
+    std::string src = InsertJob(db, "done");
+
+    constexpr int kRequests = 8;
+    std::vector<int> codes(kRequests, -1);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kRequests; ++i) {
+        threads.emplace_back([&, i] { codes[i] = PostRefitStatus(src); });
+    }
+    for (auto& t : threads) t.join();
+    // Drain whatever was queued before asserting.
+    int queued = 0;
+    while (pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestSlowJobQueueKey)) ++queued;
+
+    int ok = 0, conflict = 0;
+    for (int c : codes) {
+        if (c == 200) ++ok;
+        else if (c == 409) ++conflict;
+    }
+    REQUIRE(ok == 1);
+    REQUIRE(conflict == kRequests - 1);
+    REQUIRE(queued == 1);
+    auto n = db->execSqlSync("SELECT count(*) AS n FROM jobs WHERE source_job_id = $1::uuid", src);
+    REQUIRE(n[0]["n"].as<int>() == 1);
+}
+
+TEST_CASE("POST /jobs/{id}/refit refuses a cohort above the MCMC size limit", "[api][refit][m1]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    StoreUpload("uploads/x.csv");
+
+    std::string big = InsertDoneJobWithSize(db, "uploads/x.csv", 20001);
+    auto resp = PostRefit(big);
+    REQUIRE(resp->getStatusCode() == drogon::k409Conflict);
+    REQUIRE(nlohmann::json::parse(resp->getBody())["error"] ==
+            "this cohort is too large for the high-precision fit");
+    REQUIRE(db->execSqlSync("SELECT count(*) AS n FROM jobs WHERE source_job_id = $1::uuid",
+                            big)[0]["n"].as<int>() == 0);
+
+    // Exactly at the limit is still allowed, and the refit inherits the cohort size.
+    std::string edge = InsertDoneJobWithSize(db, "uploads/x.csv", 20000);
+    auto ok = PostRefit(edge);
+    REQUIRE(ok->getStatusCode() == drogon::k200OK);
+    std::string new_id = nlohmann::json::parse(ok->getBody())["job_id"];
+    REQUIRE(db->execSqlSync("SELECT n_customers FROM jobs WHERE id = $1::uuid",
+                            new_id)[0]["n_customers"].as<int>() == 20000);
+    auto dequeued = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestSlowJobQueueKey);
+    REQUIRE(dequeued.has_value());
+    REQUIRE(*dequeued == new_id);
 }

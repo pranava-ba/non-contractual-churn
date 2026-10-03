@@ -9,6 +9,39 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app hardening (Task 2): job lifecycle, transactional writes, lane config
+- **Atomic claim (audit I1).** The worker claims a job with
+  `UPDATE jobs SET status='running', started_at=now(), heartbeat_at=now() WHERE id=$1 AND status='queued' RETURNING ...`.
+  A job that is not `queued` (a duplicate queue delivery, a job the API already marked failed after an
+  enqueue timeout, a finished job) is skipped untouched, so a failed job can no longer turn into `done`
+  and an id pushed twice is processed once. Failure marking now only touches a job that is still `running`.
+- **Heartbeat and reaper (audit C1).** New `jobs.started_at` / `jobs.heartbeat_at`. While a job runs, a
+  heartbeat thread refreshes `heartbeat_at` every 30 s (`PARETO_HEARTBEAT_S`); it is joined before the
+  final status update on every exit path. The `worker` sweeps once at startup and then every 30 s (every
+  quarter lease if `PARETO_JOB_LEASE_S` is shorter than 120 s): a `running` job whose last sign of life is
+  older than the lease (120 s, `PARETO_JOB_LEASE_S`) becomes `failed` with
+  "worker interrupted, please resubmit" and its partial results are deleted. A killed worker therefore no
+  longer leaves a job (or the refit gate) stuck forever. Live check: a refit killed mid-MCMC with a 10 s
+  lease was failed 11 s after the kill, and a new refit of the same job was then accepted and finished.
+- **Transactional, batched result writes (audit I8).** `ScoreCohortAndWriteResults` now computes every
+  row first (`ComputeCohortForecast`, the unchanged per-customer data_quality / CLV / interval logic) and
+  then writes in ONE transaction, 5,000 customers per statement (`unnest` arrays: customer upsert plus
+  result insert in one round trip). A failure leaves no partial result set. In `ProcessOneJob` the
+  results and the `done` flip commit together, and only while the job is still `running`, so a job the
+  reaper failed keeps no results. Values reach Postgres bit-for-bit as before (shortest round-trip text).
+- **Refit race and hopeless refits (audit M1).** Partial unique index `jobs_one_pending_refit` (one
+  `queued`/`running` refit per source job); the refit handler turns its violation into the existing 409
+  "a refit of this job is already in progress" (the old SELECT pre-check is gone). Duplicate pending
+  refits left by the old race are marked failed before the index is built. `jobs.n_customers` is stored at
+  upload time (copied onto refits); a refit of a cohort above 20,000 customers returns 409
+  "this cohort is too large for the high-precision fit". `GET /jobs/{id}` adds `n_customers` and
+  `can_refit` (done, not already MCMC, within the size limit, no refit pending).
+- **Lane configuration (audit I2).** `PARETO_FAST_WORKERS` and `PARETO_SLOW_WORKERS` are both clamped to
+  1-16 (junk falls back to the defaults 2 and 1). This supersedes the worker-lanes entry below: `0` no
+  longer disables the slow lane, which used to leave every refit and mid-sized auto upload `queued` forever.
+- **Lane plumbing.** Lane threads are started by `StartLanes` (tested end to end on the test queues) and
+  all worker log lines go through `LogLine`, serialised by a process-wide mutex.
+
 ### 2026-10-03 — C++ SaaS app: MCMC file hygiene and refit upload check
 - **Closes two Phase 6 caveats.** (1) `mcmc/<job>_cohort.csv` and `mcmc/<job>_fit.json` were never
   deleted; `RunMcmcFit` now removes both on every exit path (success, timeout, non-zero exit, bad

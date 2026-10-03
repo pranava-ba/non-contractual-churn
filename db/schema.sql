@@ -75,3 +75,28 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS mcmc_draws_path TEXT;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS interval_mode TEXT NOT NULL DEFAULT 'auto' CHECK (interval_mode IN ('auto','conformal','parametric','none'));
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS interval_method TEXT CHECK (interval_method IN ('conformal','parametric'));
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS interval_note TEXT;
+
+-- Job lifecycle. started_at is set when a worker claims a queued job (the claim is atomic, see
+-- worker.cpp ProcessOneJob) and heartbeat_at is refreshed by that worker while it runs. The
+-- worker's reaper fails a running job whose heartbeat is older than the lease, so a worker that
+-- dies mid-job never leaves it running forever. n_customers is the cohort size counted by the
+-- upload validation parse, used to refuse refits that could never run as MCMC.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS n_customers INTEGER;
+
+-- At most one pending refit per source job, enforced by the database (the refit handler turns
+-- a violation into its 409). Before the index can exist, any duplicates left by the old
+-- check-then-insert race are resolved: every pending refit but the oldest is marked failed.
+UPDATE jobs SET status = 'failed', error_reason = 'superseded by an earlier pending refit',
+       completed_at = now()
+WHERE id IN (
+    SELECT id FROM (
+        SELECT id, row_number() OVER (PARTITION BY source_job_id ORDER BY created_at, id) AS rn
+        FROM jobs
+        WHERE source_job_id IS NOT NULL AND status IN ('queued','running')
+    ) ranked
+    WHERE rn > 1
+);
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_pending_refit ON jobs(source_job_id)
+    WHERE source_job_id IS NOT NULL AND status IN ('queued','running');

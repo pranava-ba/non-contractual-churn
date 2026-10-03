@@ -2,6 +2,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <iostream>
+#include <sstream>
 #include <thread>
 
 #include <cmath>
@@ -596,4 +598,413 @@ TEST_CASE("a malformed queue entry does not end the worker loop", "[worker][lane
     stop = true;
     t.join();
     REQUIRE(done);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hardening Task 2: atomic claim (I1), heartbeat (C1a), transactional batched writes (I8).
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+// A job row in an arbitrary status with fixed, recognisable completed_at / error_reason values,
+// so a test can prove ProcessOneJob did not touch it.
+std::string InsertJobInStatus(drogon::orm::DbClientPtr db, const std::string& key,
+                              const std::string& status) {
+    auto rows = db->execSqlSync(
+        "INSERT INTO jobs (business_id, status, upload_path, fit_mode, error_reason, completed_at) "
+        "VALUES ($1::uuid, $2, $3, 'fast', "
+        " CASE WHEN $2 = 'failed' THEN 'original reason' END, "
+        " CASE WHEN $2 IN ('failed','done') THEN '2020-01-01T00:00:00Z'::timestamptz END) "
+        "RETURNING id",
+        pareto_nbd::kDefaultBusinessId, status, key);
+    return rows[0]["id"].as<std::string>();
+}
+struct JobSnapshot {
+    std::string status, error_reason, completed_at;
+    long results = 0;
+};
+JobSnapshot Snapshot(drogon::orm::DbClientPtr db, const std::string& job_id) {
+    auto r = db->execSqlSync(
+        "SELECT status, COALESCE(error_reason, '<null>') AS er, "
+        "COALESCE(completed_at::text, '<null>') AS ca, "
+        "(SELECT count(*) FROM forecast_results WHERE job_id = $1::uuid) AS n "
+        "FROM jobs WHERE id = $1::uuid",
+        job_id);
+    return {r[0]["status"].as<std::string>(), r[0]["er"].as<std::string>(),
+            r[0]["ca"].as<std::string>(), r[0]["n"].as<long>()};
+}
+// n synthetic customers whose ids start with `prefix`; x cycles 0..4 so a fifth of them are
+// x == 0 (insufficient_history). No spend column, so no CLV.
+pareto_nbd::CustomerFeatures SyntheticCohort(const std::string& prefix, size_t n) {
+    pareto_nbd::CustomerFeatures c;
+    c.has_monetary = false;
+    for (size_t i = 0; i < n; ++i) {
+        double x = static_cast<double>(i % 5);
+        c.customer_id.push_back(prefix + std::to_string(i));
+        c.x.push_back(x);
+        c.t_x.push_back(x == 0.0 ? 0.0 : 5.0 + static_cast<double>(i % 20));
+        c.T_cal.push_back(30.0);
+    }
+    return c;
+}
+std::string InsertBareJob(drogon::orm::DbClientPtr db, const std::string& status = "queued") {
+    return db->execSqlSync(
+               "INSERT INTO jobs (business_id, status, upload_path) "
+               "VALUES ($1::uuid, $2, 'uploads/unused.csv') RETURNING id",
+               pareto_nbd::kDefaultBusinessId, status)[0]["id"]
+        .as<std::string>();
+}
+}  // namespace
+
+TEST_CASE("ProcessOneJob leaves a job that is not 'queued' untouched", "[worker][claim]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/claim-skip.csv", kSmallCsv);
+
+    for (const char* status : {"failed", "done", "running"}) {
+        INFO("status " << status);
+        std::string job_id = InsertJobInStatus(db, "uploads/claim-skip.csv", status);
+        JobSnapshot before = Snapshot(db, job_id);
+        REQUIRE_NOTHROW(pareto_nbd::ProcessOneJob(job_id, db, storage));
+        JobSnapshot after = Snapshot(db, job_id);
+        CHECK(after.status == before.status);
+        CHECK(after.error_reason == before.error_reason);
+        CHECK(after.completed_at == before.completed_at);
+        CHECK(after.results == 0);
+    }
+}
+
+TEST_CASE("a job id delivered twice is processed exactly once", "[worker][claim]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/claim-twice.csv", kSmallCsv);
+    std::string job_id = InsertJobWithMode(db, "uploads/claim-twice.csv", "fast");
+
+    pareto_nbd::ProcessOneJob(job_id, db, storage);
+    JobSnapshot first = Snapshot(db, job_id);
+    REQUIRE(first.status == "done");
+    REQUIRE(first.results == 3);
+    auto started = db->execSqlSync(
+        "SELECT started_at::text AS s FROM jobs WHERE id = $1::uuid", job_id)[0]["s"].as<std::string>();
+
+    pareto_nbd::ProcessOneJob(job_id, db, storage);  // the duplicate delivery: a no-op
+    JobSnapshot second = Snapshot(db, job_id);
+    REQUIRE(second.status == "done");
+    REQUIRE(second.completed_at == first.completed_at);
+    REQUIRE(second.results == 3);
+    REQUIRE(db->execSqlSync("SELECT started_at::text AS s FROM jobs WHERE id = $1::uuid",
+                            job_id)[0]["s"].as<std::string>() == started);
+}
+
+TEST_CASE("the job heartbeat is refreshed while a job is processing and stops afterwards",
+          "[worker][heartbeat]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString, 2);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    // The fake CLI sleeps 10 s, so the job is provably running for that long.
+    SetEnvW("PARETO_MCMC_CLI",
+            std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/lane_sleepy_mcmc_cli.py");
+    SetEnvW("PARETO_HEARTBEAT_S", "1");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/heartbeat.csv", kSmallCsv);
+    std::string job_id = InsertJobWithMode(db, "uploads/heartbeat.csv", "mcmc");
+
+    std::thread t([&] { pareto_nbd::ProcessOneJob(job_id, db, storage); });
+    bool running = WaitForStatus(db, job_id, "running", std::chrono::seconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+    std::string mid_status;
+    double lead = -1.0;
+    try {
+        auto mid = db->execSqlSync(
+            "SELECT status, EXTRACT(EPOCH FROM heartbeat_at - started_at)::float8 AS lead "
+            "FROM jobs WHERE id = $1::uuid",
+            job_id);
+        mid_status = mid[0]["status"].as<std::string>();
+        lead = mid[0]["lead"].isNull() ? -1.0 : mid[0]["lead"].as<double>();
+    } catch (const std::exception& e) {
+        mid_status = std::string("query failed: ") + e.what();
+    }
+    t.join();
+    SetEnvW("PARETO_HEARTBEAT_S", "");
+    SetEnvW("PARETO_MCMC_CLI", std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/fake_mcmc_cli.py");
+
+    REQUIRE(running);
+    REQUIRE(mid_status == "running");
+    // Beats at ~1 s, 2 s, 3 s after the claim: at least two must have landed by 3.5 s.
+    REQUIRE(lead >= 1.5);
+    REQUIRE(JobStatus(db, job_id) == "done");
+    // The heartbeat thread was joined before the final status update: no beat lands after.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    auto end = db->execSqlSync(
+        "SELECT heartbeat_at <= completed_at AS ok FROM jobs WHERE id = $1::uuid", job_id);
+    REQUIRE(end[0]["ok"].as<bool>());
+}
+
+TEST_CASE("ScoreCohortAndWriteResults writes nothing when a later chunk fails",
+          "[worker][batch]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    std::string job_id = InsertBareJob(db);
+    const std::string prefix = "rollback-" + job_id + "-";
+    // 6000 customers: the first chunk (5000) is valid, the second carries an id that is not
+    // valid UTF-8, which Postgres rejects. Nothing at all may survive the failure.
+    STATIC_REQUIRE(pareto_nbd::kResultWriteChunkSize == 5000);
+    auto cohort = SyntheticCohort(prefix, 6000);
+    cohort.customer_id[5500] = prefix + "bad\xff";
+    const pareto_nbd::ParetoNbdParams params{0.7, 10.0, 0.6, 10.0};
+
+    REQUIRE_THROWS(pareto_nbd::ScoreCohortAndWriteResults(job_id, db, cohort, params));
+
+    auto n = db->execSqlSync("SELECT count(*) AS n FROM forecast_results WHERE job_id = $1::uuid",
+                             job_id);
+    REQUIRE(n[0]["n"].as<long>() == 0);
+    auto c = db->execSqlSync(
+        "SELECT count(*) AS n FROM customers WHERE first_seen_job_id = $1::uuid", job_id);
+    REQUIRE(c[0]["n"].as<long>() == 0);
+}
+
+TEST_CASE("ScoreCohortAndWriteResults writes a cohort larger than one chunk",
+          "[worker][batch]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    std::string job_id = InsertBareJob(db);
+    auto cohort = SyntheticCohort("bulk-" + job_id + "-", 12000);
+    const pareto_nbd::ParetoNbdParams params{0.7, 10.0, 0.6, 10.0};
+
+    pareto_nbd::ScoreCohortAndWriteResults(job_id, db, cohort, params);
+
+    auto r = db->execSqlSync(
+        "SELECT count(*) AS n, "
+        "count(*) FILTER (WHERE data_quality = 'insufficient_history') AS thin, "
+        "count(*) FILTER (WHERE data_quality = 'ok') AS ok, "
+        "count(DISTINCT customer_id) AS distinct_customers "
+        "FROM forecast_results WHERE job_id = $1::uuid",
+        job_id);
+    REQUIRE(r[0]["n"].as<long>() == 12000);
+    REQUIRE(r[0]["distinct_customers"].as<long>() == 12000);
+    REQUIRE(r[0]["thin"].as<long>() == 2400);
+    REQUIRE(r[0]["ok"].as<long>() == 9600);
+
+    // Every row is joined to the right customer: spot-check exact values at both chunk edges.
+    for (size_t i : {size_t{0}, size_t{4999}, size_t{5000}, size_t{11999}}) {
+        INFO("customer index " << i);
+        auto row = db->execSqlSync(
+            "SELECT fr.p_alive, fr.expected_purchases FROM forecast_results fr "
+            "JOIN customers c ON c.id = fr.customer_id "
+            "WHERE fr.job_id = $1::uuid AND c.external_customer_id = $2",
+            job_id, cohort.customer_id[i]);
+        REQUIRE(row.size() == 1);
+        double pa = pareto_nbd::p_alive(params, cohort.x[i], cohort.t_x[i], cohort.T_cal[i]);
+        REQUIRE(row[0]["p_alive"].as<double>() == pa);  // exact: no precision lost in transit
+        REQUIRE(row[0]["expected_purchases"].as<double>() ==
+                pareto_nbd::expected_purchases(params, cohort.x[i], cohort.t_x[i],
+                                               cohort.T_cal[i], 26.0, pa));
+    }
+
+    // Re-running for the same job is idempotent (ON CONFLICT (job_id, customer_id) DO NOTHING).
+    pareto_nbd::ScoreCohortAndWriteResults(job_id, db, cohort, params);
+    REQUIRE(db->execSqlSync("SELECT count(*) AS n FROM forecast_results WHERE job_id = $1::uuid",
+                            job_id)[0]["n"].as<long>() == 12000);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hardening Task 2: reaper (C1b/c), lane configuration (I2), lane wiring and logging.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("lease and heartbeat defaults leave room for two missed beats", "[worker][reaper]") {
+    STATIC_REQUIRE(pareto_nbd::kHeartbeatSeconds == 30);
+    STATIC_REQUIRE(pareto_nbd::kJobLeaseSeconds == 120);
+    STATIC_REQUIRE(pareto_nbd::kReaperIntervalSeconds == 30);
+    STATIC_REQUIRE(pareto_nbd::kJobLeaseSeconds >= 3 * pareto_nbd::kHeartbeatSeconds);
+
+    SetEnvW("PARETO_HEARTBEAT_S", "");
+    SetEnvW("PARETO_JOB_LEASE_S", "");
+    REQUIRE(pareto_nbd::HeartbeatIntervalSeconds() == pareto_nbd::kHeartbeatSeconds);
+    REQUIRE(pareto_nbd::JobLeaseSeconds() == pareto_nbd::kJobLeaseSeconds);
+    SetEnvW("PARETO_HEARTBEAT_S", "2");
+    SetEnvW("PARETO_JOB_LEASE_S", "10");
+    REQUIRE(pareto_nbd::HeartbeatIntervalSeconds() == 2);
+    REQUIRE(pareto_nbd::JobLeaseSeconds() == 10);
+    SetEnvW("PARETO_HEARTBEAT_S", "junk");
+    SetEnvW("PARETO_JOB_LEASE_S", "0");
+    REQUIRE(pareto_nbd::HeartbeatIntervalSeconds() == pareto_nbd::kHeartbeatSeconds);
+    REQUIRE(pareto_nbd::JobLeaseSeconds() == pareto_nbd::kJobLeaseSeconds);
+    SetEnvW("PARETO_HEARTBEAT_S", "");
+    SetEnvW("PARETO_JOB_LEASE_S", "");
+}
+
+TEST_CASE("ReapStaleJobs fails running jobs whose heartbeat is older than the lease",
+          "[worker][reaper]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    // status, started_at age, heartbeat_at age (seconds; negative = NULL)
+    auto insert = [&](const std::string& status, int started_age, int heartbeat_age) {
+        return db->execSqlSync(
+                   "INSERT INTO jobs (business_id, status, upload_path, started_at, heartbeat_at) "
+                   "VALUES ($1::uuid, $2, 'uploads/unused.csv', "
+                   " CASE WHEN $3::int < 0 THEN NULL ELSE now() - $3::int * interval '1 second' END, "
+                   " CASE WHEN $4::int < 0 THEN NULL ELSE now() - $4::int * interval '1 second' END) "
+                   "RETURNING id",
+                   pareto_nbd::kDefaultBusinessId, status, started_age, heartbeat_age)[0]["id"]
+            .as<std::string>();
+    };
+    const int kLease = 600;
+    std::string stale = insert("running", 3600, 3600);
+    std::string fresh = insert("running", 3600, 5);           // long job, still beating
+    std::string done = insert("done", 3600, 3600);            // finished: never reaped
+    std::string legacy_stale = insert("running", 3600, -1);   // no beat yet: judged by started_at
+    std::string legacy_young = insert("running", 5, -1);      // younger than the lease
+    std::string queued = insert("queued", -1, -1);
+
+    // Partial results for the stale job: the reaper must remove them.
+    pareto_nbd::ScoreCohortAndWriteResults(stale, db, SyntheticCohort("reap-" + stale + "-", 3),
+                                           pareto_nbd::ParetoNbdParams{0.7, 10.0, 0.6, 10.0});
+    REQUIRE(Snapshot(db, stale).results == 3);
+
+    int reaped = pareto_nbd::ReapStaleJobs(db, kLease);
+    REQUIRE(reaped >= 2);  // other stale rows left behind by earlier runs may be reaped too
+
+    for (const auto& id : {stale, legacy_stale}) {
+        JobSnapshot s = Snapshot(db, id);
+        REQUIRE(s.status == "failed");
+        REQUIRE(s.error_reason == "worker interrupted, please resubmit");
+        REQUIRE(s.completed_at != "<null>");
+        REQUIRE(s.results == 0);
+    }
+    REQUIRE(Snapshot(db, fresh).status == "running");
+    REQUIRE(Snapshot(db, done).status == "done");
+    REQUIRE(Snapshot(db, legacy_young).status == "running");
+    REQUIRE(Snapshot(db, queued).status == "queued");
+
+    // Nothing stale is left, so a second sweep straight away reaps none of these.
+    pareto_nbd::ReapStaleJobs(db, kLease);
+    REQUIRE(Snapshot(db, fresh).status == "running");
+    // Leave no 'running' rows behind for later sweeps to trip over.
+    db->execSqlSync("UPDATE jobs SET status = 'failed' WHERE id IN ($1::uuid, $2::uuid)", fresh,
+                    legacy_young);
+}
+
+TEST_CASE("a job the reaper failed is not resurrected by the worker that still holds it",
+          "[worker][reaper]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString, 2);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    SetEnvW("PARETO_MCMC_CLI",
+            std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/lane_sleepy_mcmc_cli.py");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/reaped-midway.csv", kSmallCsv);
+    std::string job_id = InsertJobWithMode(db, "uploads/reaped-midway.csv", "mcmc");
+
+    std::thread t([&] { pareto_nbd::ProcessOneJob(job_id, db, storage); });
+    bool running = WaitForStatus(db, job_id, "running", std::chrono::seconds(10));
+    // Simulate a lease expiry while the (slow) MCMC step is still running.
+    db->execSqlSync(
+        "UPDATE jobs SET started_at = now() - interval '1 hour', "
+        "heartbeat_at = now() - interval '1 hour' WHERE id = $1::uuid",
+        job_id);
+    int reaped = pareto_nbd::ReapStaleJobs(db, 600);
+    t.join();
+    SetEnvW("PARETO_MCMC_CLI", std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/fake_mcmc_cli.py");
+
+    REQUIRE(running);
+    REQUIRE(reaped >= 1);
+    JobSnapshot s = Snapshot(db, job_id);
+    REQUIRE(s.status == "failed");
+    REQUIRE(s.error_reason == "worker interrupted, please resubmit");
+    REQUIRE(s.results == 0);
+}
+
+TEST_CASE("ParseLaneCounts clamps both lanes to [1, 16]", "[worker][lanes][config]") {
+    using pareto_nbd::ParseLaneCounts;
+    auto defaults = ParseLaneCounts(nullptr, nullptr);
+    REQUIRE(defaults.fast == 2);
+    REQUIRE(defaults.slow == 1);
+    REQUIRE(ParseLaneCounts("", "").fast == 2);
+    REQUIRE(ParseLaneCounts("0", "0").fast == 1);
+    REQUIRE(ParseLaneCounts("0", "0").slow == 1);  // the slow lane cannot be disabled (I2)
+    REQUIRE(ParseLaneCounts("-3", "-3").fast == 1);
+    REQUIRE(ParseLaneCounts("-3", "-3").slow == 1);
+    REQUIRE(ParseLaneCounts("99", "99").fast == 16);
+    REQUIRE(ParseLaneCounts("99", "99").slow == 16);
+    REQUIRE(ParseLaneCounts("junk", "junk").fast == 2);
+    REQUIRE(ParseLaneCounts("junk", "junk").slow == 1);
+    REQUIRE(ParseLaneCounts("3x", "2.5").fast == 2);
+    REQUIRE(ParseLaneCounts("3x", "2.5").slow == 1);
+    REQUIRE(ParseLaneCounts("4", "3").fast == 4);
+    REQUIRE(ParseLaneCounts("4", "3").slow == 3);
+}
+
+TEST_CASE("StartLanes wires fast threads to the fast queue and slow threads to the slow queue",
+          "[worker][lanes]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString, 4);
+    auto redis_enq = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db) { SKIP("Postgres not reachable"); }
+    if (!redis_enq) { SKIP("Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    SetEnvW("PARETO_MCMC_CLI", std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/fake_mcmc_cli.py");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/wiring-fast.csv", kSmallCsv);
+    storage.Put("uploads/wiring-slow.csv", kSmallCsv);
+    std::string fast_id = InsertJobWithMode(db, "uploads/wiring-fast.csv", "fast");
+    std::string slow_id = InsertJobWithMode(db, "uploads/wiring-slow.csv", "mcmc");
+    auto drain_queues = [&] {
+        for (const std::string& q : {pareto_nbd::kTestJobQueueKey, pareto_nbd::kTestSlowJobQueueKey}) {
+            while (pareto_nbd::DequeueJob(redis_enq, 1, q)) {}
+        }
+    };
+    drain_queues();
+
+    std::atomic<bool> stop{false};
+    // One thread per lane: if either were wired to the wrong queue, its job would never run.
+    auto threads = pareto_nbd::StartLanes({1, 1}, db, storage, pareto_nbd::kTestJobQueueKey,
+                                          pareto_nbd::kTestSlowJobQueueKey, stop,
+                                          pareto_nbd::kTestRedisUri, 1);
+    bool enq = pareto_nbd::EnqueueJob(redis_enq, fast_id, pareto_nbd::kTestJobQueueKey) &&
+               pareto_nbd::EnqueueJob(redis_enq, slow_id, pareto_nbd::kTestSlowJobQueueKey);
+    bool fast_done = enq && WaitForStatus(db, fast_id, "done", std::chrono::seconds(20));
+    bool slow_done = enq && WaitForStatus(db, slow_id, "done", std::chrono::seconds(30));
+    stop = true;
+    for (auto& t : threads) t.join();
+    drain_queues();
+
+    REQUIRE(threads.size() == 2);
+    REQUIRE(enq);
+    REQUIRE(fast_done);
+    REQUIRE(slow_done);
+}
+
+TEST_CASE("LogLine writes whole lines even from many threads at once", "[worker][log]") {
+    std::ostringstream captured;
+    auto* old = std::cerr.rdbuf(captured.rdbuf());
+    constexpr int kThreads = 8;
+    constexpr int kLines = 300;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([t] {
+            for (int i = 0; i < kLines; ++i) {
+                pareto_nbd::LogLine("lane-" + std::to_string(t) + " line " + std::to_string(i) +
+                                    " " + std::string(64, 'x'));
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    std::cerr.rdbuf(old);
+
+    std::istringstream in(captured.str());
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line)) {
+        ++n;
+        INFO(line);
+        REQUIRE(line.rfind("lane-", 0) == 0);
+        REQUIRE(line.size() >= 64);
+        REQUIRE(line.substr(line.size() - 64) == std::string(64, 'x'));
+    }
+    REQUIRE(n == kThreads * kLines);
 }
