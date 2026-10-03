@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -181,5 +183,85 @@ TEST_CASE("ApplySchema on a busy jobs table gives up after its lock timeout", "[
     // Once the lock is gone, the retry helper succeeds.
     lock.Release();
     pareto_nbd::ApplySchemaWithRetry(db, kSchemaPath, 2, std::chrono::milliseconds(50), log);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
+}
+
+TEST_CASE("ApplySchemaWithRetry fails fast on errors a retry cannot fix", "[db][schema]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    struct RestoreVersion {
+        drogon::orm::DbClientPtr db;
+        ~RestoreVersion() {
+            try {
+                pareto_nbd::ApplySchema(db, kSchemaPath);
+            } catch (...) {
+            }
+        }
+    } restore{db};
+    SetRecordedVersion(db, 0);  // so ApplySchema really reads and runs the file
+
+    // A missing schema file: rethrown at once, not retried for ~31 s.
+    {
+        std::ostringstream log;
+        const auto t0 = std::chrono::steady_clock::now();
+        REQUIRE_THROWS(pareto_nbd::ApplySchemaWithRetry(
+            db, kSchemaPath + ".does-not-exist", 6, std::chrono::seconds(1), log));
+        REQUIRE(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        REQUIRE(log.str().empty());
+    }
+    // Invalid SQL: the same.
+    {
+        const std::string bad =
+            (std::filesystem::temp_directory_path() / "pareto_test_6b_bad_schema.sql").string();
+        { std::ofstream(bad) << "SELECT * FROM pareto_no_such_table_6b;\n"; }
+        std::ostringstream log;
+        const auto t0 = std::chrono::steady_clock::now();
+        REQUIRE_THROWS(
+            pareto_nbd::ApplySchemaWithRetry(db, bad, 6, std::chrono::seconds(1), log));
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        std::remove(bad.c_str());
+        REQUIRE(elapsed < std::chrono::seconds(2));
+        REQUIRE(log.str().empty());
+    }
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == 0);  // nothing was applied
+}
+
+TEST_CASE("IsLockTimeoutError recognises only lock timeouts", "[db][schema]") {
+    REQUIRE(pareto_nbd::IsLockTimeoutError(
+        std::runtime_error("ERROR:  canceling statement due to lock timeout")));
+    REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(
+        std::runtime_error("ERROR:  relation \"x\" does not exist")));
+    REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(
+        std::runtime_error("ApplySchema: cannot open schema file 'x'")));
+}
+
+// The table is created unqualified by schema.sql, so it lives in the first schema of the
+// connection's search_path; CurrentSchemaVersion must look it up the same way.
+TEST_CASE("CurrentSchemaVersion follows the connection's search_path", "[db][schema]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, kSchemaPath);  // public.schema_version exists
+    db->execSqlSync("DROP SCHEMA IF EXISTS pareto_sp_test_6b CASCADE");
+    db->execSqlSync("CREATE SCHEMA pareto_sp_test_6b");
+    struct DropOnExit {
+        drogon::orm::DbClientPtr db;
+        ~DropOnExit() {
+            try {
+                db->execSqlSync("DROP SCHEMA IF EXISTS pareto_sp_test_6b CASCADE");
+            } catch (...) {
+            }
+        }
+    } drop{db};
+
+    auto scoped = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString +
+                                        " options='-c search_path=pareto_sp_test_6b'");
+    REQUIRE(scoped);
+    // No schema_version in that search_path: 0, not an error (and not public's row).
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(scoped) == 0);
+    scoped->execSqlSync(
+        "CREATE TABLE schema_version (id INTEGER PRIMARY KEY, version INTEGER NOT NULL)");
+    scoped->execSqlSync("INSERT INTO schema_version VALUES (1, 42)");
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(scoped) == 42);
     REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
 }

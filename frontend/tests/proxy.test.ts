@@ -1,3 +1,6 @@
+// @vitest-environment node
+// (server-side code: real sockets and Node's fetch, not jsdom)
+import net from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import { proxyRequest } from '../src/lib/server/proxy';
 
@@ -104,6 +107,107 @@ describe('proxyRequest', () => {
     );
     const init = (fetchFn.mock.calls[0] as unknown as [string, RequestInit & { dispatcher?: { dispatch?: unknown } }])[1];
     expect(typeof init.dispatcher?.dispatch).toBe('function');
+  });
+
+  describe('releases the private export dispatcher on every outcome', () => {
+    const stub = () => ({ close: vi.fn(async () => {}), destroy: vi.fn(async () => {}) });
+    const exportVia = (fetchFn: typeof fetch, d: ReturnType<typeof stub>) =>
+      proxyRequest(
+        new Request('http://app.test/api/jobs/1/export.csv'),
+        '/jobs/1/export.csv',
+        '',
+        'http://api.test:8080',
+        fetchFn,
+        () => d
+      );
+
+    it('closes it after a complete body', async () => {
+      const d = stub();
+      const res = await exportVia(vi.fn(async () => new Response('a,b\n1,2\n')) as unknown as typeof fetch, d);
+      expect(await res.text()).toBe('a,b\n1,2\n');
+      expect(d.close).toHaveBeenCalledTimes(1);
+      expect(d.destroy).not.toHaveBeenCalled();
+    });
+
+    it('destroys it when the upstream body fails mid-stream', async () => {
+      const d = stub();
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('a,b\n'));
+          c.error(new TypeError('terminated'));
+        }
+      });
+      const res = await exportVia(vi.fn(async () => new Response(body)) as unknown as typeof fetch, d);
+      await expect(res.text()).rejects.toThrow();
+      expect(d.destroy).toHaveBeenCalledTimes(1);
+    });
+
+    it('destroys it and cancels upstream when the consumer cancels', async () => {
+      const d = stub();
+      const upstreamCancel = vi.fn();
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('a,b\n'));
+        },
+        cancel: upstreamCancel
+      });
+      const res = await exportVia(vi.fn(async () => new Response(body)) as unknown as typeof fetch, d);
+      const reader = res.body!.getReader();
+      await reader.read();
+      await reader.cancel('client went away');
+      expect(d.destroy).toHaveBeenCalledTimes(1);
+      expect(upstreamCancel).toHaveBeenCalled();
+    });
+
+    it('destroys it when the API is unreachable', async () => {
+      const d = stub();
+      const res = await exportVia(
+        vi.fn(async () => {
+          throw new TypeError('fetch failed');
+        }) as unknown as typeof fetch,
+        d
+      );
+      expect(res.status).toBe(502);
+      expect(d.destroy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // End to end over a real socket with the default (undici) fetch and Agent: a cut-short chunked
+  // export -- what the API sends when its database fails mid-export -- must fail the proxied body.
+  describe('against a real server', () => {
+    const serve = async (payload: string) => {
+      const server = net.createServer((s) =>
+        s.once('data', () => {
+          s.write(payload);
+          s.end();
+        })
+      );
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+      return { server, base: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}` };
+    };
+    const head = 'HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-type: text/csv\r\ntransfer-encoding: chunked\r\n\r\n';
+    const chunk = '6\r\na,b,c\n\r\n';
+
+    it('fails a cut-short export', async () => {
+      const { server, base } = await serve(head + chunk);
+      try {
+        const res = await proxyRequest(new Request('http://app.test/api/jobs/1/export.csv'), '/jobs/1/export.csv', '', base);
+        expect(res.status).toBe(200);
+        await expect(res.text()).rejects.toThrow();
+      } finally {
+        server.close();
+      }
+    });
+
+    it('passes a complete export through', async () => {
+      const { server, base } = await serve(head + chunk + '0\r\n\r\n');
+      try {
+        const res = await proxyRequest(new Request('http://app.test/api/jobs/1/export.csv'), '/jobs/1/export.csv', '', base);
+        expect(await res.text()).toBe('a,b,c\n');
+      } finally {
+        server.close();
+      }
+    });
   });
 
   it('returns 502 with a JSON error when the API is unreachable', async () => {

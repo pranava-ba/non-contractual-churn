@@ -1,4 +1,4 @@
-import { Agent } from 'undici';
+import { Agent, fetch as undiciFetch } from 'undici';
 
 // Headers that describe the browser<->frontend hop, not the frontend<->API hop.
 const DROP_REQUEST = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'content-length']);
@@ -27,26 +27,55 @@ function isSameOrigin(request: Request): boolean {
   return true;
 }
 
-// A dispatcher used for one request only. `close` is optional so tests can pass a stub.
+// A dispatcher used for one request only. Both methods are optional so tests can pass a stub.
 export interface PrivateDispatcher {
-  close?: () => Promise<void> | void;
+  close?: () => Promise<void> | void; // graceful: after a complete body
+  destroy?: () => Promise<void> | void; // immediate: after an error or a cancelled body
 }
 
 // The API closes every CSV export connection after the body but answers 'connection:
-// keep-alive' (with 'close', fetch would accept a cut-short export as complete). On the shared
-// pool that socket could be handed to the next request just before the close arrives, failing
-// that request. So each export gets its own single-connection undici Agent: a fresh connection
-// that no other request ever uses. (Node's fetch accepts an undici dispatcher in its init.)
+// keep-alive' (with 'close', fetch would accept a cut-short export as complete). A pooled socket
+// could therefore be handed to the next request just before that close arrives, failing that
+// request. So each export gets its own single-connection undici Agent -- a connection no other
+// request uses -- and the request goes through undici's own fetch, so the Agent and the fetch
+// that drives it always come from the same undici version (the built-in fetch of an older Node
+// bundles a different undici).
 export const newExportDispatcher = (): PrivateDispatcher => new Agent({ connections: 1 });
 
 const isExportPath = (apiPath: string) => apiPath.endsWith('/export.csv');
+
+// Passes `body` through unchanged and calls `done(true)` once it has been read to the end, or
+// `done(false)` if it fails or the consumer cancels it (the upstream body is cancelled too).
+function notifyWhenSettled(body: ReadableStream<Uint8Array>, done: (complete: boolean) => void) {
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done: finished, value } = await reader.read();
+        if (finished) {
+          controller.close();
+          done(true);
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (e) {
+        controller.error(e);
+        done(false);
+      }
+    },
+    async cancel(reason) {
+      done(false);
+      await reader.cancel(reason).catch(() => {});
+    }
+  });
+}
 
 export async function proxyRequest(
   request: Request,
   apiPath: string,
   search: string,
   base: string,
-  fetchFn: typeof fetch = fetch,
+  fetchFn?: typeof fetch,
   makeExportDispatcher: () => PrivateDispatcher = newExportDispatcher
 ): Promise<Response> {
   const headers = new Headers();
@@ -67,15 +96,25 @@ export async function proxyRequest(
   };
   const dispatcher = isExportPath(apiPath) ? makeExportDispatcher() : undefined;
   if (dispatcher) init.dispatcher = dispatcher;
-  const release = () => {
-    void Promise.resolve(dispatcher?.close?.()).catch(() => {});
+  // Releases the private dispatcher exactly once: closed after a complete body, destroyed after
+  // a failure or a cancel, so no Agent outlives its request.
+  let released = false;
+  const release = (complete: boolean) => {
+    if (!dispatcher || released) return;
+    released = true;
+    const end = complete ? dispatcher.close : (dispatcher.destroy ?? dispatcher.close);
+    void Promise.resolve(end?.call(dispatcher)).catch(() => {});
   };
+  // Injected fetchFn (tests) for everything; otherwise undici's fetch for an export (it drives
+  // the undici Agent) and the built-in fetch for the rest.
+  const doFetch: typeof fetch =
+    fetchFn ?? (dispatcher ? (undiciFetch as unknown as typeof fetch) : fetch);
 
   let upstream: Response;
   try {
-    upstream = await fetchFn(base + apiPath + search, init);
+    upstream = await doFetch(base + apiPath + search, init);
   } catch {
-    release();
+    release(false);
     return new Response(JSON.stringify({ error: 'API unreachable' }), {
       status: 502,
       headers: { 'content-type': 'application/json' }
@@ -86,11 +125,8 @@ export async function proxyRequest(
   upstream.headers.forEach((value, key) => {
     if (!DROP_RESPONSE.has(key.toLowerCase())) out.set(key, value);
   });
-  // A private dispatcher is closed once its body has been fully passed on (the API closes the
-  // socket anyway; this just releases the Agent). Errors still propagate through pipeThrough.
+  if (dispatcher && !upstream.body) release(true);
   const body =
-    dispatcher && upstream.body
-      ? upstream.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({ flush: release }))
-      : upstream.body;
+    dispatcher && upstream.body ? notifyWhenSettled(upstream.body, release) : upstream.body;
   return new Response(body, { status: upstream.status, headers: out });
 }

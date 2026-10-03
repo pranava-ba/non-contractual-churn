@@ -1,5 +1,7 @@
 #include "pareto_nbd/db.hpp"
 
+#include <drogon/orm/Exception.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -9,6 +11,7 @@
 #include <future>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace pareto_nbd {
@@ -40,12 +43,23 @@ drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size
 }
 
 int CurrentSchemaVersion(drogon::orm::DbClientPtr db) {
-    // to_regclass first, so a database without the table is a plain 0, not a failed query.
+    // to_regclass first, so a database without the table is a plain 0, not a failed query. The
+    // name is unqualified, like every table in schema.sql, so it resolves through the same
+    // search_path the schema was created in and the SELECT below reads.
     auto exists = db->execSqlSync(
-        "SELECT to_regclass('public.schema_version') IS NOT NULL AS present");
+        "SELECT to_regclass('schema_version') IS NOT NULL AS present");
     if (!exists[0]["present"].as<bool>()) return 0;
     auto rows = db->execSqlSync("SELECT version FROM schema_version WHERE id = 1");
     return rows.empty() ? 0 : rows[0]["version"].as<int>();
+}
+
+bool IsLockTimeoutError(const std::exception& e) {
+    if (const auto* sql = dynamic_cast<const drogon::orm::SqlError*>(&e)) {
+        if (sql->sqlState() == "55P03") return true;
+    }
+    const std::string_view msg = e.what();
+    return msg.find("lock timeout") != std::string_view::npos ||
+           msg.find("55P03") != std::string_view::npos;
 }
 
 bool SchemaIsCurrent(drogon::orm::DbClientPtr db) {
@@ -61,6 +75,7 @@ void ApplySchemaWithRetry(drogon::orm::DbClientPtr db, const std::string& schema
             ApplySchema(db, schema_sql_path, lock_timeout);
             return;
         } catch (const std::exception& e) {
+            if (!IsLockTimeoutError(e)) throw;  // a missing file or SQL error: retrying won't help
             if (attempt >= attempts) {
                 throw std::runtime_error("schema could not be applied after " +
                                          std::to_string(attempt) + " attempt(s): " + e.what());

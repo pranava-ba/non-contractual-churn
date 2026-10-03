@@ -9,6 +9,20 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app hardening (final-review re-review minors)
+- **Schema retry only on lock timeouts.** `ApplySchemaWithRetry` retries only Postgres lock_not_available
+  (`IsLockTimeoutError`: SQLSTATE 55P03 when Drogon exposes it, else the "lock timeout" message text). A
+  missing schema file or an SQL error is rethrown at once instead of after ~31 s of retries.
+- **`schema_version` lookup follows `search_path`.** `CurrentSchemaVersion` uses `to_regclass('schema_version')`
+  (unqualified, like the table's creation in `schema.sql`) instead of `public.schema_version`, so a
+  database whose `search_path` puts another schema first is read consistently (it used to throw).
+- **Export proxy releases its Agent on every outcome.** The private undici `Agent` is closed after a
+  complete body and destroyed when the upstream body fails, when the consumer cancels (the upstream body is
+  cancelled too), or when the API is unreachable. The export request now uses undici's own `fetch` with
+  that Agent, so the two never come from different undici versions.
+- **Node version.** `frontend/package.json` declares `engines.node >= 20.18.1` (undici 7's requirement);
+  only Node 24 has been exercised.
+
 ### 2026-10-03 — C++ SaaS app hardening (final-review fixes)
 - **Schema versioning; no DDL on a routine start.** Every `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes an
   ACCESS EXCLUSIVE lock even when the column exists, and `api_server` re-applied the whole file on every

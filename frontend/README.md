@@ -103,6 +103,13 @@ libc++ >= 17 (MSVC 2022 works).
 
 ## Production build
 
+**Node version.** `package.json` declares `node >= 20.18.1`: the proxy sends each CSV export
+through a private single-connection undici 7 `Agent` (so the connection the API closes after an
+export is never reused by another request), and undici 7 requires Node >= 20.18.1. The export
+request uses undici's own `fetch` together with that `Agent`, not Node's built-in `fetch`, so the
+two always come from the same undici version whatever undici the Node release bundles. Other
+requests use the built-in `fetch`. Only Node 24 has been exercised here.
+
     npm run build
     API_BASE_URL=http://api:8080 npm start     # sets BODY_SIZE_LIMIT=100M via cross-env
 

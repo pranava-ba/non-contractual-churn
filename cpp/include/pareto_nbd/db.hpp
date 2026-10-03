@@ -68,9 +68,18 @@ bool SchemaIsCurrent(drogon::orm::DbClientPtr db);
 void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path,
                  std::chrono::milliseconds lock_timeout = std::chrono::seconds(5));
 
-// ApplySchema with up to `attempts` tries, waiting first_backoff, then twice that, and so on
-// between them (each failure is written to `log`). Rethrows the last error, prefixed with how
-// many attempts were made, when every try failed. api_server uses 6 tries from 1 s.
+// Whether `e` is Postgres' lock_not_available (SQLSTATE 55P03), i.e. ApplySchema gave up waiting
+// for a lock after its lock_timeout. Drogon's Postgres driver reports server errors as a plain
+// Failure carrying only the message (no SQLSTATE), so besides a SqlError's sqlState() the
+// message is matched: "lock timeout" (Postgres' "canceling statement due to lock timeout"; in a
+// non-English lc_messages locale the text differs and the error is then treated as permanent).
+bool IsLockTimeoutError(const std::exception& e);
+
+// ApplySchema with up to `attempts` tries, but ONLY for lock timeouts (IsLockTimeoutError): any
+// other error -- a missing schema file, an SQL error -- is rethrown at once, since retrying
+// cannot fix it. Between tries it waits first_backoff, then twice that, and so on (each failure
+// is written to `log`). When every try timed out it throws std::runtime_error naming how many
+// attempts were made. api_server uses 6 tries from 1 s.
 void ApplySchemaWithRetry(drogon::orm::DbClientPtr db, const std::string& schema_sql_path,
                           int attempts, std::chrono::milliseconds first_backoff,
                           std::ostream& log = std::cerr,

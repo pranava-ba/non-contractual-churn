@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=20.18.1"
+  },
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
@@ -17,6 +20,7 @@
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@testing-library/jest-dom": "^6.6.0",
     "@testing-library/svelte": "^5.2.0",
+    "@types/node": "^20.19.43",
     "jsdom": "^25.0.0",
     "svelte": "^5.16.0",
     "svelte-check": "^4.1.0",
