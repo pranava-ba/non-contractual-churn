@@ -6,6 +6,7 @@
 #include <string>
 
 #include "pareto_nbd/db.hpp"
+#include "job_cleanup.hpp"
 #include "test_server_fixture.hpp"
 
 // Exercises the real GET /jobs/{id} handler end to end over genuine HTTP, against the single
@@ -34,12 +35,13 @@ TEST_CASE("GET /jobs/{id} returns status for a known job, 404 for an unknown one
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto rows = db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, 'done', 'x') "
         "RETURNING id",
         pareto_nbd::kDefaultBusinessId);
-    std::string job_id = rows[0]["id"].as<std::string>();
+    std::string job_id = cleanup.Track(rows[0]["id"].as<std::string>());
 
     auto response1 = GetJob(job_id);
     REQUIRE(response1->getStatusCode() == drogon::k200OK);
@@ -64,13 +66,15 @@ TEST_CASE("GET /jobs/{id} includes the fit fields", "[api][jobs]") {
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     auto rows = db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path, fit_mode, fit_method, fit_note, "
         "interval_mode, interval_method, interval_note) "
         "VALUES ($1::uuid, 'done', 'x', 'mcmc', 'amortized', 'fell back', "
         "'conformal', 'conformal', 'n') RETURNING id",
         pareto_nbd::kDefaultBusinessId);
-    auto body = nlohmann::json::parse(GetJob(rows[0]["id"].as<std::string>())->getBody());
+    auto body =
+        nlohmann::json::parse(GetJob(cleanup.Track(rows[0]["id"].as<std::string>()))->getBody());
     REQUIRE(body["fit_mode"] == "mcmc");
     REQUIRE(body["fit_method"] == "amortized");
     REQUIRE(body["fit_note"] == "fell back");
@@ -85,11 +89,13 @@ TEST_CASE("GET /jobs/{id} returns null interval method/note for a fresh queued j
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     auto rows = db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path) "
         "VALUES ($1::uuid, 'queued', 'x') RETURNING id",
         pareto_nbd::kDefaultBusinessId);
-    auto body = nlohmann::json::parse(GetJob(rows[0]["id"].as<std::string>())->getBody());
+    auto body =
+        nlohmann::json::parse(GetJob(cleanup.Track(rows[0]["id"].as<std::string>()))->getBody());
     REQUIRE(body["interval_mode"] == "auto");
     REQUIRE(body["interval_method"].is_null());
     REQUIRE(body["interval_note"].is_null());
@@ -99,14 +105,15 @@ TEST_CASE("GET /jobs/{id} reports n_customers and whether a refit is possible", 
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     // NULL n_customers / fit_method are bound as NULL text and cast.
     auto insert = [&](const std::string& status, const std::string& fit_method,
                       const std::string& n_customers) {
-        return db->execSqlSync(
+        return cleanup.Track(db->execSqlSync(
             "INSERT INTO jobs (business_id, status, upload_path, fit_method, n_customers) "
             "VALUES ($1::uuid, $2, 'x', NULLIF($3, ''), NULLIF($4, '')::int) RETURNING id",
             pareto_nbd::kDefaultBusinessId, status, fit_method, n_customers)[0]["id"]
-            .as<std::string>();
+            .as<std::string>());
     };
     auto body_of = [](const std::string& id) {
         return nlohmann::json::parse(GetJob(id)->getBody());
@@ -152,12 +159,13 @@ TEST_CASE("GET /jobs/{id} exposes has_clv: stored value, legacy fallback, null u
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     auto insert = [&](const std::string& status, const std::string& has_clv) {
-        return db->execSqlSync(
+        return cleanup.Track(db->execSqlSync(
             "INSERT INTO jobs (business_id, status, upload_path, has_clv) "
             "VALUES ($1::uuid, $2, 'x', NULLIF($3, '')::boolean) RETURNING id",
             pareto_nbd::kDefaultBusinessId, status, has_clv)[0]["id"]
-            .as<std::string>();
+            .as<std::string>());
     };
     auto body_of = [](const std::string& id) {
         return nlohmann::json::parse(GetJob(id)->getBody());

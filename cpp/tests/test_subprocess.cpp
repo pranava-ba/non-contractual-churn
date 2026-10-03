@@ -1,7 +1,13 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <climits>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
 #include "pareto_nbd/subprocess.hpp"
 
 namespace {
@@ -43,11 +49,6 @@ TEST_CASE("RunWithTimeout passes arguments containing spaces and quotes intact",
 }
 
 #ifdef _WIN32
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
-#include <thread>
-
 namespace {
 bool PidAlive(const std::string& pid) {
     std::string cmd = "tasklist /FI \"PID eq " + pid + "\" /NH 2>NUL";
@@ -92,9 +93,6 @@ TEST_CASE("RunWithTimeout kills the whole process tree, not just the direct chil
     REQUIRE_FALSE(alive);
 }
 #endif
-
-#include <climits>
-#include <cstdint>
 
 TEST_CASE("ClampTimeoutMs computes in 64-bit and stays below INFINITE", "[subprocess][timeout]") {
     REQUIRE(pareto_nbd::ClampTimeoutMs(0) == 0u);

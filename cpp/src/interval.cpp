@@ -86,9 +86,19 @@ std::optional<std::vector<double>> BacktestPits(const std::string& csv_path,
                                                 double horizon, uint64_t seed,
                                                 std::string& why) {
     const int horizon_days = static_cast<int>(std::lround(horizon * 7.0));
+    // The backtest cutoff is derived from the cohort's as-of date: an invalid one is reported as
+    // such, never mistaken for a short upload.
+    std::string cutoff;
+    try {
+        cutoff = ShiftIsoDate(cohort.as_of_date, -horizon_days);
+    } catch (const IngestError&) {
+        why = "the cohort's as-of date ('" + cohort.as_of_date +
+              "') is not a valid YYYY-MM-DD date, so no backtest window could be placed";
+        return std::nullopt;
+    }
     CustomerFeatures cal;
     try {
-        cal = ingest_csv(csv_path, ShiftIsoDate(cohort.as_of_date, -horizon_days));
+        cal = ingest_csv(csv_path, cutoff);
     } catch (const IngestError& e) {
         const std::string what = e.what();
         if (what.find("no transactions on or before") != std::string::npos) {
@@ -146,9 +156,10 @@ std::optional<std::vector<double>> BacktestPits(const std::string& csv_path,
 
 // pits == nullptr -> raw (parametric) quantiles. Otherwise recalibrated (conformal) quantiles.
 // The identity warp is a calibration set u = {0, 1}: quantile(u, p) == p exactly.
+// `alive` is AliveProbs(params, c), computed once by the caller.
 CountIntervals Quantiles(const ParetoNbdParams& params, const CustomerFeatures& c, double horizon,
-                         uint64_t seed, const std::vector<double>* pits, IntervalMethod method) {
-    const std::vector<double> alive = AliveProbs(params, c);
+                         uint64_t seed, const std::vector<double>* pits, IntervalMethod method,
+                         const std::vector<double>& alive) {
     const std::vector<double> identity{0.0, 1.0};
     const std::vector<double>& u = pits ? *pits : identity;
     const std::vector<double> levels = BandLevels();
@@ -173,10 +184,16 @@ CountIntervals Quantiles(const ParetoNbdParams& params, const CustomerFeatures& 
 
 }  // namespace
 
+std::vector<double> AliveProbabilities(const ParetoNbdParams& params,
+                                       const CustomerFeatures& cohort) {
+    return AliveProbs(params, cohort);
+}
+
 CountIntervals ComputeCountIntervals(IntervalMode mode, const std::string& csv_path,
                                      const CustomerFeatures& cohort,
                                      const ParetoNbdParams& params, const ParamFitter& fit_params,
-                                     double horizon_weeks, uint64_t seed) {
+                                     double horizon_weeks, uint64_t seed,
+                                     const std::vector<double>* cohort_alive) {
     CountIntervals none;
     if (mode == IntervalMode::None) return none;
     if (cohort.x.size() > kIntervalMaxCustomers) {
@@ -186,6 +203,13 @@ CountIntervals ComputeCountIntervals(IntervalMode mode, const std::string& csv_p
         return none;
     }
     try {
+        // The final cohort's P(alive): the caller's precomputed values when they fit the cohort,
+        // otherwise evaluated here (once, for whichever method ends up running).
+        std::vector<double> own_alive;
+        if (cohort_alive == nullptr || cohort_alive->size() != cohort.x.size()) {
+            own_alive = AliveProbs(params, cohort);
+            cohort_alive = &own_alive;
+        }
         std::string fallback_reason;
         if (mode == IntervalMode::Auto || mode == IntervalMode::Conformal) {
             try {
@@ -193,7 +217,7 @@ CountIntervals ComputeCountIntervals(IntervalMode mode, const std::string& csv_p
                                          fallback_reason);
                 if (pits) {
                     return Quantiles(params, cohort, horizon_weeks, seed, &*pits,
-                                     IntervalMethod::Conformal);
+                                     IntervalMethod::Conformal, *cohort_alive);
                 }
             } catch (const std::exception& e) {
                 fallback_reason = std::string("the calibration backtest failed (") + e.what() + ")";
@@ -202,7 +226,7 @@ CountIntervals ComputeCountIntervals(IntervalMode mode, const std::string& csv_p
             }
         }
         CountIntervals r = Quantiles(params, cohort, horizon_weeks, seed, nullptr,
-                                     IntervalMethod::Parametric);
+                                     IntervalMethod::Parametric, *cohort_alive);
         if (!fallback_reason.empty()) {
             r.note = "Calibrated range unavailable: " + fallback_reason +
                      ". Showing an uncalibrated model-based range instead.";

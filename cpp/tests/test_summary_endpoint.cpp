@@ -7,6 +7,7 @@
 #include <string>
 
 #include "pareto_nbd/db.hpp"
+#include "job_cleanup.hpp"
 #include "test_server_fixture.hpp"
 
 // Real HTTP against the shared test server (see test_results_endpoint.cpp for why).
@@ -23,12 +24,13 @@ drogon::HttpResponsePtr GetSummary(const std::string& job_id) {
     return response;
 }
 
-std::string MakeDoneJob(const drogon::orm::DbClientPtr& db) {
+std::string MakeDoneJob(const drogon::orm::DbClientPtr& db,
+                        pareto_nbd::test::ScopedJobCleanup& cleanup) {
     auto rows = db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, 'done', 'x') "
         "RETURNING id",
         pareto_nbd::kDefaultBusinessId);
-    return rows[0]["id"].as<std::string>();
+    return cleanup.Track(rows[0]["id"].as<std::string>());
 }
 
 void AddRow(const drogon::orm::DbClientPtr& db, const std::string& job_id, int idx,
@@ -52,8 +54,9 @@ TEST_CASE("GET /jobs/{id}/summary aggregates a done job, excluding placeholder r
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string job_id = MakeDoneJob(db);
+    std::string job_id = MakeDoneJob(db, cleanup);
     //             idx  exp   p_alive clv   lo    hi    quality
     AddRow(db, job_id, 0, 1.0, 0.55,  10.0, 8.0,  12.0, "ok");
     AddRow(db, job_id, 1, 3.0, 1.0,   30.0, 30.0, 30.0, "ok");
@@ -108,8 +111,9 @@ TEST_CASE("summary reports has_clv_interval=false when every interval is degener
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string job_id = MakeDoneJob(db);
+    std::string job_id = MakeDoneJob(db, cleanup);
     AddRow(db, job_id, 0, 1.0, 0.5, 10.0, 10.0, 10.0, "ok");
 
     auto response = GetSummary(job_id);
@@ -122,8 +126,9 @@ TEST_CASE("summary of a job with no valid-forecast rows has empty-safe histogram
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string job_id = MakeDoneJob(db);
+    std::string job_id = MakeDoneJob(db, cleanup);
     AddRow(db, job_id, 0, 0.0, 0.0, 0.0, 0.0, 0.0, "forecast_unavailable");
 
     auto response = GetSummary(job_id);
@@ -141,6 +146,7 @@ TEST_CASE("summary returns 404 for unknown/not-done jobs and 400 for a malformed
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     REQUIRE(GetSummary("00000000-0000-0000-0000-000000000099")->getStatusCode() ==
             drogon::k404NotFound);
@@ -149,7 +155,7 @@ TEST_CASE("summary returns 404 for unknown/not-done jobs and 400 for a malformed
         "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, 'running', 'x') "
         "RETURNING id",
         pareto_nbd::kDefaultBusinessId);
-    REQUIRE(GetSummary(rows[0]["id"].as<std::string>())->getStatusCode() ==
+    REQUIRE(GetSummary(cleanup.Track(rows[0]["id"].as<std::string>()))->getStatusCode() ==
             drogon::k404NotFound);
 
     REQUIRE(GetSummary("not-a-valid-uuid")->getStatusCode() == drogon::k400BadRequest);
@@ -160,8 +166,9 @@ TEST_CASE("summary of a job without CLV has has_clv=false, null total_clv and nu
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string job_id = MakeDoneJob(db);
+    std::string job_id = MakeDoneJob(db, cleanup);
     db->execSqlSync("UPDATE jobs SET has_clv = false WHERE id = $1::uuid", job_id);
     // The worker leaves such rows 'ok' with 0.0 CLV placeholders.
     AddRow(db, job_id, 0, 1.0, 0.55, 0.0, 0.0, 0.0, "ok");
@@ -183,8 +190,9 @@ TEST_CASE("summary of a CLV job keeps its field names and adds has_clv=true", "[
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string job_id = MakeDoneJob(db);
+    std::string job_id = MakeDoneJob(db, cleanup);
     db->execSqlSync("UPDATE jobs SET has_clv = true WHERE id = $1::uuid", job_id);
     AddRow(db, job_id, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
     auto body = nlohmann::json::parse(GetSummary(job_id)->getBody());
@@ -198,14 +206,15 @@ TEST_CASE("summary of a legacy job (has_clv NULL) treats CLV as present iff an o
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string with_ok = MakeDoneJob(db);
+    std::string with_ok = MakeDoneJob(db, cleanup);
     AddRow(db, with_ok, 0, 1.0, 0.5, 10.0, 10.0, 10.0, "ok");
     auto b1 = nlohmann::json::parse(GetSummary(with_ok)->getBody());
     REQUIRE(b1["has_clv"] == true);
     REQUIRE(b1["total_clv"].get<double>() == Catch::Approx(10.0));
 
-    std::string without_ok = MakeDoneJob(db);
+    std::string without_ok = MakeDoneJob(db, cleanup);
     AddRow(db, without_ok, 0, 0.5, 0.25, 0.0, 0.0, 0.0, "insufficient_history");
     auto b2 = nlohmann::json::parse(GetSummary(without_ok)->getBody());
     REQUIRE(b2["has_clv"] == false);
@@ -218,8 +227,9 @@ TEST_CASE("summary forecast statistics include clv_unavailable rows (their forec
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string job_id = MakeDoneJob(db);
+    std::string job_id = MakeDoneJob(db, cleanup);
     db->execSqlSync("UPDATE jobs SET has_clv = true WHERE id = $1::uuid", job_id);
     AddRow(db, job_id, 0, 1.0, 0.8, 10.0, 10.0, 10.0, "ok");
     AddRow(db, job_id, 1, 2.0, 0.4, 0.0, 0.0, 0.0, "clv_unavailable");
@@ -228,4 +238,26 @@ TEST_CASE("summary forecast statistics include clv_unavailable rows (their forec
     REQUIRE(body["mean_p_alive"].get<double>() == Catch::Approx(0.6));
     REQUIRE(body["total_expected_purchases"].get<double>() == Catch::Approx(3.0));
     REQUIRE(body["total_clv"].get<double>() == Catch::Approx(10.0));
+}
+
+TEST_CASE("summary never reports a CLV interval for a job without CLV", "[api][summary][i6]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+
+    // Inconsistent stored rows (a widened range) on a job whose has_clv is false: the summary
+    // must stay self-consistent and report no CLV interval either.
+    std::string job_id = MakeDoneJob(db, cleanup);
+    db->execSqlSync("UPDATE jobs SET has_clv = false WHERE id = $1::uuid", job_id);
+    AddRow(db, job_id, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
+    auto body = nlohmann::json::parse(GetSummary(job_id)->getBody());
+    REQUIRE(body["has_clv"] == false);
+    REQUIRE(body["has_clv_interval"] == false);
+
+    // The same rows on a CLV job do report the interval.
+    std::string with_clv = MakeDoneJob(db, cleanup);
+    db->execSqlSync("UPDATE jobs SET has_clv = true WHERE id = $1::uuid", with_clv);
+    AddRow(db, with_clv, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
+    REQUIRE(nlohmann::json::parse(GetSummary(with_clv)->getBody())["has_clv_interval"] == true);
 }

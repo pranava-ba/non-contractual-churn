@@ -39,14 +39,23 @@ struct CountIntervals {
 // Fits the population parameters for a cohort (the worker passes the amortized estimator).
 using ParamFitter = std::function<ParetoNbdParams(const CustomerFeatures&)>;
 
+// Closed-form P(alive) for every customer of `cohort` under `params`, NaN where the forecast is
+// unavailable: ForecastOverflowError, or an x == 0 customer when WouldOverflow(params, 0) (the
+// same cohort-level pre-filter the worker's scoring uses). Parallel to the cohort.
+std::vector<double> AliveProbabilities(const ParetoNbdParams& params, const CustomerFeatures& cohort);
+
 // Never throws: every failure degrades (conformal -> parametric -> none) with a note.
 // Conformal calibrates with a temporal backtest of the same upload: ingest at
 // as_of - horizon, fit with fit_params, simulate, and compare to the purchases that actually
 // followed. The backtest always uses fit_params (the fast estimator), even when `params`
-// came from the MCMC path.
+// came from the MCMC path. `cohort_alive` (optional) is AliveProbabilities(params, cohort),
+// precomputed by a caller that needs it anyway (the worker scores with the same values), so the
+// final cohort's P(alive) is not evaluated twice; a vector whose size does not match the cohort
+// is ignored. The backtest's calibration cohort always computes its own.
 CountIntervals ComputeCountIntervals(IntervalMode mode, const std::string& csv_path,
                                      const CustomerFeatures& cohort,
                                      const ParetoNbdParams& params, const ParamFitter& fit_params,
-                                     double horizon_weeks, uint64_t seed = 12345);
+                                     double horizon_weeks, uint64_t seed = 12345,
+                                     const std::vector<double>* cohort_alive = nullptr);
 
 }  // namespace pareto_nbd

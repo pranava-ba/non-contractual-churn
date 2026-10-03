@@ -5,6 +5,7 @@
 #include <string>
 
 #include "pareto_nbd/db.hpp"
+#include "job_cleanup.hpp"
 #include "test_server_fixture.hpp"
 
 // Exercises the real GET /jobs/{id}/export.csv handler end to end over genuine HTTP, against
@@ -29,12 +30,15 @@ drogon::HttpResponsePtr GetExport(const std::string& job_id) {
     return response;
 }
 
-std::string InsertJob(const drogon::orm::DbClientPtr& db, const std::string& status) {
+// The job (and, through ScopedJobCleanup, its customers and results) is deleted when `cleanup`
+// goes out of scope, also when a REQUIRE fails.
+std::string InsertJob(const drogon::orm::DbClientPtr& db,
+                      pareto_nbd::test::ScopedJobCleanup& cleanup, const std::string& status) {
     auto job_rows = db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, $2, 'x') "
         "RETURNING id",
         pareto_nbd::kDefaultBusinessId, status);
-    return job_rows[0]["id"].as<std::string>();
+    return cleanup.Track(job_rows[0]["id"].as<std::string>());
 }
 
 void InsertResult(const drogon::orm::DbClientPtr& db, const std::string& job_id,
@@ -57,12 +61,13 @@ TEST_CASE("GET /jobs/{id}/export.csv streams a CSV of all results", "[api][expor
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string job_id = InsertJob(db, "done");
+    std::string job_id = InsertJob(db, cleanup, "done");
 
-    // external_customer_id is only unique per (business_id, external_customer_id) -- since
-    // kDefaultBusinessId and this test's db rows persist across runs (no per-test cleanup),
-    // scope the customer id by this run's fresh job_id so repeated runs never collide.
+    // external_customer_id is only unique per (business_id, external_customer_id): scope the
+    // customer id by this run's fresh job_id so runs never collide (a crashed run that skipped
+    // its cleanup included).
     // 1477186.37 is the exact value the final review saw truncated to "1.47719e+06" by the
     // default ostream precision.
     std::string customer_external_id = "cust-" + job_id;
@@ -91,8 +96,9 @@ TEST_CASE("GET /jobs/{id}/export.csv quotes/escapes free-text fields and guards 
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string job_id = InsertJob(db, "done");
+    std::string job_id = InsertJob(db, cleanup, "done");
     // Ids are scoped by job_id for cross-run uniqueness; the leading character of each is what
     // the formula-injection rule keys on.
     std::string comma_id = "acme, inc \"west\" " + job_id;
@@ -128,8 +134,9 @@ TEST_CASE("GET /jobs/{id}/export.csv returns header-only CSV for a done job with
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
-    std::string job_id = InsertJob(db, "done");
+    std::string job_id = InsertJob(db, cleanup, "done");
 
     auto response = GetExport(job_id);
     REQUIRE(response->getStatusCode() == drogon::k200OK);
@@ -141,16 +148,17 @@ TEST_CASE("GET /jobs/{id}/export.csv returns 404 for an unknown job and for a no
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto response = GetExport("00000000-0000-0000-0000-000000000099");
     REQUIRE(response->getStatusCode() == drogon::k404NotFound);
 
     // A queued job, and a failed job that DID write some partial rows before failing: neither
     // may be exported as if it were a complete result set.
-    std::string queued_job_id = InsertJob(db, "queued");
+    std::string queued_job_id = InsertJob(db, cleanup, "queued");
     REQUIRE(GetExport(queued_job_id)->getStatusCode() == drogon::k404NotFound);
 
-    std::string failed_job_id = InsertJob(db, "failed");
+    std::string failed_job_id = InsertJob(db, cleanup, "failed");
     InsertResult(db, failed_job_id, "partial-" + failed_job_id, 5.0, "ok");
     REQUIRE(GetExport(failed_job_id)->getStatusCode() == drogon::k404NotFound);
 }
@@ -228,10 +236,11 @@ TEST_CASE("GET /jobs/{id}/export.csv streams more than one 10,000-row page in a 
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     // 20,005 customers: two full keyset pages plus a partial third, so two page boundaries.
     constexpr int kRows = 20005;
-    std::string job_id = InsertJob(db, "done");
+    std::string job_id = InsertJob(db, cleanup, "done");
     db->execSqlSync(
         "INSERT INTO customers (business_id, external_customer_id, first_seen_job_id) "
         "SELECT $1::uuid, 'big-' || $2::text || '-' || lpad(g::text, 6, '0'), $2::uuid "
@@ -283,7 +292,4 @@ TEST_CASE("GET /jobs/{id}/export.csv streams more than one 10,000-row page in a 
             FAIL("row " << (i + 1) << " is '" << lines[static_cast<size_t>(i)] << "'");
         }
     }
-
-    db->execSqlSync("DELETE FROM forecast_results WHERE job_id = $1::uuid", job_id);
-    db->execSqlSync("DELETE FROM customers WHERE first_seen_job_id = $1::uuid", job_id);
 }

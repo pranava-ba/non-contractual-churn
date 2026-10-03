@@ -7,6 +7,7 @@
 #include <string>
 
 #include "pareto_nbd/db.hpp"
+#include "job_cleanup.hpp"
 #include "test_server_fixture.hpp"
 
 // Exercises the real GET /jobs/{id}/results handler end to end over genuine HTTP, against the
@@ -50,16 +51,17 @@ TEST_CASE("GET /jobs/{id}/results paginates forecast_results for a done job", "[
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto job_rows = db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, 'done', 'x') "
         "RETURNING id",
         pareto_nbd::kDefaultBusinessId);
-    std::string job_id = job_rows[0]["id"].as<std::string>();
+    std::string job_id = cleanup.Track(job_rows[0]["id"].as<std::string>());
 
-    // external_customer_id is only unique per (business_id, external_customer_id) -- since
-    // kDefaultBusinessId and this test's db rows persist across runs (no per-test cleanup),
-    // scope each customer id by this run's fresh job_id so repeated runs never collide.
+    // external_customer_id is only unique per (business_id, external_customer_id): scope each
+    // customer id by this run's fresh job_id so runs never collide (a crashed run that skipped
+    // its cleanup included).
     // Each row gets a distinct data_quality flag so the response is checked to carry the
     // per-row value through, not a constant.
     const char* kQualities[] = {"ok", "clv_unavailable", "forecast_unavailable"};
@@ -113,6 +115,7 @@ TEST_CASE("GET /jobs/{id}/results returns 404 for an unknown job and for a not-d
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto response = GetResults("00000000-0000-0000-0000-000000000099");
     REQUIRE(response->getStatusCode() == drogon::k404NotFound);
@@ -121,7 +124,7 @@ TEST_CASE("GET /jobs/{id}/results returns 404 for an unknown job and for a not-d
         "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, 'queued', 'x') "
         "RETURNING id",
         pareto_nbd::kDefaultBusinessId);
-    std::string queued_job_id = job_rows[0]["id"].as<std::string>();
+    std::string queued_job_id = cleanup.Track(job_rows[0]["id"].as<std::string>());
 
     auto response2 = GetResults(queued_job_id);
     REQUIRE(response2->getStatusCode() == drogon::k404NotFound);
@@ -140,12 +143,13 @@ TEST_CASE("GET /jobs/{id}/results sorts, filters by quality, and searches by cus
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto job_rows = db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, 'done', 'x') "
         "RETURNING id",
         pareto_nbd::kDefaultBusinessId);
-    std::string job_id = job_rows[0]["id"].as<std::string>();
+    std::string job_id = cleanup.Track(job_rows[0]["id"].as<std::string>());
 
     // ids sort lexically a < b < c; clv_point ascending is b (5) < c (20) < a (50).
     struct R { const char* suffix; double p; double clv; const char* q; };
@@ -204,11 +208,12 @@ TEST_CASE("GET /jobs/{id}/results rejects invalid sort, order and quality values
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     auto job_rows = db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, 'done', 'x') "
         "RETURNING id",
         pareto_nbd::kDefaultBusinessId);
-    std::string job_id = job_rows[0]["id"].as<std::string>();
+    std::string job_id = cleanup.Track(job_rows[0]["id"].as<std::string>());
 
     REQUIRE(GetResultsWith(job_id, {{"sort", "p_alive; DROP TABLE jobs"}})->getStatusCode() ==
             drogon::k400BadRequest);
@@ -225,11 +230,14 @@ TEST_CASE("GET /jobs/{id}/results rejects invalid sort, order and quality values
 namespace {
 
 // A done job with n result rows, inserted set-wise (generate_series) so large cohorts are cheap.
-std::string InsertDoneJobWithRows(const drogon::orm::DbClientPtr& db, int n) {
-    std::string job_id = db->execSqlSync(
+// The job, its customers and its results are deleted when `cleanup` goes out of scope, also when
+// a REQUIRE fails.
+std::string InsertDoneJobWithRows(const drogon::orm::DbClientPtr& db,
+                                  pareto_nbd::test::ScopedJobCleanup& cleanup, int n) {
+    std::string job_id = cleanup.Track(db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path) VALUES ($1::uuid, 'done', 'x') "
         "RETURNING id",
-        pareto_nbd::kDefaultBusinessId)[0]["id"].as<std::string>();
+        pareto_nbd::kDefaultBusinessId)[0]["id"].as<std::string>());
     db->execSqlSync(
         "INSERT INTO customers (business_id, external_customer_id, first_seen_job_id) "
         "SELECT $1::uuid, 'pg-' || $2::text || '-' || lpad(g::text, 6, '0'), $2::uuid "
@@ -251,7 +259,8 @@ TEST_CASE("GET /jobs/{id}/results clamps page_size to 500 and reports the clampe
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
-    const std::string job_id = InsertDoneJobWithRows(db, 501);
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    const std::string job_id = InsertDoneJobWithRows(db, cleanup, 501);
 
     auto resp = GetResults(job_id, "1", "100000");
     REQUIRE(resp->getStatusCode() == drogon::k200OK);
@@ -271,7 +280,8 @@ TEST_CASE("GET /jobs/{id}/results never overflows the offset (audit I5 scenario 
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
-    const std::string job_id = InsertDoneJobWithRows(db, 3);
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    const std::string job_id = InsertDoneJobWithRows(db, cleanup, 3);
 
     // (3-1) * 1500000000 overflowed a 32-bit int: Postgres saw a negative OFFSET and the
     // request failed with 500.
@@ -297,7 +307,8 @@ TEST_CASE("GET /jobs/{id}/results rejects non-numeric, zero or negative paging w
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
-    const std::string job_id = InsertDoneJobWithRows(db, 1);
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    const std::string job_id = InsertDoneJobWithRows(db, cleanup, 1);
 
     const std::pair<std::string, std::string> bad[] = {
         {"abc", "10"}, {"1", "abc"}, {"-1", "10"}, {"1", "-5"},

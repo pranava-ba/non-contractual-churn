@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <future>
 
 namespace pareto_nbd {
@@ -108,58 +109,84 @@ std::optional<std::string> DequeueJob(drogon::nosql::RedisClientPtr redis, int t
 
 namespace {
 
-// Runs one Redis command and hands its reply to `read` on the Redis loop thread; returns what
-// `read` produced, or nullopt on an error reply, a broken connection or a 5-second timeout.
+// Runs one Redis command and hands its reply to `read` on the Redis loop thread. The result says
+// whether Redis answered (`read` produced a value), rejected the command with an error reply (or
+// answered with something `read` cannot interpret), or did not answer at all: a broken
+// connection or the 5-second timeout.
 template <typename Read, typename... Args>
-std::optional<bool> QueryBool(const drogon::nosql::RedisClientPtr& redis, Read read,
-                              const char* format, Args... args) {
-    auto promise = std::make_shared<std::promise<std::optional<bool>>>();
+QueueQuery QueryQueue(const drogon::nosql::RedisClientPtr& redis, Read read, const char* format,
+                      Args... args) {
+    auto promise = std::make_shared<std::promise<QueueQuery>>();
     auto future = promise->get_future();
     redis->execCommandAsync(
         [promise, read](const drogon::nosql::RedisResult& r) {
             try {
-                promise->set_value(read(r));
+                const std::optional<bool> v = read(r);
+                promise->set_value(v ? QueueQuery{RedisReplyKind::Answer, *v}
+                                     : QueueQuery{RedisReplyKind::ErrorReply, false});
             } catch (...) {
-                promise->set_value(std::nullopt);
+                promise->set_value(QueueQuery{RedisReplyKind::ErrorReply, false});
             }
         },
-        [promise](const drogon::nosql::RedisException&) { promise->set_value(std::nullopt); },
+        [promise](const drogon::nosql::RedisException& e) {
+            promise->set_value(QueueQuery{e.code() == drogon::nosql::RedisErrorCode::kRedisError
+                                              ? RedisReplyKind::ErrorReply
+                                              : RedisReplyKind::NoReply,
+                                          false});
+        },
         format, args...);
     if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        return std::nullopt;
+        return QueueQuery{RedisReplyKind::NoReply, false};
     }
     return future.get();
 }
 
 }  // namespace
 
+std::optional<bool> ResolveQueueMembership(const std::function<QueueQuery()>& lpos,
+                                           const std::function<QueueQuery()>& lrange) {
+    const QueueQuery first = lpos();
+    if (first.kind == RedisReplyKind::Answer) return first.found;
+    // Only a command Redis rejected (LPOS is unknown before 6.0.6) is worth retrying another way.
+    // No reply at all means Redis is unreachable or stalled: a second 5-second round trip would
+    // only double the wait, so the membership is simply unknown.
+    if (first.kind == RedisReplyKind::NoReply) return std::nullopt;
+    const QueueQuery second = lrange();
+    if (second.kind == RedisReplyKind::Answer) return second.found;
+    return std::nullopt;
+}
+
 std::optional<bool> IsInQueue(drogon::nosql::RedisClientPtr redis, const std::string& job_id,
                               const std::string& queue_key) {
     if (!redis) { return std::nullopt; }
-    // LPOS replies with the index (integer) or nil.
-    auto found = QueryBool(
-        redis,
-        [](const drogon::nosql::RedisResult& r) -> std::optional<bool> {
-            if (r.type() == drogon::nosql::RedisResultType::kNil) return false;
-            if (r.type() == drogon::nosql::RedisResultType::kInteger) return true;
-            return std::nullopt;
+    return ResolveQueueMembership(
+        [&] {
+            // LPOS replies with the index (integer) or nil.
+            return QueryQueue(
+                redis,
+                [](const drogon::nosql::RedisResult& r) -> std::optional<bool> {
+                    if (r.type() == drogon::nosql::RedisResultType::kNil) return false;
+                    if (r.type() == drogon::nosql::RedisResultType::kInteger) return true;
+                    return std::nullopt;
+                },
+                "LPOS %s %s", queue_key.c_str(), job_id.c_str());
         },
-        "LPOS %s %s", queue_key.c_str(), job_id.c_str());
-    if (found) { return found; }
-    // Fallback for a Redis without LPOS (before 6.0.6): scan the whole list.
-    return QueryBool(
-        redis,
-        [job_id](const drogon::nosql::RedisResult& r) -> std::optional<bool> {
-            if (r.type() != drogon::nosql::RedisResultType::kArray) return std::nullopt;
-            for (const auto& item : r.asArray()) {
-                if (item.type() == drogon::nosql::RedisResultType::kString &&
-                    item.asString() == job_id) {
-                    return true;
-                }
-            }
-            return false;
-        },
-        "LRANGE %s 0 -1", queue_key.c_str());
+        [&] {
+            // Fallback for a Redis without LPOS (before 6.0.6): scan the whole list.
+            return QueryQueue(
+                redis,
+                [job_id](const drogon::nosql::RedisResult& r) -> std::optional<bool> {
+                    if (r.type() != drogon::nosql::RedisResultType::kArray) return std::nullopt;
+                    for (const auto& item : r.asArray()) {
+                        if (item.type() == drogon::nosql::RedisResultType::kString &&
+                            item.asString() == job_id) {
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                "LRANGE %s 0 -1", queue_key.c_str());
+        });
 }
 
 }  // namespace pareto_nbd

@@ -1,6 +1,10 @@
 #include <catch2/catch_test_macros.hpp>
+#include <climits>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
+#include <string>
 #include "pareto_nbd/storage.hpp"
 
 TEST_CASE("LocalDiskStorage round-trips a put through GetPath", "[storage]") {
@@ -67,11 +71,6 @@ TEST_CASE("LocalDiskStorage::Remove cannot escape the storage root", "[storage]"
 
 // ---- Hardening Task 1: centralised key validation, atomic Put, ResolveUploadDir ----
 
-#include <climits>
-#include <cstdlib>
-#include <stdexcept>
-#include <string>
-
 namespace {
 
 void SetEnv(const char* k, const std::string& v) {
@@ -96,6 +95,29 @@ size_t CountFiles(const std::filesystem::path& dir) {
     }
     return n;
 }
+
+// Removes `dir` (and its parent, when that was created too) on scope exit, but only if the test
+// is what created it: a pre-existing directory (e.g. a dev api_server's ./data/uploads) is kept.
+class RemoveIfCreated {
+public:
+    explicit RemoveIfCreated(std::filesystem::path dir)
+        : dir_(std::move(dir)),
+          dir_existed_(std::filesystem::exists(dir_)),
+          parent_existed_(std::filesystem::exists(dir_.parent_path())) {}
+    ~RemoveIfCreated() {
+        std::error_code ec;
+        if (!dir_existed_) std::filesystem::remove_all(dir_, ec);
+        if (!parent_existed_ && std::filesystem::is_empty(dir_.parent_path(), ec)) {
+            std::filesystem::remove(dir_.parent_path(), ec);
+        }
+    }
+    RemoveIfCreated(const RemoveIfCreated&) = delete;
+    RemoveIfCreated& operator=(const RemoveIfCreated&) = delete;
+
+private:
+    std::filesystem::path dir_;
+    bool dir_existed_, parent_existed_;
+};
 
 }  // namespace
 
@@ -182,6 +204,7 @@ TEST_CASE("LocalDiskStorage::Put replaces an existing file atomically and leaves
 TEST_CASE("ResolveUploadDir defaults, honours PARETO_UPLOAD_DIR and rejects unwritable dirs",
           "[storage][uploaddir]") {
     UnsetEnv("PARETO_UPLOAD_DIR");
+    const RemoveIfCreated default_dir_guard(std::filesystem::absolute("./data/uploads"));
     auto dflt = std::filesystem::path(pareto_nbd::ResolveUploadDir());
     REQUIRE(dflt.is_absolute());
     REQUIRE(dflt == (std::filesystem::absolute("./data/uploads")).lexically_normal());
@@ -211,5 +234,35 @@ TEST_CASE("ResolveUploadDir defaults, honours PARETO_UPLOAD_DIR and rejects unwr
     REQUIRE_THROWS_AS(pareto_nbd::ResolveUploadDir(), std::runtime_error);
 
     UnsetEnv("PARETO_UPLOAD_DIR");
+    std::filesystem::remove_all(base);
+}
+
+TEST_CASE("LocalDiskStorage rejects only a whole '..' component, not '..' inside a name",
+          "[storage][keys]") {
+    auto base = std::filesystem::temp_directory_path() / "pareto_nbd_storage_dotdot";
+    std::filesystem::remove_all(base);
+    pareto_nbd::LocalDiskStorage storage(base.string());
+    REQUIRE_NOTHROW(storage.Put("uploads/a..b.csv", "x"));
+    REQUIRE(storage.Exists("uploads/a..b.csv"));
+    REQUIRE(std::filesystem::exists(base / "uploads" / "a..b.csv"));
+    REQUIRE_NOTHROW(storage.Put("uploads/..hidden", "y"));
+    REQUIRE(storage.Exists("uploads/..hidden"));
+    REQUIRE_THROWS_AS(storage.Put("uploads/../a.csv", "z"), std::invalid_argument);
+    std::filesystem::remove_all(base);
+}
+
+TEST_CASE("LocalDiskStorage::Put leaves no temp file and ResolveUploadDir no probe file",
+          "[storage][atomic]") {
+    auto base = std::filesystem::temp_directory_path() / "pareto_nbd_storage_tmpnames";
+    std::filesystem::remove_all(base);
+    {
+        pareto_nbd::LocalDiskStorage storage(base.string());
+        for (int i = 0; i < 20; ++i) storage.Put("uploads/same.csv", std::to_string(i));
+        REQUIRE(CountFiles(base) == 1);
+    }
+    SetEnv("PARETO_UPLOAD_DIR", (base / "probe").string());
+    pareto_nbd::ResolveUploadDir();
+    UnsetEnv("PARETO_UPLOAD_DIR");
+    REQUIRE(std::filesystem::is_empty(base / "probe"));
     std::filesystem::remove_all(base);
 }

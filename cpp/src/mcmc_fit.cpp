@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <nlohmann/json.hpp>
 #include <sstream>
+#include <thread>
 
 #include "pareto_nbd/subprocess.hpp"
 
@@ -18,7 +19,6 @@ std::string EnvOr(const char* name, const std::string& fallback) {
     return (v && *v) ? std::string(v) : fallback;
 }
 
-
 McmcFitResult Unavailable(const std::string& reason) {
     McmcFitResult r;
     r.note = "High-precision refit unavailable (" + reason + ") - used the fast estimator instead.";
@@ -29,6 +29,9 @@ McmcFitResult Unavailable(const std::string& reason) {
 // every exit path of RunMcmcFit cleans up. Unless disarmed via keep_draws(), it also deletes the
 // draws file: on any failure a partial draws file is useless, so only the success path keeps it.
 // Remove failures are swallowed -- cleanup must never turn a fit (or its fallback) into an error.
+// A file that is still there after a remove is retried (kMcmcRemoveTries attempts,
+// kMcmcRemoveRetryDelay apart): on Windows a child killed after a timeout can keep its handle on
+// the draws file open for a moment, and the delete fails until the handle is released.
 class McmcFileCleanup {
 public:
     McmcFileCleanup(UploadStorage& storage, std::string cohort_key, std::string fit_key,
@@ -46,9 +49,18 @@ public:
 
 private:
     void SafeRemove(const std::string& key) noexcept {
-        try {
-            storage_.Remove(key);
-        } catch (...) {
+        for (int attempt = 1; attempt <= kMcmcRemoveTries; ++attempt) {
+            try {
+                storage_.Remove(key);
+                if (!storage_.Exists(key)) return;
+            } catch (...) {
+            }
+            if (attempt < kMcmcRemoveTries) {
+                try {
+                    std::this_thread::sleep_for(kMcmcRemoveRetryDelay);
+                } catch (...) {
+                }
+            }
         }
     }
     UploadStorage& storage_;

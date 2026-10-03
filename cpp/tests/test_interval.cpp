@@ -1,4 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <random>
 #include <unordered_map>
@@ -8,6 +11,15 @@
 using namespace pareto_nbd;
 
 namespace {
+
+// Removes a temp file on scope exit, even when a REQUIRE fails.
+struct TempFile {
+    std::string path;
+    explicit TempFile(std::string p) : path(std::move(p)) {}
+    ~TempFile() { std::remove(path.c_str()); }
+    TempFile(const TempFile&) = delete;
+    TempFile& operator=(const TempFile&) = delete;
+};
 
 const ParetoNbdParams kTrue{0.8, 10.0, 0.6, 12.0};
 
@@ -66,7 +78,8 @@ TEST_CASE("mode none returns no intervals", "[interval]") {
 }
 
 TEST_CASE("parametric 90% interval covers realized counts under the true parameters", "[interval]") {
-    const std::string path = "interval_synth_cov.csv";
+    const TempFile f("interval_synth_cov.csv");
+    const std::string& path = f.path;
     WriteSyntheticCsv(path, 2000, 11);
     const CustomerFeatures full = ingest_csv(path);
     const CustomerFeatures cal = ingest_csv(path, ShiftIsoDate(full.as_of_date, -182));
@@ -85,11 +98,11 @@ TEST_CASE("parametric 90% interval covers realized counts under the true paramet
         if (y >= r.lower[i] && y <= r.upper[i]) ++covered;
     }
     REQUIRE(static_cast<double>(covered) / static_cast<double>(cal.x.size()) >= 0.85);
-    std::remove(path.c_str());
 }
 
 TEST_CASE("conformal mode backtests on the upload and reports the conformal method", "[interval]") {
-    const std::string path = "interval_synth_conf.csv";
+    const TempFile f("interval_synth_conf.csv");
+    const std::string& path = f.path;
     WriteSyntheticCsv(path, 1500, 5);
     const CustomerFeatures full = ingest_csv(path);
     auto r = ComputeCountIntervals(IntervalMode::Conformal, path, full, kTrue, TrueFitter(), 26.0);
@@ -97,11 +110,11 @@ TEST_CASE("conformal mode backtests on the upload and reports the conformal meth
     REQUIRE(r.note.empty());
     REQUIRE(r.lower.size() == full.x.size());
     for (size_t i = 0; i < full.x.size(); ++i) REQUIRE(r.lower[i] <= r.upper[i]);
-    std::remove(path.c_str());
 }
 
 TEST_CASE("short history falls back from conformal to parametric with a note", "[interval]") {
-    const std::string path = "interval_short.csv";
+    const TempFile f("interval_short.csv");
+    const std::string& path = f.path;
     {
         std::ofstream out(path);
         out << "customer_id,transaction_date,amount\n"
@@ -114,7 +127,6 @@ TEST_CASE("short history falls back from conformal to parametric with a note", "
         REQUIRE(r.note.rfind("Calibrated range unavailable", 0) == 0);
         REQUIRE(r.lower.size() == c.x.size());
     }
-    std::remove(path.c_str());
 }
 
 TEST_CASE("an oversized cohort gets no interval and an explanatory note", "[interval]") {
@@ -127,12 +139,6 @@ TEST_CASE("an oversized cohort gets no interval and an explanatory note", "[inte
 }
 
 namespace {
-struct TempFile {
-    std::string path;
-    explicit TempFile(std::string p) : path(std::move(p)) {}
-    ~TempFile() { std::remove(path.c_str()); }
-};
-
 double Coverage(const CountIntervals& r, const CustomerFeatures& cohort,
                 const std::unordered_map<std::string, double>& x_full) {
     size_t covered = 0;
@@ -195,4 +201,106 @@ TEST_CASE("too few calibration customers falls back to parametric with a note", 
     auto r = ComputeCountIntervals(IntervalMode::Conformal, f.path, full, kTrue, TrueFitter(), 26.0);
     REQUIRE(r.method == IntervalMethod::Parametric);
     REQUIRE(r.note.find("too few customers") != std::string::npos);
+}
+
+TEST_CASE("too few SCORABLE calibration customers falls back to parametric with a note",
+          "[interval]") {
+    // 300 customers all have history before the backtest cutoff (cal.x.size() >= 100), but the
+    // cohort being scored holds only 40 of them, so at most 40 calibration PITs exist: the
+    // pits.size() < kMinCalibrationCustomers branch, not the cal.x.size() one.
+    TempFile f("interval_few_pits.csv");
+    WriteSyntheticCsv(f.path, 300, 17);
+    const CustomerFeatures full = ingest_csv(f.path);
+    const CustomerFeatures cal = ingest_csv(f.path, ShiftIsoDate(full.as_of_date, -182));
+    REQUIRE(cal.x.size() >= kMinCalibrationCustomers);
+    CustomerFeatures subset;
+    subset.has_monetary = full.has_monetary;
+    subset.as_of_date = full.as_of_date;
+    for (size_t i = 0; i < 40; ++i) {
+        subset.customer_id.push_back(full.customer_id[i]);
+        subset.x.push_back(full.x[i]);
+        subset.t_x.push_back(full.t_x[i]);
+        subset.T_cal.push_back(full.T_cal[i]);
+        subset.m_bar.push_back(full.m_bar[i]);
+    }
+    auto r = ComputeCountIntervals(IntervalMode::Conformal, f.path, subset, kTrue, TrueFitter(), 26.0);
+    INFO(r.note);
+    REQUIRE(r.method == IntervalMethod::Parametric);
+    REQUIRE(r.note.find("too few scorable customers (") != std::string::npos);
+    REQUIRE(r.note.find("too few customers (") == std::string::npos);
+    REQUIRE(r.lower.size() == subset.x.size());
+}
+
+TEST_CASE("a malformed or empty cohort as-of date falls back with an accurate note", "[interval]") {
+    TempFile f("interval_bad_as_of.csv");
+    WriteSyntheticCsv(f.path, 300, 19);
+    CustomerFeatures cohort = ingest_csv(f.path);
+    for (const char* bad : {"", "not-a-date", "2024-02-30"}) {
+        INFO("as_of_date '" << bad << "'");
+        cohort.as_of_date = bad;
+        auto r = ComputeCountIntervals(IntervalMode::Auto, f.path, cohort, kTrue, TrueFitter(), 26.0);
+        INFO(r.note);
+        REQUIRE(r.method == IntervalMethod::Parametric);
+        REQUIRE(r.note.rfind("Calibrated range unavailable", 0) == 0);
+        REQUIRE(r.note.find("as-of date") != std::string::npos);
+        // Not blamed on the upload's length: the history is long enough, the date is the problem.
+        REQUIRE(r.note.find("weeks of history") == std::string::npos);
+        REQUIRE(r.lower.size() == cohort.x.size());
+    }
+}
+
+TEST_CASE("AliveProbabilities is P(alive) per customer, NaN where the forecast is unavailable",
+          "[interval][alive]") {
+    CustomerFeatures c;
+    c.customer_id = {"a", "b", "c"};
+    c.x = {0.0, 5.0, 2.0};
+    c.t_x = {0.0, 25.0, 29.0};
+    c.T_cal = {30.0, 30.0, 30.0};
+    const auto ok = AliveProbabilities(kTrue, c);
+    REQUIRE(ok.size() == 3);
+    for (size_t i = 0; i < 3; ++i) REQUIRE(ok[i] == p_alive(kTrue, c.x[i], c.t_x[i], c.T_cal[i]));
+    // The x == 0 customer overflows under these parameters (worker test premise).
+    const ParetoNbdParams overflow{0.7, 1e-6, 0.6, 100.0};
+    const auto o = AliveProbabilities(overflow, c);
+    REQUIRE(std::isnan(o[0]));
+    REQUIRE(std::isfinite(o[1]));
+}
+
+TEST_CASE("intervals are identical with and without precomputed P(alive)", "[interval][alive]") {
+    TempFile f("interval_precomputed_alive.csv");
+    WriteSyntheticCsv(f.path, 600, 29);
+    const CustomerFeatures cohort = ingest_csv(f.path);
+    const std::vector<double> alive = AliveProbabilities(kTrue, cohort);
+    for (IntervalMode m : {IntervalMode::Conformal, IntervalMode::Parametric}) {
+        INFO("mode " << ToString(m));
+        auto own = ComputeCountIntervals(m, f.path, cohort, kTrue, TrueFitter(), 26.0, 777);
+        auto pre = ComputeCountIntervals(m, f.path, cohort, kTrue, TrueFitter(), 26.0, 777, &alive);
+        REQUIRE(own.method == pre.method);
+        REQUIRE(own.note == pre.note);
+        REQUIRE(own.lower == pre.lower);
+        REQUIRE(own.upper == pre.upper);
+    }
+    // A vector of the wrong length is ignored rather than read out of bounds.
+    const std::vector<double> short_alive(3, 0.5);
+    auto own = ComputeCountIntervals(IntervalMode::Parametric, f.path, cohort, kTrue, TrueFitter(),
+                                     26.0, 777);
+    auto bad = ComputeCountIntervals(IntervalMode::Parametric, f.path, cohort, kTrue, TrueFitter(),
+                                     26.0, 777, &short_alive);
+    REQUIRE(own.lower == bad.lower);
+    REQUIRE(own.upper == bad.upper);
+}
+
+TEST_CASE("ComputeCountIntervals uses the precomputed P(alive) it is given", "[interval][alive]") {
+    TempFile f("interval_precomputed_used.csv");
+    WriteSyntheticCsv(f.path, 200, 31);
+    const CustomerFeatures cohort = ingest_csv(f.path);
+    // Everyone certainly dead: no customer can buy again, so every band collapses to [0, 0].
+    const std::vector<double> dead(cohort.x.size(), 0.0);
+    auto r = ComputeCountIntervals(IntervalMode::Parametric, f.path, cohort, kTrue, TrueFitter(),
+                                   26.0, 777, &dead);
+    REQUIRE(r.method == IntervalMethod::Parametric);
+    for (size_t i = 0; i < cohort.x.size(); ++i) REQUIRE(r.upper[i] == 0.0);
+    auto own = ComputeCountIntervals(IntervalMode::Parametric, f.path, cohort, kTrue, TrueFitter(),
+                                     26.0, 777);
+    REQUIRE(std::any_of(own.upper.begin(), own.upper.end(), [](double u) { return u > 0.0; }));
 }

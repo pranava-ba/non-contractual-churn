@@ -1,6 +1,7 @@
 #pragma once
 #include <drogon/nosql/RedisClient.h>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -68,9 +69,24 @@ std::optional<std::string> DequeueJob(drogon::nosql::RedisClientPtr redis, int t
                                       const std::string& queue_key = kJobQueueKey);
 
 // Whether job_id is currently an entry of the Redis list queue_key: true / false, or nullopt
-// when Redis could not answer (error reply, broken connection, 5-second timeout). Uses LPOS
-// (Redis >= 6.0.6) and falls back to scanning the list with LRANGE if LPOS is rejected.
+// when Redis could not answer. Uses LPOS (Redis >= 6.0.6) and falls back to scanning the list
+// with LRANGE only when Redis rejects LPOS with an error reply; a timeout or broken connection is
+// nullopt straight away (see ResolveQueueMembership).
 std::optional<bool> IsInQueue(drogon::nosql::RedisClientPtr redis, const std::string& job_id,
                               const std::string& queue_key);
+
+// How one Redis membership query ended: Redis answered, Redis rejected the command (an error
+// reply, or a reply of an unexpected shape), or no reply arrived (timeout, broken connection).
+enum class RedisReplyKind { Answer, ErrorReply, NoReply };
+struct QueueQuery {
+    RedisReplyKind kind = RedisReplyKind::NoReply;
+    bool found = false;  // meaningful only for Answer
+};
+
+// IsInQueue's decision rule, split out so it can be tested without a misbehaving Redis: runs
+// `lpos`; an Answer is final; only an ErrorReply runs `lrange` (whose Answer is final, anything
+// else nullopt); a NoReply returns nullopt without running `lrange`.
+std::optional<bool> ResolveQueueMembership(const std::function<QueueQuery()>& lpos,
+                                           const std::function<QueueQuery()>& lrange);
 
 }  // namespace pareto_nbd

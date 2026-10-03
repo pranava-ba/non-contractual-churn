@@ -9,6 +9,47 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app hardening (Task 6a): engine guards, single model load, sweep and cleanup fixes
+- **Legacy jobs and `interval_mode`.** Job rows created before the `interval_mode` column existed got the
+  column's default, `auto`, when the schema was applied. A refit of such a legacy job therefore copies
+  `auto` and now produces a CLV interval (conformal or parametric), which the original job never had.
+- **Simulator guards.** `SimulatePredictiveCounts` returns all-zero draws when `x`, `T`, the horizon or
+  P(alive) is not finite, or when `r + x`, `alpha + T`, `s` or `beta + T` is not positive, instead of handing
+  `std::gamma_distribution` an invalid parameter (undefined behaviour: on MSVC some of these hung forever).
+  Poisson draws use a 64-bit count (a large mean overflowed the 32-bit `long` on Windows), and a non-finite
+  mean draws 0.
+- **One ONNX load and one P(alive) pass per job.** The worker loads the amortized model once per job, on
+  first use, and shares it between the cohort fit and the interval backtest's calibration fit (it used to be
+  loaded per fit). P(alive) for the final cohort is computed once (`AliveProbabilities`) and passed to both
+  `ComputeCountIntervals` and `ComputeCohortForecast`; results are identical.
+- **Interval notes.** A cohort whose as-of date is malformed or empty now falls back to the parametric range
+  with a note naming the invalid as-of date (it was reported as an ingest failure of the backtest window).
+- **Impossible dates.** `ShiftIsoDate` and `ingest_csv(path, as_of)` reject dates such as `2024-02-30`
+  (previously silently normalised to the next month) with `IngestError`; pre-1970 dates work on Windows.
+- **Ingest wording.** A bad amount is reported by **data row** (`... in data row 2`), counted without the
+  header and blank lines, which Arrow skips; it was a misleading file "row" number.
+- **Requeue sweep.** The first queue-membership check Redis cannot answer, or the first failed re-push, now
+  ends the sweep (the next sweep retries) instead of costing up to two 5-second timeouts per remaining job.
+  `IsInQueue` falls back from `LPOS` to `LRANGE` only when Redis rejects `LPOS` with an error reply, never
+  after a timeout or a broken connection. The sweep checks the worker's stop flag between jobs.
+- **Bounded failure marking.** Marking a job failed waits at most 30 s for its UPDATE (logged if it gives
+  up), so a lane thread can no longer block forever on a row lock or a stalled database.
+- **Schema lock order.** `db/schema.sql` now changes `jobs` before `forecast_results` (the worker's result
+  transaction locks them in that order), so applying the schema while a worker writes results cannot
+  deadlock. New index `forecast_results(customer_id)`: without it every deleted customer row costs a full
+  scan of `forecast_results` for the foreign-key check.
+- **Storage.** `Put`'s temp file and `ResolveUploadDir`'s write probe are named with the process id plus a
+  random tag and a counter, so an `api_server` and a `worker` sharing the upload directory cannot collide.
+  The upload handler's orphan-file guard can no longer throw from its destructor. MCMC cleanup retries a
+  delete that did not take (3 tries, 100 ms apart), since a child killed on timeout can briefly keep its
+  Windows handle on the draws file.
+- **Summary consistency.** `GET /jobs/{id}/summary` reports `has_clv_interval: false` whenever `has_clv`
+  is false.
+- **Tests clean up after themselves.** Tests that insert jobs (worker, refit, jobs, uploads, results,
+  summary, export, integration) delete them, with their refits, results and customers, through a
+  `ScopedJobCleanup` helper, also when an assertion fails; the requeue tests only ever consider the rows
+  they created. A full `unit_tests` run no longer leaves job rows behind in the shared dev database.
+
 ### 2026-10-03 — C++ SaaS app hardening (Task 4): CLV semantics end to end
 - **Non-positive spend (audit I3, worker side).** A repeat customer (`x > 0`) whose mean spend `m_bar` is
   `<= 0` (refund-heavy, e.g. 50, -80, 10) is now `data_quality = 'clv_unavailable'` with `0.0` CLV

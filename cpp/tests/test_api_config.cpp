@@ -18,6 +18,7 @@
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/queue.hpp"
 #include "pareto_nbd/storage.hpp"
+#include "job_cleanup.hpp"
 #include "scoped_env.hpp"
 #include "test_server_fixture.hpp"
 
@@ -117,6 +118,7 @@ TEST_CASE("POST /uploads answers 429 while every upload slot is taken", "[api][u
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto post = [] {
         auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
@@ -147,6 +149,7 @@ TEST_CASE("POST /uploads answers 429 while every upload slot is taken", "[api][u
     // Slots released: the same upload goes through, and the handler gave its own slot back.
     auto ok = post();
     REQUIRE(ok->getStatusCode() == drogon::k200OK);
+    cleanup.Track(nlohmann::json::parse(ok->getBody())["job_id"].get<std::string>());
     REQUIRE(pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey).has_value());
     // The handler releases its slot when it returns, just after queueing the response.
     for (int i = 0; i < 100 && limiter.InUse() != 0; ++i) {

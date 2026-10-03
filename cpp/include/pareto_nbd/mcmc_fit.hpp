@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <string>
 #include "pareto_nbd/forecast.hpp"
 #include "pareto_nbd/ingest.hpp"
@@ -12,6 +13,11 @@ struct McmcFitResult {
     std::string draws_key;  // storage key of the saved posterior draws (.npz), empty if none
     std::string note;       // user-facing reason, set when !ok
 };
+
+// Cleanup of RunMcmcFit's files tries a delete this many times, this far apart, while the file is
+// still there (a child killed on timeout can briefly keep a Windows handle on the draws file).
+inline constexpr int kMcmcRemoveTries = 3;
+inline constexpr std::chrono::milliseconds kMcmcRemoveRetryDelay{100};
 
 // PARETO_MCMC_TIMEOUT_S in seconds: default 600, non-positive/junk -> 600, capped at 86400.
 int McmcTimeoutSeconds();

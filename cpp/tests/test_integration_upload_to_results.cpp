@@ -9,6 +9,7 @@
 #include "pareto_nbd/queue.hpp"
 #include "pareto_nbd/storage.hpp"
 #include "pareto_nbd/worker.hpp"
+#include "job_cleanup.hpp"
 #include "test_server_fixture.hpp"
 
 // End-to-end integration test for spec §7: "an end-to-end test that uploads a known small
@@ -71,6 +72,7 @@ TEST_CASE("Full loop: upload -> worker processes -> results are queryable over r
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     // Step 1: POST /uploads over real HTTP. The shared fixture registers this route with
     // storage root "./data/test_server_uploads" (test_server_fixture.cpp) -- the
@@ -88,7 +90,7 @@ TEST_CASE("Full loop: upload -> worker processes -> results are queryable over r
     REQUIRE(upload_resp->getStatusCode() == drogon::k200OK);
     auto upload_body = nlohmann::json::parse(upload_resp->getBody());
     REQUIRE(upload_body.contains("job_id"));
-    std::string job_id = upload_body["job_id"].get<std::string>();
+    std::string job_id = cleanup.Track(upload_body["job_id"].get<std::string>());
 
     // Step 2: GET /jobs/{id} immediately after upload -- must show 'queued', since nothing
     // has dequeued or processed it yet.

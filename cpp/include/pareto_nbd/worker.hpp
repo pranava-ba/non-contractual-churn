@@ -1,8 +1,12 @@
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/orm/DbClient.h>
+#include <functional>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -35,6 +39,9 @@ inline constexpr size_t kRequeueBatchLimit = 500;
 // The error_reason the reaper records on a job whose worker stopped heartbeating.
 inline const std::string kWorkerInterruptedReason = "worker interrupted, please resubmit";
 
+// How long MarkJobFailed waits for its UPDATE before giving up (and logging).
+inline constexpr std::chrono::milliseconds kMarkFailedWait{30000};
+
 // kHeartbeatSeconds, overridable via PARETO_HEARTBEAT_S (a whole number in [1, 3600]; anything
 // else falls back to the default). Read on every call.
 int HeartbeatIntervalSeconds();
@@ -48,6 +55,20 @@ int RequeueAfterSeconds();
 // Writes `line` plus a newline to stderr as one unit, under a process-wide mutex, so lines from
 // concurrent lane threads never interleave. Never throws.
 void LogLine(const std::string& line) noexcept;
+
+// Marks a job this worker still holds ('running') failed with `reason` and completed_at now();
+// a job in any other status is left alone (one the reaper failed keeps the reaper's reason).
+// Waits at most `wait` for the UPDATE: a row lock held elsewhere or a stalled database costs the
+// caller that long, never forever. Returns true once the UPDATE ran (whether or not it matched a
+// row); false, after logging, on a database error or when the wait ran out (the UPDATE may still
+// run later). Never throws.
+bool MarkJobFailed(drogon::orm::DbClientPtr db, const std::string& job_id,
+                   const std::string& reason,
+                   std::chrono::milliseconds wait = kMarkFailedWait) noexcept;
+
+// How many AmortizedModel (ONNX) instances ProcessOneJob has loaded in this process. Each job
+// loads at most one, on first use, shared by its cohort fit and its interval backtest. Test hook.
+uint64_t AmortizedModelLoadCount();
 
 // Claims the job atomically (only a 'queued' job is claimed, so a duplicate delivery, or a job
 // that was failed or finished meanwhile, is skipped untouched), loads its CSV, runs the full
@@ -68,13 +89,36 @@ void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, Uploa
 // deleted, all in one statement. Returns how many jobs were reaped. Throws on a DB error.
 int ReapStaleJobs(drogon::orm::DbClientPtr db, int lease_seconds);
 
-// Re-pushes lost queued jobs. Considers at most `limit` jobs (oldest first) that are 'queued',
-// were created more than after_seconds ago, and were not re-pushed within the last after_seconds
-// (jobs.requeued_at). Each one that is on neither fast_queue_key nor slow_queue_key is RPUSHed
-// onto the lane the API would pick: IsSlowLane(fit_mode, n_customers), or, for a legacy job
-// without n_customers, the slow lane only when fit_mode is 'mcmc'. requeued_at is then set. A job
-// whose list membership cannot be checked is skipped this sweep. Duplicate delivery is harmless
-// (ProcessOneJob's claim is atomic). Returns the number of jobs pushed. Throws on a DB error.
+// Answers "is job_id on the list queue_key?" for RequeueLostJobs: true / false, or nullopt when
+// Redis could not answer. The default is IsInQueue on the sweep's Redis client.
+using QueueProbe =
+    std::function<std::optional<bool>(const std::string& job_id, const std::string& queue_key)>;
+
+struct RequeueOptions {
+    // At most this many candidate jobs (oldest first) per sweep.
+    size_t limit = kRequeueBatchLimit;
+    // Checked before each candidate: once true the sweep returns what it pushed so far.
+    const std::atomic<bool>* stop = nullptr;
+    // Test seam: when non-empty, only these job ids are candidates, so a test never touches
+    // rows it did not create in a shared database.
+    std::vector<std::string> only_job_ids;
+    // Test seam: replaces the IsInQueue membership check.
+    QueueProbe probe;
+};
+
+// Re-pushes lost queued jobs. Considers at most options.limit jobs (oldest first) that are
+// 'queued', were created more than after_seconds ago, and were not re-pushed within the last
+// after_seconds (jobs.requeued_at). Each one that is on neither fast_queue_key nor slow_queue_key
+// is RPUSHed onto the lane the API would pick: IsSlowLane(fit_mode, n_customers), or, for a legacy
+// job without n_customers, the slow lane only when fit_mode is 'mcmc'. requeued_at is then set.
+// The first membership check that cannot be answered, or push that fails (Redis timing out or
+// failing), ends the sweep -- the next sweep retries -- so a stalled Redis costs one timeout per
+// sweep, not two per candidate; so does options.stop. Duplicate delivery is harmless (ProcessOneJob's claim is
+// atomic). Returns the number of jobs pushed. Throws on a DB error.
+int RequeueLostJobs(drogon::orm::DbClientPtr db, drogon::nosql::RedisClientPtr redis,
+                    const std::string& fast_queue_key, const std::string& slow_queue_key,
+                    int after_seconds, const RequeueOptions& options);
+// The same with default options except `limit`.
 int RequeueLostJobs(drogon::orm::DbClientPtr db, drogon::nosql::RedisClientPtr redis,
                     const std::string& fast_queue_key, const std::string& slow_queue_key,
                     int after_seconds, size_t limit = kRequeueBatchLimit);
@@ -88,10 +132,13 @@ struct ReaperConfig {
     drogon::nosql::RedisClientPtr redis;
     std::string fast_queue_key = kJobQueueKey;
     std::string slow_queue_key = kSlowJobQueueKey;
+    // Test seam passed to RequeueOptions::only_job_ids (empty: every queued job).
+    std::vector<std::string> requeue_only_job_ids;
 };
 
 // Runs ReapStaleJobs and then RequeueLostJobs once immediately, and again every
-// cfg.interval_seconds until `stop` is true. Errors are logged, never thrown.
+// cfg.interval_seconds until `stop` is true (the requeue sweep also checks `stop` between
+// jobs). Errors are logged, never thrown.
 void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
                    const std::atomic<bool>& stop);
 
@@ -152,13 +199,18 @@ struct CohortForecast {
 // E[x*] over the forecast horizon, and data_quality: 'forecast_unavailable' with 0.0
 // placeholders on ForecastOverflowError (pre-filtered once per cohort for x==0 customers), else
 // 'insufficient_history' for x==0, else 'ok'. CLV = nu * E[x*] from a cohort Gamma-Gamma fit when
-// the cohort has spend data; a non-finite CLV becomes 0.0 placeholders and, if the row would
-// otherwise be 'ok', 'clv_unavailable' (a more specific flag is kept). When `intervals` is
-// non-null with a method other than None, a scorable customer with CLV gets
+// the cohort has spend data. 0.0 CLV placeholders and, if the row would otherwise be 'ok',
+// 'clv_unavailable' (a more specific flag is kept) mark a CLV that cannot be used: a non-finite
+// CLV (the Gamma-Gamma posterior mean is undefined), or a repeat customer whose mean spend over
+// its repeat purchases (m_bar) is <= 0 -- refund-heavy, so excluded from the Gamma-Gamma fit.
+// When `intervals` is non-null with a method other than None, a scorable customer with CLV gets
 // clv_lower/upper = nu * count bounds, widened to include clv_point; otherwise
-// lower == upper == point.
+// lower == upper == point. `alive` (optional) is AliveProbabilities(params, cohort), precomputed
+// by a caller that also needs it for the intervals; NaN entries are unavailable forecasts. A
+// vector of the wrong length is ignored.
 CohortForecast ComputeCohortForecast(const CustomerFeatures& cohort, const ParetoNbdParams& params,
-                                     const CountIntervals* intervals = nullptr);
+                                     const CountIntervals* intervals = nullptr,
+                                     const std::vector<double>* alive = nullptr);
 
 // ComputeCohortForecast, then the write: inside ONE transaction, customers are upserted and
 // forecast_results inserted in chunks of kResultWriteChunkSize (ON CONFLICT (job_id, customer_id)

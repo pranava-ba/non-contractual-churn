@@ -3,11 +3,13 @@
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
 
+#include <filesystem>
 #include <string>
 
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/fit_policy.hpp"
 #include "pareto_nbd/queue.hpp"
+#include "job_cleanup.hpp"
 #include "test_server_fixture.hpp"
 
 // Exercises the real POST /uploads handler end to end over genuine HTTP: an HTTP request in,
@@ -47,6 +49,7 @@ TEST_CASE("POST /uploads rejects a CSV with a missing required column", "[api][u
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto response = PostUpload("customer_id,amount\nA,10.0\n");  // no transaction_date
 
@@ -60,6 +63,7 @@ TEST_CASE("POST /uploads accepts a valid CSV and returns a job id", "[api][uploa
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto response = PostUpload(
         "customer_id,transaction_date,amount\nA,2024-01-01,10.0\nA,2024-01-08,5.0\n");
@@ -67,7 +71,7 @@ TEST_CASE("POST /uploads accepts a valid CSV and returns a job id", "[api][uploa
     REQUIRE(response->getStatusCode() == drogon::k200OK);
     auto body = nlohmann::json::parse(response->getBody());
     REQUIRE(body.contains("job_id"));
-    std::string job_id = body["job_id"].get<std::string>();
+    std::string job_id = cleanup.Track(body["job_id"].get<std::string>());
 
     // the job row exists with status queued...
     auto rows = db->execSqlSync("SELECT status FROM jobs WHERE id = $1::uuid", job_id);
@@ -89,6 +93,7 @@ TEST_CASE("POST /uploads accepts a CSV larger than Drogon's 1 MB default body li
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     // 60k rows (~1.9 MB) -- the size the final review saw rejected with 413 before the body
     // limit was raised (api_main.cpp / test_server_fixture.cpp's setClientMaxBodySize).
@@ -108,7 +113,7 @@ TEST_CASE("POST /uploads accepts a CSV larger than Drogon's 1 MB default body li
     auto [result, response] = client->sendRequest(req, 30.0);
     REQUIRE(result == drogon::ReqResult::Ok);
     REQUIRE(response->getStatusCode() == drogon::k200OK);
-    std::string job_id = nlohmann::json::parse(response->getBody())["job_id"].get<std::string>();
+    std::string job_id = cleanup.Track(nlohmann::json::parse(response->getBody())["job_id"].get<std::string>());
 
     // Drain this job from the test queue so it can't be mistaken for a later test's job.
     auto dequeued = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey);
@@ -149,6 +154,7 @@ TEST_CASE("POST /uploads returns 503 and marks the job failed when enqueueing fa
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     std::string job_id;
     {
@@ -166,7 +172,7 @@ TEST_CASE("POST /uploads returns 503 and marks the job failed when enqueueing fa
         auto body = nlohmann::json::parse(response->getBody());
         REQUIRE(body.contains("error"));
         REQUIRE(body.contains("job_id"));
-        job_id = body["job_id"].get<std::string>();
+        job_id = cleanup.Track(body["job_id"].get<std::string>());
     }
 
     // The already-inserted jobs row is marked failed with a reason, not left 'queued' forever.
@@ -182,6 +188,7 @@ TEST_CASE("POST /uploads stores the requested fit_mode and defaults to auto", "[
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     const std::string csv =
         "customer_id,transaction_date,amount\n"
         "A,2024-01-01,10.0\n"
@@ -190,13 +197,13 @@ TEST_CASE("POST /uploads stores the requested fit_mode and defaults to auto", "[
     auto fast = PostUpload(csv, "?fit_mode=fast");
     REQUIRE(fast->getStatusCode() == drogon::k200OK);
     auto r1 = db->execSqlSync("SELECT fit_mode FROM jobs WHERE id = $1::uuid",
-                              nlohmann::json::parse(fast->getBody())["job_id"].get<std::string>());
+                              cleanup.Track(nlohmann::json::parse(fast->getBody())["job_id"].get<std::string>()));
     REQUIRE(r1[0]["fit_mode"].as<std::string>() == "fast");
 
     auto dflt = PostUpload(csv);
     REQUIRE(dflt->getStatusCode() == drogon::k200OK);
     auto r2 = db->execSqlSync("SELECT fit_mode FROM jobs WHERE id = $1::uuid",
-                              nlohmann::json::parse(dflt->getBody())["job_id"].get<std::string>());
+                              cleanup.Track(nlohmann::json::parse(dflt->getBody())["job_id"].get<std::string>()));
     REQUIRE(r2[0]["fit_mode"].as<std::string>() == "auto");
 
     // Drain the two ids this test pushed, so they don't leak to tests that dequeue next.
@@ -210,6 +217,7 @@ TEST_CASE("POST /uploads routes fast jobs to the fast queue and MCMC jobs to the
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     const std::string tiny =
         "customer_id,transaction_date,amount\n"
@@ -224,7 +232,7 @@ TEST_CASE("POST /uploads routes fast jobs to the fast queue and MCMC jobs to the
     SECTION("fast mode lands on the fast queue only") {
         auto resp = PostUpload(tiny, "?fit_mode=fast");
         REQUIRE(resp->getStatusCode() == drogon::k200OK);
-        std::string job_id = nlohmann::json::parse(resp->getBody())["job_id"].get<std::string>();
+        std::string job_id = cleanup.Track(nlohmann::json::parse(resp->getBody())["job_id"].get<std::string>());
         auto fast = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey);
         REQUIRE(fast.has_value());
         REQUIRE(*fast == job_id);
@@ -234,7 +242,7 @@ TEST_CASE("POST /uploads routes fast jobs to the fast queue and MCMC jobs to the
     SECTION("mcmc mode on a real cohort lands on the slow queue only") {
         auto resp = PostUpload(cohort, "?fit_mode=mcmc");
         REQUIRE(resp->getStatusCode() == drogon::k200OK);
-        std::string job_id = nlohmann::json::parse(resp->getBody())["job_id"].get<std::string>();
+        std::string job_id = cleanup.Track(nlohmann::json::parse(resp->getBody())["job_id"].get<std::string>());
         auto slow = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestSlowJobQueueKey);
         REQUIRE(slow.has_value());
         REQUIRE(*slow == job_id);
@@ -247,6 +255,7 @@ TEST_CASE("POST /uploads rejects an unknown fit_mode", "[api][uploads]") {
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto response = PostUpload("customer_id,transaction_date\n"
                                "A,2024-01-01\n",
@@ -263,6 +272,7 @@ TEST_CASE("POST /uploads stores the requested interval_mode and defaults to auto
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     const std::string csv =
         "customer_id,transaction_date,amount\n"
         "A,2024-01-01,10.0\n"
@@ -271,19 +281,19 @@ TEST_CASE("POST /uploads stores the requested interval_mode and defaults to auto
     auto param = PostUpload(csv, "?interval_mode=parametric");
     REQUIRE(param->getStatusCode() == drogon::k200OK);
     auto r1 = db->execSqlSync("SELECT interval_mode FROM jobs WHERE id = $1::uuid",
-                              nlohmann::json::parse(param->getBody())["job_id"].get<std::string>());
+                              cleanup.Track(nlohmann::json::parse(param->getBody())["job_id"].get<std::string>()));
     REQUIRE(r1[0]["interval_mode"].as<std::string>() == "parametric");
 
     auto none = PostUpload(csv, "?interval_mode=none");
     REQUIRE(none->getStatusCode() == drogon::k200OK);
     auto r2 = db->execSqlSync("SELECT interval_mode FROM jobs WHERE id = $1::uuid",
-                              nlohmann::json::parse(none->getBody())["job_id"].get<std::string>());
+                              cleanup.Track(nlohmann::json::parse(none->getBody())["job_id"].get<std::string>()));
     REQUIRE(r2[0]["interval_mode"].as<std::string>() == "none");
 
     auto dflt = PostUpload(csv);
     REQUIRE(dflt->getStatusCode() == drogon::k200OK);
     auto r3 = db->execSqlSync("SELECT interval_mode FROM jobs WHERE id = $1::uuid",
-                              nlohmann::json::parse(dflt->getBody())["job_id"].get<std::string>());
+                              cleanup.Track(nlohmann::json::parse(dflt->getBody())["job_id"].get<std::string>()));
     REQUIRE(r3[0]["interval_mode"].as<std::string>() == "auto");
 
     for (int i = 0; i < 3; ++i) {
@@ -296,6 +306,7 @@ TEST_CASE("POST /uploads rejects an unknown interval_mode", "[api][uploads]") {
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto response = PostUpload("customer_id,transaction_date\n"
                                "A,2024-01-01\n",
@@ -307,8 +318,6 @@ TEST_CASE("POST /uploads rejects an unknown interval_mode", "[api][uploads]") {
 }
 
 // ---- Hardening Task 1 (I4): rejected uploads leave no file behind ----
-
-#include <filesystem>
 
 namespace {
 
@@ -330,6 +339,7 @@ TEST_CASE("POST /uploads leaves no file behind when the CSV is rejected", "[api]
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     const size_t before = UploadFileCount();
     auto response = PostUpload("a,b\n1,2\n");
@@ -343,6 +353,7 @@ TEST_CASE("POST /uploads keeps the file when enqueueing fails, because the job r
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     std::string job_id;
     const size_t before = UploadFileCount();
@@ -354,7 +365,7 @@ TEST_CASE("POST /uploads keeps the file when enqueueing fails, because the job r
         auto response = PostUpload(
             "customer_id,transaction_date,amount\nA,2024-01-01,10.0\nA,2024-01-08,5.0\n");
         REQUIRE(response->getStatusCode() == drogon::k503ServiceUnavailable);
-        job_id = nlohmann::json::parse(response->getBody())["job_id"].get<std::string>();
+        job_id = cleanup.Track(nlohmann::json::parse(response->getBody())["job_id"].get<std::string>());
     }
     auto rows = db->execSqlSync("SELECT upload_path FROM jobs WHERE id = $1::uuid", job_id);
     REQUIRE(rows.size() == 1);
@@ -368,13 +379,15 @@ TEST_CASE("POST /uploads stores the cohort size on the job", "[api][uploads][m1]
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     auto response = PostUpload(
         "customer_id,transaction_date,amount\n"
         "A,2024-01-01,10.0\nA,2024-01-08,5.0\nB,2024-01-02,3.0\nC,2024-01-03,4.0\n",
         "?fit_mode=fast");
     REQUIRE(response->getStatusCode() == drogon::k200OK);
-    std::string job_id = nlohmann::json::parse(response->getBody())["job_id"];
+    std::string job_id =
+        cleanup.Track(nlohmann::json::parse(response->getBody())["job_id"].get<std::string>());
     auto dequeued = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey);
     REQUIRE(dequeued.has_value());
     REQUIRE(*dequeued == job_id);
@@ -391,6 +404,7 @@ TEST_CASE("POST /uploads rejects a body that is not declared as text/csv with 41
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     const std::string csv =
         "customer_id,transaction_date,amount\nA,2024-01-01,10.0\nA,2024-01-08,5.0\n";
 
@@ -413,7 +427,7 @@ TEST_CASE("POST /uploads rejects a body that is not declared as text/csv with 41
     REQUIRE(ok->getStatusCode() == drogon::k200OK);
     auto dequeued = pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey);
     REQUIRE(dequeued.has_value());
-    REQUIRE(*dequeued == nlohmann::json::parse(ok->getBody())["job_id"].get<std::string>());
+    REQUIRE(*dequeued == cleanup.Track(nlohmann::json::parse(ok->getBody())["job_id"].get<std::string>()));
 }
 
 // ---- Hardening Task 3 (API minors): the slow-lane twin of the fast-lane 503 test ----
@@ -424,6 +438,7 @@ TEST_CASE("POST /uploads returns 503 and marks the job failed when the slow lane
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
 
     std::string cohort = "customer_id,transaction_date,amount\n";
     for (size_t i = 0; i < pareto_nbd::kAutoMcmcMinCustomers; ++i) {
@@ -443,7 +458,7 @@ TEST_CASE("POST /uploads returns 503 and marks the job failed when the slow lane
         REQUIRE(response->getStatusCode() == drogon::k503ServiceUnavailable);
         auto body = nlohmann::json::parse(response->getBody());
         REQUIRE(body["error"] == "job queue unavailable, please retry");
-        job_id = body["job_id"].get<std::string>();
+        job_id = cleanup.Track(body["job_id"].get<std::string>());
     }
 
     auto rows =

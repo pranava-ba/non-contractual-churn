@@ -440,8 +440,14 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 UploadStorage& storage;
                 std::string key;
                 bool armed = true;
+                // A destructor must not throw (that would std::terminate the server): Remove is
+                // documented best-effort, but this guard does not rely on every implementation.
                 ~UploadFileGuard() {
-                    if (armed) storage.Remove(key);
+                    if (!armed) return;
+                    try {
+                        storage.Remove(key);
+                    } catch (...) {
+                    }
                 }
             } file_guard{*storage, key};
 
@@ -833,7 +839,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 // Without CLV the figures are 0.0 placeholders, not a real $0: null, not 0.
                 {"total_clv", has_clv ? nlohmann::json(agg[0]["sum_clv"].as<double>())
                                       : nlohmann::json(nullptr)},
-                {"has_clv_interval", agg[0]["has_interval"].as<bool>()},
+                // No CLV means no CLV range either, whatever the stored rows say.
+                {"has_clv_interval", has_clv && agg[0]["has_interval"].as<bool>()},
                 {"histograms",
                  {{"p_alive", BuildHistogram(db, id, "p_alive", kValidForecast, 10, &p_alive_hi)},
                   {"expected_purchases",

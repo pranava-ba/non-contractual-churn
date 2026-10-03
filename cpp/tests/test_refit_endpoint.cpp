@@ -9,6 +9,7 @@
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/queue.hpp"
 #include "pareto_nbd/storage.hpp"
+#include "job_cleanup.hpp"
 #include "test_server_fixture.hpp"
 
 namespace {
@@ -29,13 +30,15 @@ drogon::HttpResponsePtr PostRefit(const std::string& id, bool with_client_header
 void StoreUpload(const std::string& key) {
     pareto_nbd::LocalDiskStorage("./data/test_server_uploads").Put(key, "customer_id,transaction_date\n");
 }
-std::string InsertJob(drogon::orm::DbClientPtr db, const std::string& status,
-                      const std::string& interval_mode = "auto",
+// Refit jobs created from a tracked job are deleted with it (ScopedJobCleanup follows
+// source_job_id), so tests only track the source rows they insert.
+std::string InsertJob(drogon::orm::DbClientPtr db, pareto_nbd::test::ScopedJobCleanup& cleanup,
+                      const std::string& status, const std::string& interval_mode = "auto",
                       const std::string& upload_path = "uploads/x.csv") {
-    return db->execSqlSync(
+    return cleanup.Track(db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path, interval_mode) "
         "VALUES ($1::uuid, $2, $3, $4) RETURNING id",
-        pareto_nbd::kDefaultBusinessId, status, upload_path, interval_mode)[0]["id"].as<std::string>();
+        pareto_nbd::kDefaultBusinessId, status, upload_path, interval_mode)[0]["id"].as<std::string>());
 }
 }  // namespace
 
@@ -43,8 +46,9 @@ TEST_CASE("POST /jobs/{id}/refit queues an mcmc job linked to the source", "[api
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     StoreUpload("uploads/x.csv");
-    std::string src = InsertJob(db, "done", "parametric");
+    std::string src = InsertJob(db, cleanup, "done", "parametric");
 
     auto resp = PostRefit(src);
     if (resp->getStatusCode() == drogon::k503ServiceUnavailable) { SKIP("Redis not reachable"); }
@@ -72,10 +76,11 @@ TEST_CASE("POST /jobs/{id}/refit rejects bad, unknown and unfinished jobs", "[ap
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     REQUIRE(PostRefit("not-a-uuid")->getStatusCode() == drogon::k400BadRequest);
     REQUIRE(PostRefit("00000000-0000-0000-0000-000000000099")->getStatusCode() == drogon::k404NotFound);
     for (const char* st : {"queued", "running", "failed"}) {
-        auto resp = PostRefit(InsertJob(db, st));
+        auto resp = PostRefit(InsertJob(db, cleanup, st));
         REQUIRE(resp->getStatusCode() == drogon::k409Conflict);
         REQUIRE(nlohmann::json::parse(resp->getBody())["error"] ==
                 "only a finished job can be refit");
@@ -88,8 +93,9 @@ TEST_CASE("POST /jobs/{id}/refit refuses a duplicate while a refit is already pe
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     StoreUpload("uploads/x.csv");
-    std::string src = InsertJob(db, "done");
+    std::string src = InsertJob(db, cleanup, "done");
 
     auto first = PostRefit(src);
     REQUIRE(first->getStatusCode() == drogon::k200OK);
@@ -107,10 +113,11 @@ TEST_CASE("POST /jobs/{id}/refit refuses a job that was already fitted with MCMC
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
-    std::string src = db->execSqlSync(
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    std::string src = cleanup.Track(db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path, fit_method) "
         "VALUES ($1::uuid, 'done', 'uploads/x.csv', 'mcmc') RETURNING id",
-        pareto_nbd::kDefaultBusinessId)[0]["id"].as<std::string>();
+        pareto_nbd::kDefaultBusinessId)[0]["id"].as<std::string>());
 
     auto resp = PostRefit(src);
     REQUIRE(resp->getStatusCode() == drogon::k409Conflict);
@@ -123,7 +130,8 @@ TEST_CASE("POST /jobs/{id}/refit returns 409 when the original upload is gone", 
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
-    std::string src = InsertJob(db, "done", "auto", "uploads/never-stored-refit-test.csv");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    std::string src = InsertJob(db, cleanup, "done", "auto", "uploads/never-stored-refit-test.csv");
 
     auto resp = PostRefit(src);
     REQUIRE(resp->getStatusCode() == drogon::k409Conflict);
@@ -140,12 +148,13 @@ TEST_CASE("POST /jobs/{id}/refit returns 409 when the original upload is gone", 
 // ---------------------------------------------------------------------------------------------
 
 namespace {
-std::string InsertDoneJobWithSize(drogon::orm::DbClientPtr db, const std::string& upload_path,
-                                  int n_customers) {
-    return db->execSqlSync(
+std::string InsertDoneJobWithSize(drogon::orm::DbClientPtr db,
+                                  pareto_nbd::test::ScopedJobCleanup& cleanup,
+                                  const std::string& upload_path, int n_customers) {
+    return cleanup.Track(db->execSqlSync(
         "INSERT INTO jobs (business_id, status, upload_path, n_customers) "
         "VALUES ($1::uuid, 'done', $2, $3::int) RETURNING id",
-        pareto_nbd::kDefaultBusinessId, upload_path, n_customers)[0]["id"].as<std::string>();
+        pareto_nbd::kDefaultBusinessId, upload_path, n_customers)[0]["id"].as<std::string>());
 }
 // Thread-safe variant of PostRefit (no Catch2 assertions off the main thread): the status code,
 // or 0 when the request itself failed.
@@ -165,7 +174,8 @@ TEST_CASE("the database allows at most one pending refit per source job", "[api]
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
-    std::string src = InsertJob(db, "done");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    std::string src = InsertJob(db, cleanup, "done");
     auto insert_refit = [&](const std::string& status) {
         db->execSqlSync(
             "INSERT INTO jobs (business_id, status, upload_path, fit_mode, source_job_id) "
@@ -184,8 +194,9 @@ TEST_CASE("concurrent refit requests queue exactly one refit", "[api][refit][m1]
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     StoreUpload("uploads/x.csv");
-    std::string src = InsertJob(db, "done");
+    std::string src = InsertJob(db, cleanup, "done");
 
     constexpr int kRequests = 8;
     std::vector<int> codes(kRequests, -1);
@@ -215,9 +226,10 @@ TEST_CASE("POST /jobs/{id}/refit refuses a cohort above the MCMC size limit", "[
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     StoreUpload("uploads/x.csv");
 
-    std::string big = InsertDoneJobWithSize(db, "uploads/x.csv", 20001);
+    std::string big = InsertDoneJobWithSize(db, cleanup, "uploads/x.csv", 20001);
     auto resp = PostRefit(big);
     REQUIRE(resp->getStatusCode() == drogon::k409Conflict);
     REQUIRE(nlohmann::json::parse(resp->getBody())["error"] ==
@@ -226,7 +238,7 @@ TEST_CASE("POST /jobs/{id}/refit refuses a cohort above the MCMC size limit", "[
                             big)[0]["n"].as<int>() == 0);
 
     // Exactly at the limit is still allowed, and the refit inherits the cohort size.
-    std::string edge = InsertDoneJobWithSize(db, "uploads/x.csv", 20000);
+    std::string edge = InsertDoneJobWithSize(db, cleanup, "uploads/x.csv", 20000);
     auto ok = PostRefit(edge);
     REQUIRE(ok->getStatusCode() == drogon::k200OK);
     std::string new_id = nlohmann::json::parse(ok->getBody())["job_id"];
@@ -241,7 +253,8 @@ TEST_CASE("a failed refit INSERT is a 409 exactly when a refit is pending", "[ap
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
-    std::string src = InsertJob(db, "done");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    std::string src = InsertJob(db, cleanup, "done");
     const std::string named = std::string("ERROR:  duplicate key value violates unique constraint \"") +
                               pareto_nbd::kPendingRefitIndex + "\"";
     const std::string other = "ERROR:  something else went wrong";
@@ -266,8 +279,9 @@ TEST_CASE("POST /jobs/{id}/refit without the X-Pareto-Client header is refused w
     auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
     if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
     pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
     StoreUpload("uploads/x.csv");
-    std::string src = InsertJob(db, "done");
+    std::string src = InsertJob(db, cleanup, "done");
 
     // A cross-origin page can POST here without a preflight, but cannot add a custom header.
     auto resp = PostRefit(src, /*with_client_header=*/false);

@@ -12,15 +12,18 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -34,6 +37,12 @@ namespace {
 // models/forecast_golden.json's non-degenerate cases. A later phase is expected to make
 // this a per-job parameter (e.g. supplied on upload) rather than a library-wide constant.
 constexpr double kForecastHorizonWeeks = 26.0;
+
+// Seed of the interval simulations (ComputeCountIntervals' default).
+constexpr uint64_t kIntervalSeed = 12345;
+
+// How many AmortizedModel instances ProcessOneJob has loaded in this process (test hook).
+std::atomic<uint64_t> g_amortized_model_loads{0};
 
 // Parses a whole decimal integer (the entire string, optional leading '-'). nullopt for
 // nullptr, "", trailing junk ("3x", "2.5") or out-of-range input.
@@ -63,22 +72,12 @@ int ParseLaneCount(const char* value, int fallback) {
 // valid UUID (a malformed id pushed onto the queue makes the ::uuid cast throw), or the DB
 // connection is the very thing that broke. Either way, the failure is logged and swallowed
 // here: ProcessOneJob's contract is that it never throws, and a worker process that exits
-// over one bad job stops processing every other job too. Only a job this worker still holds
-// ('running') is marked: a job the reaper already failed keeps the reaper's reason.
+// over one bad job stops processing every other job too. The wait is bounded (MarkJobFailed),
+// so a stalled database cannot hold the lane thread forever either. Only a job this worker
+// still holds ('running') is marked: a job the reaper already failed keeps the reaper's reason.
 void MarkFailedBestEffort(drogon::orm::DbClientPtr db, const std::string& job_id,
                           const std::string& reason) noexcept {
-    try {
-        db->execSqlSync(
-            "UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now() "
-            "WHERE id = $1::uuid AND status = 'running'",
-            job_id, reason);
-    } catch (const std::exception& e) {
-        LogLine("worker: could not mark job '" + job_id + "' failed (" + e.what() +
-                "); original failure: " + reason);
-    } catch (...) {
-        LogLine("worker: could not mark job '" + job_id +
-                "' failed (unknown error); original failure: " + reason);
-    }
+    (void)MarkJobFailed(std::move(db), job_id, reason);
 }
 
 // Refreshes jobs.heartbeat_at every interval while a job is being processed, from its own
@@ -288,6 +287,56 @@ int RequeueAfterSeconds() {
     return EnvSeconds("PARETO_REQUEUE_AFTER_S", kRequeueAfterSeconds, 86400);
 }
 
+uint64_t AmortizedModelLoadCount() { return g_amortized_model_loads.load(); }
+
+bool MarkJobFailed(drogon::orm::DbClientPtr db, const std::string& job_id,
+                   const std::string& reason, std::chrono::milliseconds wait) noexcept {
+    try {
+        // Asynchronous with a bounded wait: a lock held on the row, or a database that stopped
+        // answering, must not park the calling lane thread forever. The promise is
+        // shared_ptr-owned, so a reply that arrives after the wait gave up is harmless.
+        auto done = std::make_shared<std::promise<std::string>>();  // "" = success
+        auto result = done->get_future();
+        db->execSqlAsync(
+            "UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now() "
+            "WHERE id = $1::uuid AND status = 'running'",
+            [done](const drogon::orm::Result&) {
+                try {
+                    done->set_value(std::string());
+                } catch (...) {
+                }
+            },
+            [done](const drogon::orm::DrogonDbException& e) {
+                try {
+                    const std::string what = e.base().what();
+                    done->set_value(what.empty() ? std::string("database error") : what);
+                } catch (...) {
+                }
+            },
+            job_id, reason);
+        if (result.wait_for(wait) != std::future_status::ready) {
+            LogLine("worker: could not mark job '" + job_id + "' failed within " +
+                    std::to_string(wait.count()) +
+                    " ms (database busy or unreachable); original failure: " + reason);
+            return false;
+        }
+        const std::string error = result.get();
+        if (!error.empty()) {
+            LogLine("worker: could not mark job '" + job_id + "' failed (" + error +
+                    "); original failure: " + reason);
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        LogLine("worker: could not mark job '" + job_id + "' failed (" + e.what() +
+                "); original failure: " + reason);
+    } catch (...) {
+        LogLine("worker: could not mark job '" + job_id +
+                "' failed (unknown error); original failure: " + reason);
+    }
+    return false;
+}
+
 void LogLine(const std::string& line) noexcept {
     static std::mutex log_mutex;
     try {
@@ -304,7 +353,10 @@ LaneCounts ParseLaneCounts(const char* fast_value, const char* slow_value) {
 }
 
 CohortForecast ComputeCohortForecast(const CustomerFeatures& cohort, const ParetoNbdParams& params,
-                                     const CountIntervals* intervals) {
+                                     const CountIntervals* intervals,
+                                     const std::vector<double>* alive) {
+    // A precomputed P(alive) of the wrong length is ignored (computed here instead).
+    if (alive != nullptr && alive->size() != cohort.customer_id.size()) alive = nullptr;
     // Checked ONCE per cohort, not per customer. alpha/beta are population-level
     // parameters (identical for every customer in this cohort); t_x=0 is the
     // hardest-to-converge case for the hypergeometric series inside p_alive, and every
@@ -358,7 +410,20 @@ CohortForecast ComputeCohortForecast(const CustomerFeatures& cohort, const Paret
         double p_alive_value = 0.0;
         double expected_purchases_value = 0.0;
         bool scored = false;
-        if (cohort.x[i] == 0.0 && zero_repeat_would_overflow) {
+        if (alive != nullptr) {
+            // Precomputed by the caller with the same rule (AliveProbabilities): NaN marks a
+            // customer whose forecast is unavailable.
+            if (!std::isnan((*alive)[i])) {
+                try {
+                    p_alive_value = (*alive)[i];
+                    expected_purchases_value =
+                        expected_purchases(params, cohort.x[i], cohort.t_x[i], cohort.T_cal[i],
+                                           kForecastHorizonWeeks, p_alive_value);
+                    scored = true;
+                } catch (const ForecastOverflowError&) {
+                }
+            }
+        } else if (cohort.x[i] == 0.0 && zero_repeat_would_overflow) {
             // Pre-filtered: this customer is known (via the single cohort-level check
             // above) to overflow without paying the full series cap individually.
         } else {
@@ -517,10 +582,18 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
     ParetoNbdParams params{};
     bool have_params = false;
 
-    const ParamFitter fit_amortized = [](const CustomerFeatures& c) {
-        AmortizedModel model(std::string(PROJECT_MODELS_DIR) + "/amortizer_mlp.onnx",
-                              std::string(PROJECT_MODELS_DIR) + "/amortizer_scalers.json");
-        auto a = model.predict(cohort_features(c.x, c.t_x, c.T_cal));
+    // The ONNX session is loaded at most once per job, on first use (an MCMC job whose
+    // intervals are skipped never needs it), and shared by the cohort fit and the interval
+    // backtest's calibration fit.
+    const auto model = std::make_shared<std::unique_ptr<AmortizedModel>>();
+    const ParamFitter fit_amortized = [model](const CustomerFeatures& c) {
+        if (!*model) {
+            *model = std::make_unique<AmortizedModel>(
+                std::string(PROJECT_MODELS_DIR) + "/amortizer_mlp.onnx",
+                std::string(PROJECT_MODELS_DIR) + "/amortizer_scalers.json");
+            g_amortized_model_loads.fetch_add(1);
+        }
+        auto a = (*model)->predict(cohort_features(c.x, c.t_x, c.T_cal));
         return ParetoNbdParams{a.r, a.alpha, a.s, a.beta};
     };
 
@@ -555,11 +628,15 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
             no_clv_note = "No CLV figures (spend model could not be fitted) - no CLV range.";
         }
     }
-    CountIntervals intervals = ComputeCountIntervals(
-        effective_mode, csv_path, cohort, params, fit_amortized, kForecastHorizonWeeks);
+    // P(alive) for the final cohort is evaluated once and shared by the interval simulation
+    // and the scoring below (the backtest's calibration cohort computes its own).
+    const std::vector<double> alive = AliveProbabilities(params, cohort);
+    CountIntervals intervals =
+        ComputeCountIntervals(effective_mode, csv_path, cohort, params, fit_amortized,
+                              kForecastHorizonWeeks, kIntervalSeed, &alive);
     if (!no_clv_note.empty()) intervals.note = no_clv_note;
 
-    const CohortForecast forecast = ComputeCohortForecast(cohort, params, &intervals);
+    const CohortForecast forecast = ComputeCohortForecast(cohort, params, &intervals, &alive);
     // The results and the 'done' flip commit together, and only if this worker still holds the
     // job: if the reaper failed it meanwhile, the transaction rolls back and nothing is kept.
     WriteCohortForecast(job_id, db, cohort, forecast, [&](drogon::orm::DbClient& tx) {
@@ -602,21 +679,47 @@ int ReapStaleJobs(drogon::orm::DbClientPtr db, int lease_seconds) {
 int RequeueLostJobs(drogon::orm::DbClientPtr db, drogon::nosql::RedisClientPtr redis,
                     const std::string& fast_queue_key, const std::string& slow_queue_key,
                     int after_seconds, size_t limit) {
+    RequeueOptions options;
+    options.limit = limit;
+    return RequeueLostJobs(std::move(db), std::move(redis), fast_queue_key, slow_queue_key,
+                           after_seconds, options);
+}
+
+int RequeueLostJobs(drogon::orm::DbClientPtr db, drogon::nosql::RedisClientPtr redis,
+                    const std::string& fast_queue_key, const std::string& slow_queue_key,
+                    int after_seconds, const RequeueOptions& options) {
     if (!redis) return 0;
+    std::string only = "{";
+    for (size_t i = 0; i < options.only_job_ids.size(); ++i) {
+        if (i > 0) only += ',';
+        only += options.only_job_ids[i];
+    }
+    only += '}';
     auto rows = db->execSqlSync(
         "SELECT id::text AS id, fit_mode, n_customers FROM jobs "
         "WHERE status = 'queued' AND created_at < now() - $1::int * interval '1 second' "
         "AND (requeued_at IS NULL OR requeued_at < now() - $1::int * interval '1 second') "
+        "AND (cardinality($3::uuid[]) = 0 OR id = ANY($3::uuid[])) "
         "ORDER BY created_at, id LIMIT $2::bigint",
-        after_seconds, static_cast<int64_t>(limit));
+        after_seconds, static_cast<int64_t>(options.limit), only);
+    const QueueProbe probe =
+        options.probe ? options.probe
+                      : QueueProbe([&redis](const std::string& id, const std::string& key) {
+                            return IsInQueue(redis, id, key);
+                        });
     int pushed = 0;
     for (const auto& row : rows) {
+        if (options.stop != nullptr && options.stop->load()) break;
         const std::string id = row["id"].as<std::string>();
-        // Waiting on either list already: a worker will get to it. Unknown (Redis trouble):
-        // try again next sweep rather than guess.
-        const auto on_fast = IsInQueue(redis, id, fast_queue_key);
-        const auto on_slow = IsInQueue(redis, id, slow_queue_key);
-        if (!on_fast || !on_slow || *on_fast || *on_slow) continue;
+        // Waiting on either list already: a worker will get to it. Unknown means Redis is
+        // timing out or failing: end the sweep (the next one retries) rather than spend up to
+        // two more timeouts on every remaining row.
+        const auto on_fast = probe(id, fast_queue_key);
+        if (!on_fast) break;
+        if (*on_fast) continue;
+        const auto on_slow = probe(id, slow_queue_key);
+        if (!on_slow) break;
+        if (*on_slow) continue;
 
         const std::string fit_mode = row["fit_mode"].as<std::string>();
         bool slow = false;
@@ -627,7 +730,8 @@ int RequeueLostJobs(drogon::orm::DbClientPtr db, drogon::nosql::RedisClientPtr r
             slow = IsSlowLane(ParseFitMode(fit_mode).value_or(FitMode::Auto),
                               static_cast<size_t>((std::max)(int64_t{0}, n)));
         }
-        if (!EnqueueJob(redis, id, slow ? slow_queue_key : fast_queue_key)) continue;
+        // A failed push is the same Redis trouble as an unanswered check: end the sweep.
+        if (!EnqueueJob(redis, id, slow ? slow_queue_key : fast_queue_key)) break;
         db->execSqlSync(
             "UPDATE jobs SET requeued_at = now() WHERE id = $1::uuid AND status = 'queued'", id);
         ++pushed;
@@ -651,8 +755,12 @@ void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
         }
         if (cfg.redis) {
             try {
+                RequeueOptions options;
+                options.stop = &stop;
+                options.only_job_ids = cfg.requeue_only_job_ids;
                 const int n = RequeueLostJobs(db, cfg.redis, cfg.fast_queue_key,
-                                              cfg.slow_queue_key, cfg.requeue_after_seconds);
+                                              cfg.slow_queue_key, cfg.requeue_after_seconds,
+                                              options);
                 if (n > 0) {
                     LogLine("worker: re-enqueued " + std::to_string(n) +
                             " queued job(s) missing from both queues");

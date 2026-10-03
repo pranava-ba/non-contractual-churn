@@ -1,10 +1,30 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <nlohmann/json.hpp>
 #include "pareto_nbd/ingest.hpp"
+
+namespace {
+
+// Writes a temp CSV and removes it on scope exit, even if a REQUIRE fails.
+struct TempCsv {
+    explicit TempCsv(const std::string& name, const std::string& content)
+        : path((std::filesystem::temp_directory_path() / name).string()) {
+        std::ofstream f(path);
+        f << content;
+    }
+    ~TempCsv() { std::remove(path.c_str()); }
+    TempCsv(const TempCsv&) = delete;
+    TempCsv& operator=(const TempCsv&) = delete;
+    std::string path;
+};
+
+}  // namespace
 
 TEST_CASE("ingest_csv smoke test: reads the sample fixture without throwing", "[ingest]") {
     auto features = pareto_nbd::ingest_csv(std::string(PROJECT_MODELS_DIR) + "/ingest_sample.csv");
@@ -138,37 +158,14 @@ TEST_CASE("ShiftIsoDate moves a date by whole days across month and year ends", 
 }
 
 TEST_CASE("ingest_csv records the as-of date used", "[ingest]") {
-    const std::string path = "ingest_as_of_date_tmp.csv";
-    {
-        std::ofstream f(path);
-        f << "customer_id,transaction_date\nA,2024-01-01\nA,2024-01-29\n";
-    }
-    auto features = pareto_nbd::ingest_csv(path);
+    TempCsv csv("ingest_as_of_date_tmp.csv",
+                "customer_id,transaction_date\nA,2024-01-01\nA,2024-01-29\n");
+    auto features = pareto_nbd::ingest_csv(csv.path);
     REQUIRE(features.as_of_date == "2024-01-29");
-    REQUIRE(pareto_nbd::ingest_csv(path, "2024-01-10").as_of_date == "2024-01-10");
-    std::remove(path.c_str());
+    REQUIRE(pareto_nbd::ingest_csv(csv.path, "2024-01-10").as_of_date == "2024-01-10");
 }
 
 // ---- Hardening Task 1: floor-day for pre-1970 timestamps, finite amounts ----
-
-#include <cstdio>
-#include <filesystem>
-#include <stdexcept>
-
-namespace {
-
-// Writes a temp CSV and removes it on scope exit, even if a REQUIRE fails.
-struct TempCsv {
-    explicit TempCsv(const std::string& name, const std::string& content)
-        : path((std::filesystem::temp_directory_path() / name).string()) {
-        std::ofstream f(path);
-        f << content;
-    }
-    ~TempCsv() { std::remove(path.c_str()); }
-    std::string path;
-};
-
-}  // namespace
 
 TEST_CASE("ingest_csv puts pre-1970 timestamps on the right calendar day (floor division)",
           "[ingest][hardening]") {
@@ -197,7 +194,8 @@ TEST_CASE("ingest_csv rejects non-finite amounts with a user-facing message nami
             } catch (const pareto_nbd::IngestError& e) {
                 const std::string msg = e.what();
                 REQUIRE(msg.find("amount") != std::string::npos);
-                REQUIRE(msg.find("row 3") != std::string::npos);
+                // Counted in data rows (the header is not one): A,2024-01-08 is data row 2.
+                REQUIRE(msg.find("data row 2") != std::string::npos);
             }
         }
     }
@@ -212,4 +210,42 @@ TEST_CASE("ingest_csv accepts negative amounts (refunds)", "[ingest][hardening]"
     auto f = pareto_nbd::ingest_csv(csv.path);
     REQUIRE(f.has_monetary);
     REQUIRE(f.m_bar[0] == Catch::Approx(-35.0));
+}
+
+TEST_CASE("ingest_csv names the DATA row of a bad amount, not the file line (blank lines skipped)",
+          "[ingest][hardening]") {
+    // Arrow skips blank lines, so a physical line number would be wrong here: the bad value is
+    // on file line 6 but is the 3rd data row.
+    TempCsv csv("pareto_ingest_blank_lines.csv",
+                "customer_id,transaction_date,amount\n"
+                "A,2024-01-01,10.0\n"
+                "\n"
+                "A,2024-01-08,5.0\n"
+                "\n"
+                "A,2024-01-15,inf\n");
+    try {
+        pareto_nbd::ingest_csv(csv.path);
+        FAIL("expected IngestError");
+    } catch (const pareto_nbd::IngestError& e) {
+        const std::string msg = e.what();
+        INFO(msg);
+        REQUIRE(msg.find("data row 3") != std::string::npos);
+    }
+}
+
+TEST_CASE("ShiftIsoDate and ingest_csv reject impossible calendar dates", "[ingest][dates]") {
+    for (const char* bad : {"2024-02-30", "2023-02-29", "2024-04-31", "2024-00-10", "2024-13-01",
+                            "2024-01-00", "2024-01-32", ""}) {
+        INFO("date '" << bad << "'");
+        REQUIRE_THROWS_AS(pareto_nbd::ShiftIsoDate(bad, 0), pareto_nbd::IngestError);
+    }
+    // Real dates, including a leap day and pre-1970 ones, still work.
+    REQUIRE(pareto_nbd::ShiftIsoDate("2024-02-29", 1) == "2024-03-01");
+    REQUIRE(pareto_nbd::ShiftIsoDate("1969-12-31", 1) == "1970-01-01");
+    REQUIRE(pareto_nbd::ShiftIsoDate("1960-03-01", -1) == "1960-02-29");
+
+    TempCsv csv("pareto_ingest_bad_as_of.csv",
+                "customer_id,transaction_date\nA,2024-01-01\nA,2024-01-29\n");
+    REQUIRE_THROWS_AS(pareto_nbd::ingest_csv(csv.path, "2024-02-30"), pareto_nbd::IngestError);
+    REQUIRE(pareto_nbd::ingest_csv(csv.path, "2024-02-29").as_of_date == "2024-02-29");
 }

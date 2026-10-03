@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include "pareto_nbd/ingest.hpp"
 #include "pareto_nbd/mcmc_fit.hpp"
 #include "pareto_nbd/storage.hpp"
@@ -106,4 +108,69 @@ TEST_CASE("McmcTimeoutSeconds defaults, parses and caps PARETO_MCMC_TIMEOUT_S at
     SetEnv("PARETO_MCMC_TIMEOUT_S", "junk");
     REQUIRE(pareto_nbd::McmcTimeoutSeconds() == 600);
     SetEnv("PARETO_MCMC_TIMEOUT_S", "");
+}
+
+TEST_CASE("RunMcmcFit removes all its files when the sampler returns invalid parameters",
+          "[mcmc_fit]") {
+    CheckFailurePath("invalidparams_mcmc_cli.py", "job-invalid", "invalid parameters");
+}
+
+namespace {
+// Wraps LocalDiskStorage, but ignores the first `stuck` Remove() calls for the draws file, the way
+// Windows refuses to delete a file a just-killed child still holds open.
+class StickyDrawsStorage : public pareto_nbd::UploadStorage {
+public:
+    StickyDrawsStorage(const std::string& root, int stuck) : inner_(root), stuck_(stuck) {}
+    void Put(const std::string& key, std::string_view bytes) override { inner_.Put(key, bytes); }
+    bool Exists(const std::string& key) override { return inner_.Exists(key); }
+    std::string GetPath(const std::string& key) override { return inner_.GetPath(key); }
+    void Remove(const std::string& key) override {
+        if (key.size() >= 10 && key.compare(key.size() - 10, 10, "_draws.npz") == 0) {
+            ++draws_removes;
+            if (draws_removes <= stuck_) return;
+        }
+        inner_.Remove(key);
+    }
+    int draws_removes = 0;
+
+private:
+    pareto_nbd::LocalDiskStorage inner_;
+    int stuck_;
+};
+}  // namespace
+
+TEST_CASE("after a timeout kill the draws file is removed with a bounded retry",
+          "[mcmc_fit][timeout]") {
+    STATIC_REQUIRE(pareto_nbd::kMcmcRemoveTries == 3);
+    STATIC_REQUIRE(pareto_nbd::kMcmcRemoveRetryDelay == std::chrono::milliseconds(100));
+    SetEnv("PARETO_MCMC_CLI",
+           std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/sleepy_draws_mcmc_cli.py");
+    SetEnv("PARETO_MCMC_TIMEOUT_S", "2");
+    struct Restore {
+        ~Restore() {
+            SetEnv("PARETO_MCMC_TIMEOUT_S", "600");
+            SetEnv("PARETO_MCMC_CLI", kFake);
+        }
+    } restore;
+
+    SECTION("a handle released within the retries: the file is gone") {
+        StickyDrawsStorage storage("./data/test_mcmc_uploads", 2);
+        auto r = pareto_nbd::RunMcmcFit("job-sticky", TinyCohort(), storage);
+        if (r.note.find("could not start") != std::string::npos) { SKIP("python not launchable"); }
+        REQUIRE_FALSE(r.ok);
+        REQUIRE(r.note.find("timed out") != std::string::npos);
+        REQUIRE(storage.draws_removes == 3);
+        REQUIRE_FALSE(storage.Exists("mcmc/job-sticky_draws.npz"));
+        REQUIRE_FALSE(storage.Exists("mcmc/job-sticky_cohort.csv"));
+    }
+    SECTION("a handle that is never released: three tries, then cleanup gives up") {
+        StickyDrawsStorage storage("./data/test_mcmc_uploads", 1000);
+        auto r = pareto_nbd::RunMcmcFit("job-stuck", TinyCohort(), storage);
+        const int removes = storage.draws_removes;
+        // Leave nothing behind for later runs (before any REQUIRE can end the test).
+        pareto_nbd::LocalDiskStorage("./data/test_mcmc_uploads").Remove("mcmc/job-stuck_draws.npz");
+        if (r.note.find("could not start") != std::string::npos) { SKIP("python not launchable"); }
+        REQUIRE_FALSE(r.ok);
+        REQUIRE(removes == 3);
+    }
 }

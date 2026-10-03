@@ -41,17 +41,14 @@ CREATE TABLE IF NOT EXISTS forecast_results (
     UNIQUE (job_id, customer_id)
 );
 
--- Idempotent for databases where forecast_results already existed before this column was
--- added (CREATE TABLE IF NOT EXISTS above is a no-op against an existing table, so new
--- columns must also be added here). Values: ok (normal forecast), insufficient_history
--- (x==0 repeat purchases -- forecast computed but low-confidence), forecast_unavailable
--- (closed-form math could not be evaluated for this customer -- see worker.cpp),
--- clv_unavailable (forecast is fine but the Gamma-Gamma CLV is undefined for this customer,
--- posterior shape at or below 1 -- clv columns hold 0.0 placeholders, see worker.cpp).
--- NOTE: avoid the semicolon character anywhere in this comment block, even spelled out or
--- quoted -- ApplySchema's statement splitter (db.cpp) naively splits the whole file on
--- that one character, with no awareness of comments or string literals.
-ALTER TABLE forecast_results ADD COLUMN IF NOT EXISTS data_quality TEXT NOT NULL DEFAULT 'ok';
+-- LOCK ORDER: ApplySchema runs this whole file in ONE transaction, and every ALTER TABLE takes
+-- an ACCESS EXCLUSIVE lock that is held until the commit. The worker's result transaction locks
+-- jobs (the foreign-key check of its customers/forecast_results inserts) before forecast_results,
+-- so this file must also lock jobs first: every statement that touches jobs comes before the
+-- forecast_results ALTER at the end of the file. Taking them the other way round can deadlock
+-- against a worker that is writing results while an api_server or worker starts up.
+-- NOTE: avoid the semicolon character in comments -- ApplySchema's statement splitter
+-- (db.cpp) naively splits the whole file on that one character.
 
 -- Seed the single-tenant bootstrap row (spec §4.4.1: "populated with a single row until
 -- multi-tenancy ships"), with a fixed, well-known id so application code can hardcode it.
@@ -114,3 +111,23 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS requeued_at TIMESTAMPTZ;
 -- rolled-back job never has it. NULL for jobs finished before this column existed and for jobs
 -- not done yet. The API treats a NULL on a done job as quality_counts.ok > 0.
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS has_clv BOOLEAN;
+
+-- Idempotent for databases where forecast_results already existed before this column was
+-- added (CREATE TABLE IF NOT EXISTS above is a no-op against an existing table, so new
+-- columns must also be added here). Values: ok (normal forecast), insufficient_history
+-- (x==0 repeat purchases -- forecast computed but low-confidence), forecast_unavailable
+-- (closed-form math could not be evaluated for this customer -- see worker.cpp),
+-- clv_unavailable (forecast is fine but the Gamma-Gamma CLV is unusable for this customer:
+-- posterior shape at or below 1, or a repeat customer whose mean spend is not positive --
+-- clv columns hold 0.0 placeholders, see worker.cpp). Kept after every jobs statement (see
+-- LOCK ORDER above).
+-- NOTE: avoid the semicolon character anywhere in this comment block, even spelled out or
+-- quoted -- ApplySchema's statement splitter (db.cpp) naively splits the whole file on
+-- that one character, with no awareness of comments or string literals.
+ALTER TABLE forecast_results ADD COLUMN IF NOT EXISTS data_quality TEXT NOT NULL DEFAULT 'ok';
+
+-- forecast_results is only indexed by (job_id, customer_id), so every foreign-key check made
+-- when a customers row is deleted (a retention sweep, or a test cleaning up after itself)
+-- would scan the whole table once per deleted customer. Also after every jobs statement (see
+-- LOCK ORDER above).
+CREATE INDEX IF NOT EXISTS forecast_results_customer_id_idx ON forecast_results (customer_id);

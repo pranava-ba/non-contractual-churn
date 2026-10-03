@@ -75,24 +75,27 @@ RawTable LoadRawTable(const std::string& path) {
     result.has_monetary = schema->GetFieldIndex("amount") >= 0;
     if (result.has_monetary) {
         // Reject non-finite amounts here, on the unsorted table, so the reported row matches
-        // the user's file (row 1 is the header). inf/nan would poison the Gamma-Gamma fit and
-        // turn every customer's CLV unavailable. Negative amounts (refunds) are allowed.
+        // the user's file. The position is counted in DATA rows (the header is not one, and
+        // Arrow skips blank lines, so a physical line number could be wrong). inf/nan would
+        // poison the Gamma-Gamma fit and turn every customer's CLV unavailable. Negative
+        // amounts (refunds) are allowed.
         auto amount_chunks = table->GetColumnByName("amount");
-        int64_t row = 1;  // header
+        int64_t row = 0;
         for (const auto& chunk : amount_chunks->chunks()) {
             auto amounts = std::static_pointer_cast<arrow::DoubleArray>(chunk);
             for (int64_t i = 0; i < amounts->length(); ++i) {
                 ++row;
                 if (amounts->IsNull(i)) {
                     // Arrow's default null spellings include "", "null" and "nan".
-                    throw IngestError("transaction log has a missing/empty/NaN amount value in row " +
-                                      std::to_string(row));
+                    throw IngestError(
+                        "transaction log has a missing/empty/NaN amount value in data row " +
+                        std::to_string(row));
                 }
                 if (amounts->IsValid(i) && !std::isfinite(amounts->Value(i))) {
                     std::ostringstream v;
                     v << amounts->Value(i);
                     throw IngestError("transaction log has a non-finite amount (" + v.str() +
-                                      ") in row " + std::to_string(row) +
+                                      ") in data row " + std::to_string(row) +
                                       "; amounts must be finite numbers");
                 }
             }
@@ -194,12 +197,19 @@ int64_t ParseIsoDateToDays(const std::string& iso_date) {
     if (ss.fail()) {
         throw IngestError("invalid as_of date (expected YYYY-MM-DD): " + iso_date);
     }
-#ifdef _WIN32
-    time_t t = _mkgmtime(&tm);
-#else
-    time_t t = timegm(&tm);
-#endif
-    return static_cast<int64_t>(t) / kSecondsPerDay;
+    // get_time accepts any day 1-31 for any month, and timegm/_mkgmtime would then silently
+    // normalise an impossible date (2024-02-30 -> 2024-03-01). Build the calendar date and
+    // check it round-trips instead. (std::chrono also covers pre-1970 dates, for which
+    // _mkgmtime returns -1.)
+    using namespace std::chrono;
+    const year_month_day ymd{year{tm.tm_year + 1900}, month{static_cast<unsigned>(tm.tm_mon + 1)},
+                             day{static_cast<unsigned>(tm.tm_mday)}};
+    if (!ymd.ok() || static_cast<int>(ymd.year()) != tm.tm_year + 1900 ||
+        static_cast<unsigned>(ymd.month()) != static_cast<unsigned>(tm.tm_mon + 1) ||
+        static_cast<unsigned>(ymd.day()) != static_cast<unsigned>(tm.tm_mday)) {
+        throw IngestError("invalid as_of date (no such calendar day): " + iso_date);
+    }
+    return static_cast<int64_t>(sys_days{ymd}.time_since_epoch().count());
 }
 
 std::string DaysToIsoDate(int64_t days) {
