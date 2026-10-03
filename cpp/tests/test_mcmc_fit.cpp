@@ -22,6 +22,11 @@ pareto_nbd::CustomerFeatures TinyCohort() {
     return c;
 }
 const std::string kFake = std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/fake_mcmc_cli.py";
+void ExpectNoMcmcFiles(pareto_nbd::LocalDiskStorage& storage, const std::string& job) {
+    REQUIRE_FALSE(storage.Exists("mcmc/" + job + "_cohort.csv"));
+    REQUIRE_FALSE(storage.Exists("mcmc/" + job + "_fit.json"));
+    REQUIRE_FALSE(storage.Exists("mcmc/" + job + "_draws.npz"));
+}
 }  // namespace
 
 TEST_CASE("RunMcmcFit returns posterior-mean params from the CLI", "[mcmc_fit]") {
@@ -34,6 +39,9 @@ TEST_CASE("RunMcmcFit returns posterior-mean params from the CLI", "[mcmc_fit]")
     REQUIRE(r.params.beta == 13.0);
     REQUIRE(r.draws_key == "mcmc/job-ok_draws.npz");
     REQUIRE(storage.Exists(r.draws_key));
+    // Throwaway intermediates are cleaned up; the draws file is kept on purpose.
+    REQUIRE_FALSE(storage.Exists("mcmc/job-ok_cohort.csv"));
+    REQUIRE_FALSE(storage.Exists("mcmc/job-ok_fit.json"));
 }
 
 TEST_CASE("RunMcmcFit reports a note instead of throwing when the CLI fails", "[mcmc_fit]") {
@@ -43,6 +51,7 @@ TEST_CASE("RunMcmcFit reports a note instead of throwing when the CLI fails", "[
     REQUIRE_FALSE(r.ok);
     REQUIRE(r.note.rfind("High-precision refit unavailable", 0) == 0);
     SetEnv("PARETO_MCMC_CLI", kFake);
+    ExpectNoMcmcFiles(storage, "job-bad");
 }
 
 TEST_CASE("RunMcmcFit reports a timeout note", "[mcmc_fit]") {
@@ -54,4 +63,30 @@ TEST_CASE("RunMcmcFit reports a timeout note", "[mcmc_fit]") {
     SetEnv("PARETO_MCMC_CLI", kFake);
     REQUIRE_FALSE(r.ok);
     REQUIRE(r.note.find("timed out") != std::string::npos);
+    ExpectNoMcmcFiles(storage, "job-slow");
+}
+
+namespace {
+void CheckFailurePath(const char* cli, const std::string& job, const char* note_part) {
+    SetEnv("PARETO_MCMC_CLI", std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/" + cli);
+    pareto_nbd::LocalDiskStorage storage("./data/test_mcmc_uploads");
+    auto r = pareto_nbd::RunMcmcFit(job, TinyCohort(), storage);
+    SetEnv("PARETO_MCMC_CLI", kFake);
+    if (r.note.find("could not start") != std::string::npos) { SKIP("python not launchable"); }
+    REQUIRE_FALSE(r.ok);
+    REQUIRE(r.note.find(note_part) != std::string::npos);
+    ExpectNoMcmcFiles(storage, job);
+}
+}  // namespace
+
+TEST_CASE("RunMcmcFit removes all its files when the CLI exits non-zero", "[mcmc_fit]") {
+    CheckFailurePath("failing_mcmc_cli.py", "job-exit", "exited with code");
+}
+
+TEST_CASE("RunMcmcFit removes all its files when the CLI writes invalid JSON", "[mcmc_fit]") {
+    CheckFailurePath("badjson_mcmc_cli.py", "job-json", "internal error");
+}
+
+TEST_CASE("RunMcmcFit removes all its files when the CLI produces no output", "[mcmc_fit]") {
+    CheckFailurePath("nooutput_mcmc_cli.py", "job-noout", "produced no output");
 }

@@ -13,6 +13,9 @@ public:
     virtual ~UploadStorage() = default;
     virtual void Put(const std::string& key, const std::string& bytes) = 0;
     virtual bool Exists(const std::string& key) = 0;
+    // Best-effort delete: a missing key (or any filesystem error) is silently ignored, so
+    // cleanup code can call it on every exit path without a try/catch of its own.
+    virtual void Remove(const std::string& key) = 0;
     // Returns a filesystem path ingest_csv (or any other local reader) can open directly.
     // A future remote-storage implementation would instead download to a temp file here and
     // return that path -- callers never need to know the difference.
@@ -24,6 +27,7 @@ public:
     explicit LocalDiskStorage(std::string root_dir);
     void Put(const std::string& key, const std::string& bytes) override;
     bool Exists(const std::string& key) override;
+    void Remove(const std::string& key) override;
     std::string GetPath(const std::string& key) override;
 
 private:

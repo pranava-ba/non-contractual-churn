@@ -23,6 +23,37 @@ McmcFitResult Unavailable(const std::string& reason) {
     return r;
 }
 
+// Deletes the throwaway intermediates (cohort CSV, fit JSON) when it goes out of scope, so
+// every exit path of RunMcmcFit cleans up. Unless disarmed via keep_draws(), it also deletes the
+// draws file: on any failure a partial draws file is useless, so only the success path keeps it.
+// Remove failures are swallowed -- cleanup must never turn a fit (or its fallback) into an error.
+class McmcFileCleanup {
+public:
+    McmcFileCleanup(UploadStorage& storage, std::string cohort_key, std::string fit_key,
+                    std::string draws_key)
+        : storage_(storage), cohort_key_(std::move(cohort_key)), fit_key_(std::move(fit_key)),
+          draws_key_(std::move(draws_key)) {}
+    ~McmcFileCleanup() {
+        SafeRemove(cohort_key_);
+        SafeRemove(fit_key_);
+        if (!keep_draws_) SafeRemove(draws_key_);
+    }
+    McmcFileCleanup(const McmcFileCleanup&) = delete;
+    McmcFileCleanup& operator=(const McmcFileCleanup&) = delete;
+    void keep_draws() { keep_draws_ = true; }
+
+private:
+    void SafeRemove(const std::string& key) noexcept {
+        try {
+            storage_.Remove(key);
+        } catch (...) {
+        }
+    }
+    UploadStorage& storage_;
+    std::string cohort_key_, fit_key_, draws_key_;
+    bool keep_draws_ = false;
+};
+
 }  // namespace
 
 McmcFitResult RunMcmcFit(const std::string& job_id, const CustomerFeatures& cohort,
@@ -36,6 +67,8 @@ McmcFitResult RunMcmcFit(const std::string& job_id, const CustomerFeatures& coho
         const std::string cohort_key = "mcmc/" + job_id + "_cohort.csv";
         const std::string fit_key = "mcmc/" + job_id + "_fit.json";
         const std::string draws_key = "mcmc/" + job_id + "_draws.npz";
+        // Declared before Put so a partially written cohort file is cleaned up too.
+        McmcFileCleanup cleanup(storage, cohort_key, fit_key, draws_key);
         storage.Put(cohort_key, csv.str());
 
         const std::string py = EnvOr("PARETO_PYTHON", "python");
@@ -62,7 +95,10 @@ McmcFitResult RunMcmcFit(const std::string& job_id, const CustomerFeatures& coho
                 return Unavailable("sampler returned invalid parameters");
         }
         out.ok = true;
-        if (storage.Exists(draws_key)) out.draws_key = draws_key;
+        if (storage.Exists(draws_key)) {
+            out.draws_key = draws_key;
+            cleanup.keep_draws();
+        }
         return out;
     } catch (const std::exception& e) {
         return Unavailable(std::string("internal error: ") + e.what());

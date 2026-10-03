@@ -24,4 +24,16 @@ void LocalDiskStorage::Put(const std::string& key, const std::string& bytes) {
     f << bytes;
 }
 
+void LocalDiskStorage::Remove(const std::string& key) {
+    // Unlike Put/Exists, Remove is destructive, so refuse any key that could resolve outside
+    // root_dir_ (absolute paths, or a ".." component) instead of trusting the caller.
+    const std::filesystem::path rel(key);
+    if (rel.is_absolute() || rel.has_root_name() || rel.has_root_directory()) return;
+    for (const auto& part : rel) {
+        if (part == "..") return;
+    }
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(root_dir_) / rel, ec);
+}
+
 }  // namespace pareto_nbd

@@ -291,7 +291,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // and a failed one failed for reasons a refit won't fix).
     drogon::app().registerHandler(
         "/jobs/{id}/refit",
-        [db, redis, slow_queue_key](const drogon::HttpRequestPtr&,
+        [db, redis, slow_queue_key, storage](const drogon::HttpRequestPtr&,
                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                const std::string& id) {
             if (!IsValidUuidFormat(id)) {
@@ -312,6 +312,13 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             if (!rows[0]["fit_method"].isNull() &&
                 rows[0]["fit_method"].as<std::string>() == "mcmc") {
                 callback(JsonResponse({{"error", "this job was already fitted with high-precision MCMC"}},
+                                       drogon::k409Conflict));
+                return;
+            }
+            // The refit re-reads the original upload, so fail fast (before inserting a job that
+            // is certain to fail in the worker) if that file is gone.
+            if (!storage->Exists(rows[0]["upload_path"].as<std::string>())) {
+                callback(JsonResponse({{"error", "the original upload is no longer available"}},
                                        drogon::k409Conflict));
                 return;
             }

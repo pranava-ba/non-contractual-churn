@@ -9,6 +9,21 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-03 — C++ SaaS app: MCMC file hygiene and refit upload check
+- **Closes two Phase 6 caveats.** (1) `mcmc/<job>_cohort.csv` and `mcmc/<job>_fit.json` were never
+  deleted; `RunMcmcFit` now removes both on every exit path (success, timeout, non-zero exit, bad
+  JSON, no output, internal error) via an RAII guard, and also removes a partial
+  `mcmc/<job>_draws.npz` on every failure. Cleanup is best-effort and never throws. (2)
+  `POST /jobs/{id}/refit` now returns 409 `{"error":"the original upload is no longer available"}`
+  when the source upload is gone, before inserting a job or enqueuing anything.
+- **Draws kept on purpose.** On success the draws file is retained: `jobs.mcmc_draws_path` points at
+  it for future use. No retention or expiry policy is added here.
+- **`UploadStorage::Remove(key)`** (pure virtual; `LocalDiskStorage` ignores a missing file and
+  filesystem errors, and refuses absolute keys or keys with a `..` component).
+- **Tests.** Storage remove (including no root escape); intermediates gone after each MCMC path
+  (new fixtures `failing_`, `badjson_`, `nooutput_mcmc_cli.py`); refit 409 with no row and an empty
+  slow queue. The existing refit tests now store their upload in the test server's storage.
+
 ### 2026-10-03 — C++ SaaS app: worker lanes (fast jobs no longer wait behind MCMC)
 - **Two lanes.** The API routes a job at upload time to the fast queue (`kJobQueueKey`) or the slow
   queue (`kSlowJobQueueKey`, every MCMC fit and every refit); the `worker` binary now runs one
