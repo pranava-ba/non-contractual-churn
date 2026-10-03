@@ -8,6 +8,7 @@
 #include "pareto_nbd/clv.hpp"
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/forecast.hpp"
+#include "pareto_nbd/interval.hpp"
 #include "pareto_nbd/storage.hpp"
 #include "pareto_nbd/worker.hpp"
 
@@ -392,4 +393,61 @@ TEST_CASE("auto on a tiny cohort stays on the fast path without spawning Python"
     auto j = db->execSqlSync("SELECT fit_method, fit_note FROM jobs WHERE id=$1::uuid", job_id);
     REQUIRE(j[0]["fit_method"].as<std::string>() == "amortized");
     REQUIRE(j[0]["fit_note"].isNull());
+}
+
+namespace {
+std::string InsertJobWithIntervalMode(drogon::orm::DbClientPtr db, const std::string& key,
+                                      const std::string& interval_mode) {
+    auto rows = db->execSqlSync(
+        "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode) "
+        "VALUES ($1::uuid, 'queued', $2, 'fast', $3) RETURNING id",
+        pareto_nbd::kDefaultBusinessId, key, interval_mode);
+    return rows[0]["id"].as<std::string>();
+}
+}  // namespace
+
+TEST_CASE("interval_mode=auto on a short upload records a parametric fallback with a note",
+          "[worker][interval]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/interval-auto.csv", kSmallCsv);
+    std::string job_id = InsertJobWithIntervalMode(db, "uploads/interval-auto.csv", "auto");
+
+    pareto_nbd::ProcessOneJob(job_id, db, storage);
+
+    auto j = db->execSqlSync(
+        "SELECT status, interval_method, interval_note FROM jobs WHERE id=$1::uuid", job_id);
+    REQUIRE(j[0]["status"].as<std::string>() == "done");
+    REQUIRE(j[0]["interval_method"].as<std::string>() == "parametric");
+    REQUIRE_FALSE(j[0]["interval_note"].isNull());
+    auto r = db->execSqlSync(
+        "SELECT count(*) FILTER (WHERE clv_upper > clv_lower) AS wide, "
+        "count(*) FILTER (WHERE clv_lower > clv_point OR clv_upper < clv_point) AS bad "
+        "FROM forecast_results WHERE job_id=$1::uuid", job_id);
+    REQUIRE(r[0]["wide"].as<long>() > 0);
+    REQUIRE(r[0]["bad"].as<long>() == 0);  // the point estimate always sits inside its range
+}
+
+TEST_CASE("interval_mode=none keeps lower == upper == point and records no method",
+          "[worker][interval]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    storage.Put("uploads/interval-none.csv", kSmallCsv);
+    std::string job_id = InsertJobWithIntervalMode(db, "uploads/interval-none.csv", "none");
+
+    pareto_nbd::ProcessOneJob(job_id, db, storage);
+
+    auto j = db->execSqlSync(
+        "SELECT status, interval_method, interval_note FROM jobs WHERE id=$1::uuid", job_id);
+    REQUIRE(j[0]["status"].as<std::string>() == "done");
+    REQUIRE(j[0]["interval_method"].isNull());
+    REQUIRE(j[0]["interval_note"].isNull());
+    auto r = db->execSqlSync(
+        "SELECT count(*) FILTER (WHERE clv_upper <> clv_lower OR clv_lower <> clv_point) AS moved "
+        "FROM forecast_results WHERE job_id=$1::uuid", job_id);
+    REQUIRE(r[0]["moved"].as<long>() == 0);
 }

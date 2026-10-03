@@ -176,10 +176,10 @@ TEST_CASE("Full loop: upload -> worker processes -> results are queryable over r
             REQUIRE(p_alive <= 1.0);
             REQUIRE(customer["expected_purchases"].get<double>() >= 0.0);
             REQUIRE(customer["clv_point"].get<double>() >= 0.0);
-            // No conformal interval is fitted in this phase (Task 10's note): lower/upper
-            // collapse to the point estimate.
-            REQUIRE(customer["clv_lower"].get<double>() == customer["clv_point"].get<double>());
-            REQUIRE(customer["clv_upper"].get<double>() == customer["clv_point"].get<double>());
+            // The default interval mode (auto) falls back to a parametric band on this tiny
+            // upload, so the range brackets the point estimate rather than collapsing to it.
+            REQUIRE(customer["clv_lower"].get<double>() <= customer["clv_point"].get<double>());
+            REQUIRE(customer["clv_upper"].get<double>() >= customer["clv_point"].get<double>());
         }
     }
 

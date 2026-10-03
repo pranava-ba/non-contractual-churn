@@ -68,3 +68,10 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS fit_method TEXT CHECK (fit_method IN (
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS fit_note TEXT;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source_job_id UUID REFERENCES jobs(id);
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS mcmc_draws_path TEXT;
+
+-- CLV interval selection. interval_mode is what the user asked for (auto, conformal, parametric
+-- or none). interval_method is what the worker produced (conformal or parametric, NULL when no
+-- interval was fitted). interval_note explains a fallback or a skipped interval.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS interval_mode TEXT NOT NULL DEFAULT 'auto' CHECK (interval_mode IN ('auto','conformal','parametric','none'));
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS interval_method TEXT CHECK (interval_method IN ('conformal','parametric'));
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS interval_note TEXT;

@@ -3,6 +3,7 @@
 #include <string>
 #include "pareto_nbd/forecast.hpp"
 #include "pareto_nbd/ingest.hpp"
+#include "pareto_nbd/interval.hpp"
 #include "pareto_nbd/storage.hpp"
 
 namespace pareto_nbd {
@@ -32,7 +33,11 @@ void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, Uploa
 // placeholders and, if they would otherwise have been 'ok', data_quality='clv_unavailable'
 // (a more specific existing flag is kept). All others get 'ok'. An unrelated unexpected
 // exception (e.g. a DB error) propagates to the caller.
+// When `intervals` is non-null with a method other than None, a scorable customer with CLV gets
+// `clv_lower/upper = nu * count bounds`, widened to include `clv_point`; otherwise
+// lower == upper == point.
 void ScoreCohortAndWriteResults(const std::string& job_id, drogon::orm::DbClientPtr db,
-                                 const CustomerFeatures& cohort, const ParetoNbdParams& params);
+                                 const CustomerFeatures& cohort, const ParetoNbdParams& params,
+                                 const CountIntervals* intervals = nullptr);
 
 }  // namespace pareto_nbd

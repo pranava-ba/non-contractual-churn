@@ -11,6 +11,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -51,7 +52,8 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
 }  // namespace
 
 void ScoreCohortAndWriteResults(const std::string& job_id, drogon::orm::DbClientPtr db,
-                                 const CustomerFeatures& cohort, const ParetoNbdParams& params) {
+                                 const CustomerFeatures& cohort, const ParetoNbdParams& params,
+                                 const CountIntervals* intervals) {
     // Checked ONCE per cohort, not per customer. alpha/beta are population-level
     // parameters (identical for every customer in this cohort); t_x=0 is the
     // hardest-to-converge case for the hypergeometric series inside p_alive, and every
@@ -137,9 +139,17 @@ void ScoreCohortAndWriteResults(const std::string& job_id, drogon::orm::DbClient
         }
 
         double clv_point = (scored && have_clv) ? nu[i] * expected_purchases_value : 0.0;
-        // No conformal interval is fitted in this phase: lower/upper collapse to the point.
+        // Without an interval (mode none, or it could not be computed) lower/upper collapse to
+        // the point. Otherwise the range is the count band scaled by the posterior-mean spend nu,
+        // widened to contain the point estimate (E[N] can sit above a skewed count's upper
+        // quantile).
         double clv_lower = clv_point;
         double clv_upper = clv_point;
+        if (scored && have_clv && intervals != nullptr &&
+            intervals->method != IntervalMethod::None) {
+            clv_lower = (std::min)(nu[i] * intervals->lower[i], clv_point);
+            clv_upper = (std::max)(nu[i] * intervals->upper[i], clv_point);
+        }
 
         // posterior_mean_nu returns NaN when the fitted Gamma-Gamma posterior shape is <= 1
         // (q <= 1 for an x==0 customer, p*x+q <= 1 for an x>0 one -- the Inverse-Gamma mean
@@ -203,11 +213,13 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
     db->execSqlSync("UPDATE jobs SET status = 'running' WHERE id = $1::uuid", job_id);
 
     auto job_rows =
-        db->execSqlSync("SELECT upload_path, fit_mode FROM jobs WHERE id = $1::uuid", job_id);
+        db->execSqlSync("SELECT upload_path, fit_mode, interval_mode FROM jobs WHERE id = $1::uuid", job_id);
     if (job_rows.empty()) { return; }  // job vanished; nothing sensible to do
     std::string csv_path = storage.GetPath(job_rows[0]["upload_path"].as<std::string>());
     const FitMode mode =
         ParseFitMode(job_rows[0]["fit_mode"].as<std::string>()).value_or(FitMode::Auto);
+    const IntervalMode interval_mode =
+        ParseIntervalMode(job_rows[0]["interval_mode"].as<std::string>()).value_or(IntervalMode::Auto);
 
     CustomerFeatures cohort;
     try {
@@ -226,6 +238,13 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
     ParetoNbdParams params{};
     bool have_params = false;
 
+    const ParamFitter fit_amortized = [](const CustomerFeatures& c) {
+        AmortizedModel model(std::string(PROJECT_MODELS_DIR) + "/amortizer_mlp.onnx",
+                              std::string(PROJECT_MODELS_DIR) + "/amortizer_scalers.json");
+        auto a = model.predict(cohort_features(c.x, c.t_x, c.T_cal));
+        return ParetoNbdParams{a.r, a.alpha, a.s, a.beta};
+    };
+
     if (decision.method == FitMethod::Mcmc) {
         // Optional high-precision path (spec phase 6). Any failure degrades to the amortized
         // fit with a user-facing note -- MCMC must never fail a job.
@@ -240,21 +259,18 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
         }
     }
     if (!have_params) {
-        // The models directory carries the committed ONNX/scaler artifacts (Phase 1) -- reuse
-        // the same PROJECT_MODELS_DIR convention the demo/tests already use.
-        AmortizedModel model(std::string(PROJECT_MODELS_DIR) + "/amortizer_mlp.onnx",
-                              std::string(PROJECT_MODELS_DIR) + "/amortizer_scalers.json");
-        auto features = cohort_features(cohort.x, cohort.t_x, cohort.T_cal);
-        auto amortized = model.predict(features);
-        params = ParetoNbdParams{amortized.r, amortized.alpha, amortized.s, amortized.beta};
+        params = fit_amortized(cohort);
     }
 
-    ScoreCohortAndWriteResults(job_id, db, cohort, params);
+    const CountIntervals intervals = ComputeCountIntervals(
+        interval_mode, csv_path, cohort, params, fit_amortized, kForecastHorizonWeeks);
+    ScoreCohortAndWriteResults(job_id, db, cohort, params, &intervals);
 
     db->execSqlSync(
         "UPDATE jobs SET status = 'done', completed_at = now(), fit_method = $2, "
-        "fit_note = NULLIF($3, ''), mcmc_draws_path = NULLIF($4, '') WHERE id = $1::uuid",
-        job_id, fit_method, fit_note, draws_key);
+        "fit_note = NULLIF($3, ''), mcmc_draws_path = NULLIF($4, ''), "
+        "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, '') WHERE id = $1::uuid",
+        job_id, fit_method, fit_note, draws_key, ToString(intervals.method), intervals.note);
 }
 
 }  // namespace
