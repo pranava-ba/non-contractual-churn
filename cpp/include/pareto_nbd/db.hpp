@@ -39,12 +39,17 @@ drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size
 // schema_version once the file has been applied. BUMP IT WHENEVER db/schema.sql CHANGES
 // (test_db.cpp pins the file's content to this number and fails until both are updated).
 // 2: jobs.pit_summary. 3: forecast_results.external_customer_id + the export index, and
-// schema_version.min_worker_version.
-inline constexpr int kSchemaVersion = 3;
+// schema_version.min_worker_version. 4: the export key's final shape -- nullable column,
+// pareto_export_page, forecast_results_missing_export_key_idx (an interim, never released v3
+// had a NOT NULL column and no page function, and a database that applied it would never have
+// re-applied a changed v3 file).
+inline constexpr int kSchemaVersion = 4;
 
 // The oldest worker schema version that may run against a database this binary has migrated.
 // ApplySchema raises schema_version.min_worker_version to it (never lowers it). 3: a worker built
-// for version 2 writes result rows without forecast_results.external_customer_id.
+// for version 2 writes result rows without forecast_results.external_customer_id. It stays 3 for
+// schema version 4: v4 only adds a function and an index that workers never use, and a v3-built
+// worker writes exactly the rows v4 expects, so v3 workers remain compatible with a v4 database.
 inline constexpr int kMinWorkerSchemaVersion = 3;
 
 // schema_version's row: version and min_worker_version (both 0 when the table, the row or the
@@ -69,15 +74,16 @@ struct ExportKeyBackfillCursor {
     std::string customer_id = "00000000-0000-0000-0000-000000000000";
 };
 struct ExportKeyBackfillProgress {
-    int64_t rows_scanned = 0;
+    int64_t rows_scanned = 0;  // rows still lacking the key that the batches visited
     int64_t rows_updated = 0;
     int batches = 0;
     bool complete = false;  // the cursor reached the end of forecast_results
 };
 // Fills forecast_results.external_customer_id (NULL in rows written before schema version 3)
 // from customers, after `cursor`, in batches of batch_rows rows in (job_id, customer_id) order.
-// Each batch is one short autocommit statement over a range of the unique (job_id, customer_id)
-// index, with `pause` between batches. Stops after max_batches batches (0: no limit), when *stop
+// Each batch is one short autocommit statement over a range of the partial index
+// forecast_results_missing_export_key_idx, so it visits only rows that still lack the key, with
+// `pause` between batches. Stops after max_batches batches (0: no limit), when *stop
 // becomes true, or at the end of the table (complete). Advances `cursor`, so a later call
 // resumes where this one stopped. Idempotent: a row already filled is never written again.
 // Progress lines go to `log` when it is not null. Throws on a database error.
@@ -88,6 +94,16 @@ ExportKeyBackfillProgress BackfillExportKeys(drogon::orm::DbClientPtr db,
                                                  std::chrono::milliseconds(0),
                                              const std::atomic<bool>* stop = nullptr,
                                              std::ostream* log = nullptr);
+// Whether any result row still lacks its export key: one probe of the (normally empty) partial
+// index forecast_results_missing_export_key_idx.
+inline constexpr const char* kMissingExportKeyProbeSql =
+    "SELECT EXISTS (SELECT 1 FROM forecast_results WHERE external_customer_id IS NULL) AS pending";
+// The export's start-up probe ($1: job id): the job's status, and whether any of its result rows
+// still lacks the export key (a range of the same partial index).
+inline constexpr const char* kExportJobProbeSql =
+    "SELECT j.status, EXISTS (SELECT 1 FROM forecast_results fr WHERE fr.job_id = j.id "
+    "AND fr.external_customer_id IS NULL) AS legacy FROM jobs j WHERE j.id = $1::uuid";
+
 // api_server's background job (started once the listener is up): returns at once when no row
 // needs the export key (one EXISTS probe), else runs BackfillExportKeys from the start in
 // batches of 5000 rows with 50 ms pauses until complete or *stop. A database error is logged and

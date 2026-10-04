@@ -111,8 +111,8 @@ uint64_t SchemaFileHash() {
 TEST_CASE("db/schema.sql is pinned to kSchemaVersion", "[db][schema]") {
     // When this fails you changed db/schema.sql: bump kSchemaVersion in db.hpp (so existing
     // databases get the change applied) and then update both numbers below.
-    constexpr int kPinnedVersion = 3;
-    constexpr uint64_t kPinnedHash = 16345480513107980534ULL;
+    constexpr int kPinnedVersion = 4;
+    constexpr uint64_t kPinnedHash = 13343342022624959783ULL;
     INFO("schema.sql FNV-1a (CR-stripped): " << SchemaFileHash() << "ULL");
     REQUIRE(pareto_nbd::kSchemaVersion == kPinnedVersion);
     REQUIRE(SchemaFileHash() == kPinnedHash);
@@ -543,6 +543,54 @@ TEST_CASE("ApplySchema records min_worker_version and never lowers it", "[db][sc
                     pareto_nbd::kMinWorkerSchemaVersion);
     REQUIRE(pareto_nbd::WorkerSchemaCompatible(pareto_nbd::ReadSchemaVersions(db),
                                                pareto_nbd::kSchemaVersion));
+}
+
+TEST_CASE("A database recorded at version 3 is re-applied to version 4 and gets the page function",
+          "[db][schema][export-key]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    REQUIRE(pareto_nbd::kSchemaVersion == 4);
+    // As left by the interim v3 (commit 2ca0415): no page function, no partial index.
+    db->execSqlSync("DROP FUNCTION IF EXISTS pareto_export_page(uuid, text, uuid, integer)");
+    db->execSqlSync("DROP INDEX IF EXISTS forecast_results_missing_export_key_idx");
+    SetRecordedVersion(db, 3);
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == 4);
+    REQUIRE(db->execSqlSync("SELECT count(*) AS n FROM pg_proc WHERE proname = "
+                            "'pareto_export_page'")[0]["n"]
+                .as<int64_t>() == 1);
+    REQUIRE(db->execSqlSync("SELECT to_regclass('forecast_results_missing_export_key_idx') "
+                            "IS NOT NULL AS present")[0]["present"]
+                .as<bool>());
+    // A v3-built worker stays compatible with the v4 database.
+    REQUIRE(pareto_nbd::WorkerSchemaCompatible(pareto_nbd::ReadSchemaVersions(db), 3));
+}
+
+TEST_CASE("The missing-export-key probes read the partial index, not the table",
+          "[db][schema][export-key]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    auto plan = [&](const std::string& sql, const std::string& job_id) {
+        std::string text;
+        auto rows = job_id.empty() ? db->execSqlSync("EXPLAIN " + sql)
+                                   : db->execSqlSync("EXPLAIN " + sql, job_id);
+        for (const auto& r : rows) text += r[0].as<std::string>() + "\n";
+        return text;
+    };
+    const std::string table_wide = plan(pareto_nbd::kMissingExportKeyProbeSql, "");
+    INFO(table_wide);
+    REQUIRE(table_wide.find("forecast_results_missing_export_key_idx") != std::string::npos);
+    REQUIRE(table_wide.find("Seq Scan on forecast_results") == std::string::npos);
+    const std::string per_job =
+        plan(pareto_nbd::kExportJobProbeSql, "00000000-0000-0000-0000-000000000099");
+    INFO(per_job);
+    REQUIRE(per_job.find("Seq Scan on forecast_results") == std::string::npos);
+    // Empty once every row has its key: a single (meta + root) page or so, however big the table.
+    REQUIRE(db->execSqlSync("SELECT pg_relation_size('forecast_results_missing_export_key_idx') "
+                            "<= 4 * 8192 AS tiny")[0]["tiny"]
+                .as<bool>());
 }
 
 TEST_CASE("Applying schema v3 to a v2 database rewrites no existing result row",

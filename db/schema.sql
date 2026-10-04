@@ -156,6 +156,13 @@ ALTER TABLE forecast_results ADD COLUMN IF NOT EXISTS external_customer_id TEXT;
 CREATE INDEX IF NOT EXISTS forecast_results_export_idx
     ON forecast_results (job_id, external_customer_id, customer_id);
 
+-- Schema version 4: the rows still waiting for their export key, and only those (empty, a single
+-- page, once the backfill is done). It answers "does any row / this job's rows still lack the
+-- key" without a table scan (api_server's backfill start-up check and the export's per-job
+-- probe) and lets the backfill visit only the rows it has to fill.
+CREATE INDEX IF NOT EXISTS forecast_results_missing_export_key_idx
+    ON forecast_results (job_id, customer_id) WHERE external_customer_id IS NULL;
+
 -- One export page: the next p_limit result rows of job p_job after the key (p_after_external_id,
 -- p_after_customer), in export order. The function exists for its SET clause: with sorting priced
 -- out, the only plan left is the ordered range scan of forecast_results_export_idx, touching
@@ -164,6 +171,7 @@ CREATE INDEX IF NOT EXISTS forecast_results_export_idx
 -- rows). A SET clause also keeps the function from being inlined, so the setting really applies.
 -- One plain statement per page (no per-page transaction, which Drogon's pool would serve ahead of
 -- every other waiting query). Only used for jobs without NULL export keys.
+-- WARNING: no semicolon allowed in this body or in these comments: ApplySchema splits on it.
 CREATE OR REPLACE FUNCTION pareto_export_page(p_job UUID, p_after_external_id TEXT,
                                               p_after_customer UUID, p_limit INTEGER)
 RETURNS TABLE (out_external_id TEXT, out_customer_id TEXT,

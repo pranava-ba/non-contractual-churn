@@ -42,8 +42,11 @@ queued instead of failing. Binaries built for schema version 2 predate this guar
 upgrade the order above is required (a v2 worker left running would write results without the export
 key).
 
-**v3 migration and backfill.** Applying v3 only adds the nullable column
-`forecast_results.external_customer_id` and the index `forecast_results_export_idx`. It rewrites no
+**v3/v4 migration and backfill.** Applying the schema (version 4; the v3 parts are the same) only
+adds the nullable column `forecast_results.external_customer_id`, the index
+`forecast_results_export_idx`, the page function `pareto_export_page` and the partial index
+`forecast_results_missing_export_key_idx` (the rows still lacking the key, empty once the backfill
+is done: the start-up and per-job "any key missing?" probes read one index page). It rewrites no
 row. Building the index holds a SHARE lock on `forecast_results`, which blocks result writes but not
 reads. Measured: 0.6 s for 325,000 rows, 2.5 s for 2,000,000 rows. Rows written before v3 then get
 their key from `api_server`'s background backfill after it starts listening. The backfill runs in
@@ -137,8 +140,8 @@ libc++ >= 17 (MSVC 2022 works).
   export's IO thread). With every page query slowed to 300 ms they still took at most about 0.4 s
   (one page query ahead of them on the test server's single connection).
 - **Response headers.** The response head is a pass-through response: `content-type`,
-  `connection`, and for HTTP/1.1 `transfer-encoding: chunked`. There are no `date` or `server`
-  headers. The body follows on the same connection. A `HEAD` request gets the head with no body.
+  `connection`, `date`, and for HTTP/1.1 `transfer-encoding: chunked` (no `server` header). The
+  body follows on the same connection. A `HEAD` request gets the head with no body.
 - **Never a complete-looking wrong file.** The job's result rows are counted when the export starts;
   if a different number was sent (results purged or added mid-export), the download fails as above.
 

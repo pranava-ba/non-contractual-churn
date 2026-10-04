@@ -11,6 +11,21 @@ All notable changes to this project are documented here. The format is based on
 
 ### 2026-10-04 — C++ SaaS app: stable export for any job size (revised after review)
 
+**Schema version 4 (second review).**
+- The schema file changed after the interim v3 of 2ca0415, and a database that applied that v3 would
+  never re-apply it, so the final shape is schema version 4.
+- `kMinWorkerSchemaVersion` stays 3: v4 adds only a function and an index that workers never use, so
+  v3-built workers remain compatible.
+- New partial index `forecast_results_missing_export_key_idx (job_id, customer_id) WHERE
+  external_customer_id IS NULL`:
+  - It is empty once every row has its key (16 KB on the dev table).
+  - The backfill's start-up check and the export's per-job probe are each an Index Only Scan of it: one
+    buffer, about 0.1 ms.
+  - The backfill visits only the rows it has to fill.
+- Export responses carry a `date` header again.
+- Pipelined requests ahead of an export cannot be detected per request: Drogon keeps that state in its
+  internal `HttpRequestParser`. This remains a documented limitation.
+
 **Problem (measured first).** The test job: 100,000 customers in the dev database, 425,000 result rows in all.
 - **Per-page cost.** `EXPLAIN (ANALYZE, BUFFERS)` of the export's page query showed the same plan for every
   page: two parallel sequential scans (`forecast_results` and `customers`), a hash join and an on-disk sort.
@@ -92,7 +107,8 @@ All notable changes to this project are documented here. The format is based on
 - Otherwise it fails visibly: the chunked body ends without its terminating chunk (HTTP/1.1), or with the
   `#ERROR` line (HTTP/1.0), and the connection is shut down.
 - A failure before the first page is still a 500, and an unknown or unfinished job a 404.
-- Export responses no longer carry `date` or `server` headers.
+- Export responses carry `content-type`, `connection`, `date` and (HTTP/1.1) `transfer-encoding`,
+  but no `server` header.
 
 **Tests.**
 - 100,000-row job, not analyzed: the function body touches at most 1.5 x page size rows per page. The call

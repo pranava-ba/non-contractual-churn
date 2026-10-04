@@ -58,7 +58,7 @@ bool ConnectionHeaderRequestsClose(std::string_view header);
 // (on a server thread: tests use it to change the database mid-export); on_path, when set, is
 // called once per export with true when it uses the legacy join-based page query (the job still
 // has rows without forecast_results.external_customer_id); page_delay_ms > 0 makes every page
-// query wait that long inside its transaction (a slow database). Applies to exports started
+// query wait that long in the database (a pg_sleep in the page statement: a slow database). Applies to exports started
 // after the call.
 struct ExportTestHooks {
     int page_rows = 0;

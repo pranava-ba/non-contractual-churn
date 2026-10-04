@@ -337,8 +337,8 @@ nlohmann::json BuildHistogram(const drogon::orm::DbClientPtr& db, const std::str
 // ever held in memory.
 //
 // Two page queries, same order and bytes. ExportPageSql (db/schema.sql's pareto_export_page) is
-// one index range scan of forecast_results_export_idx. It needs forecast_results.external_customer_id, which rows written
-// before schema version 3 lack until api_server's background backfill has filled them, so a job
+// one index range scan of forecast_results_export_idx. It needs
+// forecast_results.external_customer_id, which rows written before schema version 3 lack until api_server's background backfill has filled them, so a job
 // with any NULL there is exported with LegacyExportPageSql (the older join with customers, whose
 // cost grows with the job) -- decided once, when the export starts.
 //
@@ -421,7 +421,8 @@ constexpr const char* kExportConnectionHeader = "x-pareto-export-connection";
 
 // One export download. Every page is fetched with one asynchronous query (a pooled connection,
 // released as soon as the page is in), formatted on the database client's thread and handed to
-// the connection's IO thread, which only copies it into the send buffer. No step of the export ever waits for the database on an IO thread.
+// the connection's IO thread, which only copies it into the send buffer. No step of the export
+// ever waits for the database on an IO thread.
 //
 // Why not Drogon's stream responses: its synchronous pull stream (newStreamResponse) is called
 // by trantor over and over until the socket would block or the body ends, so every page fetch
@@ -472,10 +473,9 @@ public:
         callback_ = std::move(callback);
         auto self = shared_from_this();
         // One index lookup each: the job row, and whether any of its result rows still lacks the
-        // export key (an IS NULL range of forecast_results_export_idx).
+        // export key (a range of the partial forecast_results_missing_export_key_idx).
         db_->execSqlAsync(
-            "SELECT j.status, EXISTS (SELECT 1 FROM forecast_results fr WHERE fr.job_id = j.id "
-            "AND fr.external_customer_id IS NULL) AS legacy FROM jobs j WHERE j.id = $1::uuid",
+            kExportJobProbeSql,
             [self](const drogon::orm::Result& r) {
                 int state = 0;  // 0: not found / not done, 1: done (index path), 2: done (legacy)
                 try {
@@ -559,14 +559,17 @@ private:
             return;
         }
         auto resp = drogon::HttpResponse::newHttpResponse();
-        resp->setPassThrough(true);  // Drogon adds no content-length / encoding of its own
+        resp->setPassThrough(true);  // Drogon adds no content-length / encoding / date of its own
         resp->addHeader("content-type", "text/csv");
+        resp->addHeader("date", drogon::utils::getHttpFullDate());
         if (framed_) resp->addHeader("transfer-encoding", "chunked");
         resp->addHeader(kExportConnectionHeader, connection_header_);
         Respond(resp);  // on this IO thread Drogon writes the head now
         // The body node goes right behind the head on the connection's write queue. (Drogon
         // holds a response back only behind an earlier pipelined request still in progress on
-        // the same connection, which browsers, fetch and curl never send.)
+        // the same connection, which browsers, fetch and curl never send. Drogon exposes no way
+        // to detect that case per request -- its pipelining state lives in its internal
+        // HttpRequestParser -- so it remains a documented limitation.)
         raw_ = conn->sendAsyncStream(false);
         // The socket usually takes the head at once, so it is already in bytesSent(); if part of
         // it were still queued, Unsent() would undercount by at most the head's size -- harmless,

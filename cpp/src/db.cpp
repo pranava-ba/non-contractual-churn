@@ -94,12 +94,12 @@ ExportKeyBackfillProgress BackfillExportKeys(drogon::orm::DbClientPtr db,
     ExportKeyBackfillProgress progress;
     while (max_batches <= 0 || progress.batches < max_batches) {
         if (stop != nullptr && stop->load()) break;
-        // One short statement: the next batch_rows keys of the unique (job_id, customer_id)
-        // index after the cursor, and the NULL rows among them filled from customers.
+        // One short statement: the next batch_rows rows still lacking the key after the cursor
+        // (a range of forecast_results_missing_export_key_idx), filled from customers.
         auto r = db->execSqlSync(
             "WITH batch AS ("
             " SELECT job_id, customer_id FROM forecast_results"
-            " WHERE (job_id, customer_id) > ($1::uuid, $2::uuid)"
+            " WHERE external_customer_id IS NULL AND (job_id, customer_id) > ($1::uuid, $2::uuid)"
             " ORDER BY job_id, customer_id LIMIT $3::int),"
             " upd AS ("
             " UPDATE forecast_results fr SET external_customer_id = c.external_customer_id"
@@ -139,9 +139,7 @@ void RunExportKeyBackfill(drogon::orm::DbClientPtr db, const std::atomic<bool>& 
     ExportKeyBackfillCursor cursor;
     while (!stop.load()) {
         try {
-            auto pending = db->execSqlSync(
-                "SELECT EXISTS (SELECT 1 FROM forecast_results "
-                "WHERE external_customer_id IS NULL) AS pending");
+            auto pending = db->execSqlSync(kMissingExportKeyProbeSql);
             if (!pending[0]["pending"].as<bool>()) return;
             log << "export key backfill: filling forecast_results.external_customer_id for rows "
                    "written before schema version 3 (in the background)\n"

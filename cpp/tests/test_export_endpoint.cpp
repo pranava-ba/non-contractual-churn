@@ -514,6 +514,7 @@ TEST_CASE("GET /jobs/{id}/export.csv pages through every row and ends cleanly wh
     REQUIRE(wire.complete);
     REQUIRE(wire.payload == expected);
     REQUIRE(raw.closed_by_server);  // an export always closes its connection
+    REQUIRE(raw.head.find("\r\ndate: ") != std::string::npos);  // a Date header, like any response
 
     // A client that asks for "Connection: close" gets the same correctly framed chunked body
     // (Drogon used to announce chunked encoding but send unframed bytes in that case).
@@ -561,6 +562,7 @@ TEST_CASE("GET /jobs/{id}/export.csv over HTTP/1.0 is unframed and ends with an 
         INFO("raw response head:\n" << raw.head);
         REQUIRE(raw.head.rfind("http/1.0 200", 0) == 0);
         REQUIRE(raw.head.find("transfer-encoding") == std::string::npos);
+        REQUIRE(raw.head.find("\r\ndate: ") != std::string::npos);
         REQUIRE(raw.closed_by_server);
         std::string expected = kHeader;
         for (int i = 1; i <= 5; ++i) expected += RowFor(prefix, i);
@@ -810,8 +812,8 @@ TEST_CASE("GET /jobs/{id}/export.csv of a 100,000-row job: index range scans, by
     }
 
     // (a) The whole export arrives byte-correct, over HTTP/1.1 and HTTP/1.0, while the server
-    // keeps answering other requests. Every page query is made 300 ms slow (inside its
-    // transaction, like a loaded database): an export that waited for the database on an IO
+    // keeps answering other requests. Every page query is made 300 ms slow (a pg_sleep inside
+    // the page statement, like a loaded database): an export that waited for the database on an IO
     // thread would stall the probes landing on that thread for the ~3 s of the whole export.
     std::string expected = kHeader;
     expected.reserve(kHeader.size() + static_cast<size_t>(kRows) * 64);
@@ -1080,8 +1082,7 @@ TEST_CASE("GET /jobs/{id}/export.csv of rows without the export key uses the joi
     pareto_nbd::ExportKeyBackfillCursor again;
     again.job_id = job_id;
     progress = pareto_nbd::BackfillExportKeys(db, again, 7, 1);
-    REQUIRE(progress.rows_scanned == 7);
-    REQUIRE(progress.rows_updated == 0);
+    REQUIRE(progress.rows_updated == 0);  // it only visits rows still lacking the key
     REQUIRE(xmins() == all_before);
 
     // Fully keyed: the index path, same bytes.
