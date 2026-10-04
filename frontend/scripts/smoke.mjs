@@ -1,5 +1,5 @@
 // End-to-end check through the frontend proxy against a LIVE stack (not a unit test: it needs
-// docker compose, api_server and worker running). Usage: node scripts/smoke.mjs [baseUrl] [csv]
+// docker compose, api_server and worker running). Usage: node scripts/smoke.mjs [baseUrl] [csv] [apiBaseUrl]
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -29,10 +29,11 @@ async function waitDone(job_id, seconds = 60) {
   return job;
 }
 
-async function upload(csv, mode, intervalMode) {
+async function upload(csv, mode, intervalMode, extra = {}) {
   const params = new URLSearchParams();
   if (mode) params.set('fit_mode', mode);
   if (intervalMode) params.set('interval_mode', intervalMode);
+  for (const [k, v] of Object.entries(extra)) params.set(k, v);
   const q = [...params].length ? `?${params}` : '';
   const up = await fetch(`${base}/api/uploads${q}`, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: csv });
   if (!up.ok) fail(`upload -> HTTP ${up.status} ${await up.text()}`);
@@ -109,6 +110,32 @@ async function main() {
   });
   if (crossSite.status !== 403) fail(`cross-site refit should be 403, got ${crossSite.status}`);
   ok('cross-site refit rejected with 403');
+  // Retention: delete-after-forecast removes the upload but keeps the results; the job page's
+  // DELETE goes through the proxy; the API itself refuses it without the UI header.
+  const del_id = await upload(csv, 'fast', 'none', { retention: 'delete' });
+  const delJob = await waitDone(del_id, 120);
+  if (delJob.retention_mode !== 'delete') fail(`retention_mode is '${delJob.retention_mode}', expected delete`);
+  if (!delJob.files_deleted_at) fail('retention=delete job has no files_deleted_at');
+  if (delJob.can_refit !== false) fail('retention=delete job should not be refittable');
+  const kept = await (await get(`/api/jobs/${del_id}/results?page=1&page_size=5`)).json();
+  if (kept.total === 0) fail('results vanished after the upload was deleted');
+  const refitGone = await fetch(`${base}/api/jobs/${del_id}/refit`, { method: 'POST', headers: { 'x-pareto-client': 'ui' } });
+  if (refitGone.status !== 409) fail(`refit after file deletion should be 409, got ${refitGone.status}`);
+  ok('retention=delete: upload gone, results kept, refit refused with 409');
+
+  const keepRes = await fetch(`${base}/api/uploads?retention=keep&retention_days=0`, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: csv });
+  if (keepRes.status !== 400) fail(`retention_days=0 should be 400, got ${keepRes.status}`);
+  ok('retention_days=0 rejected with 400');
+
+  const direct = process.argv[4] ?? 'http://127.0.0.1:8080';
+  const noHeader = await fetch(`${direct}/jobs/${del_id}`, { method: 'DELETE' });
+  if (noHeader.status !== 403) fail(`DELETE without the UI header should be 403, got ${noHeader.status}`);
+  ok('DELETE without the X-Pareto-Client header rejected with 403');
+  const del = await fetch(`${base}/api/jobs/${del_id}`, { method: 'DELETE' });
+  if (del.status !== 200) fail(`DELETE through the proxy should be 200, got ${del.status}`);
+  const gone = await fetch(`${base}/api/jobs/${del_id}`);
+  if (gone.status !== 404) fail(`deleted job should be 404, got ${gone.status}`);
+  ok('DELETE through the proxy: 200, then the job is 404');
   console.log('SMOKE PASSED');
 }
 

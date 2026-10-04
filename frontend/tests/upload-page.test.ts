@@ -42,7 +42,7 @@ describe('upload page', () => {
     expect(select.value).toBe('auto');
     await fireEvent.change(select, { target: { value: 'mcmc' } });
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
-    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'mcmc', 'auto'));
+    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'mcmc', 'auto', { mode: 'keep', days: 30 }));
   });
 
   it('sends interval_mode none when the file has no amount column', async () => {
@@ -50,7 +50,7 @@ describe('upload page', () => {
     render(Page);
     await pick(new File(['customer_id,transaction_date\n1,2024-01-01\n'], 'log.csv', { type: 'text/csv' }));
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
-    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'none'));
+    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'none', { mode: 'keep', days: 30 }));
   });
 
   it('offers the CLV-range selector only when the file has an amount column', async () => {
@@ -82,5 +82,44 @@ describe('upload page', () => {
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
     expect(await screen.findByText('transaction log is empty')).toBeInTheDocument();
     expect(goto).not.toHaveBeenCalled();
+  });
+  it('defaults data retention to keeping the file 30 days', async () => {
+    render(Page);
+    await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'log.csv', { type: 'text/csv' }));
+    const select = (await screen.findByLabelText(/data retention/i)) as HTMLSelectElement;
+    expect(select.value).toBe('30');
+    expect(screen.getByRole('option', { name: /keep my uploaded file for 7 days/i })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: /keep my uploaded file for 90 days/i })).toBeInTheDocument();
+  });
+
+  it('passes the chosen retention days to the upload', async () => {
+    uploadCsv.mockResolvedValue({ job_id: 'job-9' });
+    render(Page);
+    await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'log.csv', { type: 'text/csv' }));
+    await fireEvent.change(await screen.findByLabelText(/data retention/i), { target: { value: '90' } });
+    await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
+    await waitFor(() =>
+      expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'auto', { mode: 'keep', days: 90 })
+    );
+  });
+
+  it('passes delete-after-forecast and warns that refit is then impossible', async () => {
+    uploadCsv.mockResolvedValue({ job_id: 'job-10' });
+    render(Page);
+    await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'log.csv', { type: 'text/csv' }));
+    await fireEvent.change(await screen.findByLabelText(/data retention/i), { target: { value: 'delete' } });
+    expect(screen.getByText(/no high-precision refit/i)).toBeInTheDocument();
+    await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
+    await waitFor(() =>
+      expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'auto', { mode: 'delete' })
+    );
+  });
+
+  it('shows the server message when it rejects the retention choice', async () => {
+    uploadCsv.mockRejectedValue(new ApiError(400, 'retention_days must be an integer between 1 and 14'));
+    render(Page);
+    await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'log.csv', { type: 'text/csv' }));
+    await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/between 1 and 14/);
   });
 });

@@ -3,7 +3,7 @@
   import { api, ApiError } from '$lib/api';
   import { validateFile } from '$lib/csvHeader';
   import Dropzone from '$lib/components/Dropzone.svelte';
-  import type { FitMode, IntervalMode } from '$lib/types';
+  import type { FitMode, IntervalMode, Retention } from '$lib/types';
 
   let file = $state<File | null>(null);
   let problems = $state<string[]>([]);
@@ -12,6 +12,10 @@
   let busy = $state(false);
   let fitMode = $state<FitMode>('auto');
   let intervalMode = $state<IntervalMode>('auto');
+  // '7' | '30' | '90' keep the upload that many days; 'delete' removes it once the forecast is ready.
+  let retentionChoice = $state('30');
+  const retention = (): Retention =>
+    retentionChoice === 'delete' ? { mode: 'delete' } : { mode: 'keep', days: Number(retentionChoice) };
 
   async function onselect(f: File) {
     file = null;
@@ -27,7 +31,7 @@
     busy = true;
     serverError = '';
     try {
-      const { job_id } = await api.uploadCsv(file, fitMode, hasAmount ? intervalMode : 'none');
+      const { job_id } = await api.uploadCsv(file, fitMode, hasAmount ? intervalMode : 'none', retention());
       await goto(`/jobs/${job_id}`);
     } catch (e) {
       serverError = e instanceof ApiError ? e.message : 'Upload failed';
@@ -77,6 +81,18 @@
           <option value="none">None (point estimates only)</option>
         </select>
       </label>
+    {/if}
+    <label class="precision">
+      Data retention
+      <select bind:value={retentionChoice} disabled={busy}>
+        <option value="7">Keep my uploaded file for 7 days (lets you re-run the high-precision refit)</option>
+        <option value="30">Keep my uploaded file for 30 days (lets you re-run the high-precision refit)</option>
+        <option value="90">Keep my uploaded file for 90 days (lets you re-run the high-precision refit)</option>
+        <option value="delete">Delete my file as soon as the forecast is ready</option>
+      </select>
+    </label>
+    {#if retentionChoice === 'delete'}
+      <p class="note">No high-precision refit will be possible later; your forecast results are kept.</p>
     {/if}
     <button onclick={submit} disabled={busy}>{busy ? 'Uploading…' : 'Upload and forecast'}</button>
   </div>

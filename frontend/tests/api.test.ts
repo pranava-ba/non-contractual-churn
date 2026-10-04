@@ -31,6 +31,32 @@ describe('api client', () => {
     expect((fetchFn.mock.calls[0] as unknown as [string])[0]).toBe('/api/uploads?fit_mode=fast&interval_mode=conformal');
   });
 
+  it('sends retention=keep with the chosen days', async () => {
+    const fetchFn = vi.fn(async () => json({ job_id: 'job-1' }));
+    await createApi(fetchFn).uploadCsv(new File(['x'], 'a.csv'), 'auto', 'auto', { mode: 'keep', days: 7 });
+    expect((fetchFn.mock.calls[0] as unknown as [string])[0]).toBe(
+      '/api/uploads?fit_mode=auto&interval_mode=auto&retention=keep&retention_days=7'
+    );
+  });
+
+  it('sends retention=delete without days', async () => {
+    const fetchFn = vi.fn(async () => json({ job_id: 'job-1' }));
+    await createApi(fetchFn).uploadCsv(new File(['x'], 'a.csv'), 'auto', 'auto', { mode: 'delete' });
+    expect((fetchFn.mock.calls[0] as unknown as [string])[0]).toBe(
+      '/api/uploads?fit_mode=auto&interval_mode=auto&retention=delete'
+    );
+  });
+
+  it('deleteJob sends DELETE to the job URL', async () => {
+    const fetchFn = vi.fn(async () => json({ deleted: true }));
+    const out = await createApi(fetchFn).deleteJob('job 1');
+    expect(out).toEqual({ deleted: true });
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('/api/jobs/job%201');
+    expect(init.method).toBe('DELETE');
+    expect(new Headers(init.headers).get('x-pareto-client')).toBe('ui');
+  });
+
   it('refitJob POSTs to the refit endpoint', async () => {
     const fetchFn = vi.fn(async () => json({ job_id: 'job-2' }));
     const out = await createApi(fetchFn).refitJob('job-1');

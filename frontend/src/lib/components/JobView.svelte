@@ -3,6 +3,7 @@
   import { api, ApiError } from '$lib/api';
   import { pollJob, PollTimeoutError, type PollOptions } from '$lib/poller';
   import Dashboard from '$lib/components/Dashboard.svelte';
+  import RetentionPanel from '$lib/components/RetentionPanel.svelte';
   import type { JobInfo } from '$lib/types';
 
   let { id, pollOptions = {} }: { id: string; pollOptions?: Partial<PollOptions> } = $props();
@@ -68,6 +69,7 @@
 {:else if job.status === 'failed'}
   <h1>Forecast failed</h1>
   <p role="alert">{job.error_reason ?? 'The job failed for an unknown reason.'}</p>
+  <RetentionPanel {job} />
   <p><a href="/">Upload another file</a></p>
 {:else}
   <div data-testid="job-done">
@@ -91,6 +93,7 @@
     {/if}
     {#if job.interval_note}<p class="note">{job.interval_note}</p>{/if}
     {#if refitError}<p class="errors" role="alert">{refitError}</p>{/if}
+    <RetentionPanel {job} />
     {#key id}
       <Dashboard jobId={id} intervalMethod={job.interval_method} />
     {/key}

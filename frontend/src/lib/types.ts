@@ -7,6 +7,9 @@ export type FitMethod = 'amortized' | 'mcmc';
 export type IntervalMode = 'auto' | 'conformal' | 'parametric' | 'none';
 export type IntervalMethod = 'conformal' | 'parametric';
 
+/** What happens to the uploaded file: kept for `days`, or deleted as soon as the forecast is ready. */
+export type Retention = { mode: 'keep'; days: number } | { mode: 'delete' };
+
 export interface JobInfo {
   id: string;
   status: JobStatus;
@@ -27,6 +30,13 @@ export interface JobInfo {
    * MCMC, no refit pending). An older API omits it; the UI then offers no refit.
    */
   can_refit: boolean;
+  /** Retention fields: an older API omits them, and the UI then shows no retention line. */
+  retention_mode?: 'keep' | 'delete';
+  retention_days?: number | null;
+  /** ISO timestamp the uploaded file is deleted at; null once deleted or in delete mode. */
+  files_expire_at?: string | null;
+  /** ISO timestamp the uploaded file was deleted at; null while it still exists. */
+  files_deleted_at?: string | null;
 }
 
 export interface CustomerRow {

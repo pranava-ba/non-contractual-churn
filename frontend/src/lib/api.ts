@@ -1,4 +1,12 @@
-import type { FitMode, IntervalMode, JobInfo, JobSummary, ResultsPage, ResultsQuery } from './types';
+import type {
+  FitMode,
+  IntervalMode,
+  JobInfo,
+  JobSummary,
+  ResultsPage,
+  ResultsQuery,
+  Retention
+} from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -38,12 +46,24 @@ export function createApi(fetchFn: typeof fetch = (...a) => fetch(...a)) {
   }
 
   return {
-    uploadCsv: (file: File, fitMode: FitMode = 'auto', intervalMode: IntervalMode = 'auto') =>
-      call<{ job_id: string }>(`/api/uploads?fit_mode=${fitMode}&interval_mode=${intervalMode}`, {
+    uploadCsv: (
+      file: File,
+      fitMode: FitMode = 'auto',
+      intervalMode: IntervalMode = 'auto',
+      retention?: Retention
+    ) => {
+      // No retention argument: the server applies its own default.
+      let query = `fit_mode=${fitMode}&interval_mode=${intervalMode}`;
+      if (retention?.mode === 'keep') query += `&retention=keep&retention_days=${retention.days}`;
+      else if (retention?.mode === 'delete') query += '&retention=delete';
+      return call<{ job_id: string }>(`/api/uploads?${query}`, {
         method: 'POST',
         headers: { 'content-type': 'text/csv' },
         body: file
-      }),
+      });
+    },
+    deleteJob: (id: string) =>
+      call<{ deleted: boolean }>(`/api/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     refitJob: (id: string) =>
       call<{ job_id: string }>(`/api/jobs/${encodeURIComponent(id)}/refit`, { method: 'POST' }),
     getJob: (id: string) => call<JobInfo>(`/api/jobs/${encodeURIComponent(id)}`),
