@@ -70,6 +70,27 @@ private:
 
 }  // namespace
 
+nlohmann::json PosteriorSummaryOrNull(const nlohmann::json& stored) {
+    if (!stored.is_object()) return nullptr;
+    nlohmann::json out = nlohmann::json::object();
+    for (const char* name : {"r", "alpha", "s", "beta"}) {
+        const auto it = stored.find(name);
+        if (it == stored.end() || !it->is_object()) return nullptr;
+        double v[4];
+        int k = 0;
+        for (const char* field : {"mean", "sd", "lo", "hi"}) {
+            const auto f = it->find(field);
+            if (f == it->end() || !f->is_number()) return nullptr;
+            v[k] = f->get<double>();
+            if (!std::isfinite(v[k])) return nullptr;
+            ++k;
+        }
+        if (!(v[0] > 0.0) || v[1] < 0.0 || !(v[2] > 0.0) || v[2] > v[3]) return nullptr;
+        out[name] = {{"mean", v[0]}, {"sd", v[1]}, {"lo", v[2]}, {"hi", v[3]}};
+    }
+    return out;
+}
+
 int McmcTimeoutSeconds() {
     constexpr long kDefault = 600;
     constexpr long kMax = 86400;  // 24 h: "effectively no limit" without wrapping any OS timer
@@ -122,6 +143,7 @@ McmcFitResult RunMcmcFit(const std::string& job_id, const CustomerFeatures& coho
             if (!std::isfinite(v) || v <= 0.0)
                 return Unavailable("sampler returned invalid parameters");
         }
+        out.posterior = PosteriorSummaryOrNull(j.value("posterior", nlohmann::json(nullptr)));
         out.ok = true;
         if (storage.Exists(draws_key)) {
             out.draws_key = draws_key;

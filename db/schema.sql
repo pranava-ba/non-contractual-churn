@@ -120,6 +120,12 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS has_clv BOOLEAN;
 -- too few customers), for jobs not done, and for jobs finished before this column existed.
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS pit_summary JSONB;
 
+-- param_summary is the posterior summary of the Pareto/NBD population parameters from an MCMC fit,
+-- {"r":{"mean","sd","lo","hi"},"alpha":{...},"s":{...},"beta":{...}} (lo and hi are the 5% and 95%
+-- quantiles). Written in the same transaction as the done flip. NULL for an amortized fit (it has
+-- no posterior), for jobs not done, and for jobs finished before this column existed.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS param_summary JSONB;
+
 -- Retention (schema version 5, see retention.hpp). retention_mode is the user's choice at upload:
 -- keep (the upload and the job's MCMC files stay for retention_days days after the job finished)
 -- or delete (they are deleted as soon as it finished). files_expire_at is when they are due,

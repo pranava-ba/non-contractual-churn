@@ -33,8 +33,15 @@ def run(cohort_csv, out_json, draws_npz, n_draws=6000, burn_in=2000, thin=8, see
     m = res.pop_draws.mean(axis=0)
     np.savez_compressed(draws_npz, pop_draws=res.pop_draws,
                         lam=res.lam.astype(np.float32), mu=res.mu.astype(np.float32))
+    n_keep = int(res.pop_draws.shape[0])
+    lo, hi = np.quantile(res.pop_draws, [0.05, 0.95], axis=0)
+    sd = res.pop_draws.std(axis=0, ddof=1) if n_keep > 1 else np.zeros(4)
+    # Posterior summary of the four population parameters: mean, sd and a 90% credible interval.
+    posterior = {name: {"mean": float(m[i]), "sd": float(sd[i]), "lo": float(lo[i]), "hi": float(hi[i])}
+                 for i, name in enumerate(("r", "alpha", "s", "beta"))}
     fit = {"r": float(m[0]), "alpha": float(m[1]), "s": float(m[2]), "beta": float(m[3]),
-           "n_keep": int(res.pop_draws.shape[0]), "n_customers": int(len(df)),
+           "posterior": posterior,
+           "n_keep": n_keep, "n_customers": int(len(df)),
            "elapsed_s": round(time.time() - t0, 3)}
     Path(out_json).write_text(json.dumps(fit))
     return fit

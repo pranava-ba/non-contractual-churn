@@ -383,6 +383,14 @@ TEST_CASE("fit_mode=mcmc uses the CLI's parameters and records fit_method", "[wo
     auto p = db->execSqlSync(
         "SELECT model_params->>'r' AS r FROM forecast_results WHERE job_id=$1::uuid LIMIT 1", job_id);
     REQUIRE(std::stod(p[0]["r"].as<std::string>()) == 0.7);
+    // The sampler's posterior summary is stored with the done flip.
+    auto ps = db->execSqlSync(
+        "SELECT param_summary->'beta'->>'mean' AS m, param_summary->'r'->>'lo' AS lo "
+        "FROM jobs WHERE id=$1::uuid",
+        job_id);
+    REQUIRE_FALSE(ps[0]["m"].isNull());
+    REQUIRE(std::stod(ps[0]["m"].as<std::string>()) == 13.0);
+    REQUIRE(std::stod(ps[0]["lo"].as<std::string>()) == 0.7 * 0.8);
 }
 
 TEST_CASE("fit_mode=mcmc falls back to the amortized fit with a note when the CLI fails",

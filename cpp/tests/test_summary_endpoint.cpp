@@ -401,3 +401,43 @@ TEST_CASE("summary serves the stored PIT summary, or null when there is none",
     REQUIRE(GetSummary(cleanup.Track(rows[0]["id"].as<std::string>()))->getStatusCode() ==
             drogon::k404NotFound);
 }
+
+// ---- MCMC posterior summary ----
+
+TEST_CASE("summary serves the stored posterior summary as params, or null", "[api][summary][params]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+
+    const std::string stored =
+        R"({"r":{"mean":0.7,"sd":0.07,"lo":0.56,"hi":0.84},"alpha":{"mean":11,"sd":1.1,"lo":8.8,"hi":13.2},)"
+        R"("s":{"mean":0.6,"sd":0.06,"lo":0.48,"hi":0.72},"beta":{"mean":13,"sd":1.3,"lo":10.4,"hi":15.6}})";
+    std::string with_params = MakeDoneJob(db, cleanup);
+    db->execSqlSync("UPDATE jobs SET param_summary = $2::jsonb WHERE id = $1::uuid", with_params, stored);
+    AddRow(db, with_params, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
+    auto b1 = nlohmann::json::parse(GetSummary(with_params)->getBody());
+    REQUIRE(b1["params"] == nlohmann::json::parse(stored));
+    REQUIRE(b1["n_customers"] == 1);  // additive: the other fields are still there
+
+    // Amortized fit (nothing stored): null, not an empty object.
+    std::string without = MakeDoneJob(db, cleanup);
+    AddRow(db, without, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
+    auto b2 = nlohmann::json::parse(GetSummary(without)->getBody());
+    REQUIRE(b2.contains("params"));
+    REQUIRE(b2["params"].is_null());
+
+    // A stored value of the wrong shape is reported as null rather than failing the page.
+    for (const char* bad : {R"({"r":{"mean":1}})", R"([1,2])", R"("text")",
+                            R"({"r":{"mean":-1,"sd":0,"lo":1,"hi":2},"alpha":{"mean":1,"sd":0,"lo":1,"hi":2},)"
+                            R"("s":{"mean":1,"sd":0,"lo":1,"hi":2},"beta":{"mean":1,"sd":0,"lo":1,"hi":2}})"}) {
+        INFO(bad);
+        std::string job_id = MakeDoneJob(db, cleanup);
+        db->execSqlSync("UPDATE jobs SET param_summary = $2::jsonb WHERE id = $1::uuid", job_id,
+                        std::string(bad));
+        AddRow(db, job_id, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
+        auto response = GetSummary(job_id);
+        REQUIRE(response->getStatusCode() == drogon::k200OK);
+        REQUIRE(nlohmann::json::parse(response->getBody())["params"].is_null());
+    }
+}

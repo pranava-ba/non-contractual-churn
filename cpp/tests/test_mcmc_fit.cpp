@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <string_view>
 #include "pareto_nbd/ingest.hpp"
@@ -39,6 +40,8 @@ TEST_CASE("RunMcmcFit returns posterior-mean params from the CLI", "[mcmc_fit]")
     REQUIRE(r.ok);
     REQUIRE(r.params.r == 0.7);
     REQUIRE(r.params.beta == 13.0);
+    REQUIRE(r.posterior["r"]["mean"] == 0.7);
+    REQUIRE(r.posterior["beta"]["hi"].get<double>() == 13.0 * 1.2);
     REQUIRE(r.draws_key == "mcmc/job-ok_draws.npz");
     REQUIRE(storage.Exists(r.draws_key));
     // Throwaway intermediates are cleaned up; the draws file is kept on purpose.
@@ -173,4 +176,67 @@ TEST_CASE("after a timeout kill the draws file is removed with a bounded retry",
         REQUIRE_FALSE(r.ok);
         REQUIRE(removes == 3);
     }
+}
+
+namespace {
+nlohmann::json GoodPosterior() {
+    auto p = [](double m) {
+        return nlohmann::json{{"mean", m}, {"sd", m / 10}, {"lo", m * 0.8}, {"hi", m * 1.2}};
+    };
+    return {{"r", p(0.7)}, {"alpha", p(11.0)}, {"s", p(0.6)}, {"beta", p(13.0)}};
+}
+}  // namespace
+
+TEST_CASE("PosteriorSummaryOrNull passes a well-formed summary and drops extra keys",
+          "[mcmc_fit][posterior]") {
+    nlohmann::json good = GoodPosterior();
+    good["extra"] = 1;
+    good["r"]["junk"] = "x";
+    auto out = pareto_nbd::PosteriorSummaryOrNull(good);
+    REQUIRE(out.is_object());
+    REQUIRE(out.size() == 4);
+    REQUIRE(out["r"].size() == 4);
+    REQUIRE(out["alpha"]["sd"].get<double>() == 1.1);
+}
+
+TEST_CASE("PosteriorSummaryOrNull is null for anything malformed", "[mcmc_fit][posterior]") {
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(nullptr).is_null());
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(nlohmann::json::array()).is_null());
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull("text").is_null());
+
+    auto missing_param = GoodPosterior();
+    missing_param.erase("s");
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(missing_param).is_null());
+
+    auto missing_field = GoodPosterior();
+    missing_field["r"].erase("hi");
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(missing_field).is_null());
+
+    auto text_number = GoodPosterior();
+    text_number["alpha"]["mean"] = "11";
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(text_number).is_null());
+
+    auto not_object = GoodPosterior();
+    not_object["beta"] = 5;
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(not_object).is_null());
+
+    auto nonpositive_mean = GoodPosterior();
+    nonpositive_mean["r"]["mean"] = 0.0;
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(nonpositive_mean).is_null());
+
+    auto negative_sd = GoodPosterior();
+    negative_sd["r"]["sd"] = -0.1;
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(negative_sd).is_null());
+
+    auto inverted = GoodPosterior();
+    inverted["s"]["lo"] = 5.0;  // lo above hi
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(inverted).is_null());
+
+    auto zero_lo = GoodPosterior();
+    zero_lo["s"]["lo"] = 0.0;
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(zero_lo).is_null());
+
+    auto non_finite = GoodPosterior();
+    non_finite["r"]["hi"] = std::numeric_limits<double>::infinity();  // serialises as null
+    REQUIRE(pareto_nbd::PosteriorSummaryOrNull(non_finite).is_null());
 }

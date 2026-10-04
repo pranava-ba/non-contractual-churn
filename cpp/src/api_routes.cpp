@@ -22,6 +22,7 @@
 #include "pareto_nbd/fit_policy.hpp"
 #include "pareto_nbd/ingest.hpp"
 #include "pareto_nbd/interval.hpp"
+#include "pareto_nbd/mcmc_fit.hpp"
 
 namespace pareto_nbd {
 
@@ -1340,7 +1341,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             }
             auto job_rows = db->execSqlSync(
                 "SELECT j.status, " + std::string(kHasClvSql) +
-                    " AS has_clv, j.pit_summary::text AS pit_summary "
+                    " AS has_clv, j.pit_summary::text AS pit_summary, "
+                    "j.param_summary::text AS param_summary "
                     "FROM jobs j WHERE j.id = $1::uuid",
                 id);
             if (job_rows.empty() || job_rows[0]["status"].as<std::string>() != "done") {
@@ -1407,6 +1409,17 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 try {
                     body["pit"] = PitSummaryResponse(
                         nlohmann::json::parse(job_rows[0]["pit_summary"].as<std::string>()));
+                } catch (const nlohmann::json::exception&) {
+                }
+            }
+            // MCMC posterior summary of the model parameters: null for an amortized fit, for
+            // jobs finished before jobs.param_summary existed, and for a stored value of the
+            // wrong shape.
+            body["params"] = nullptr;
+            if (!job_rows[0]["param_summary"].isNull()) {
+                try {
+                    body["params"] = PosteriorSummaryOrNull(
+                        nlohmann::json::parse(job_rows[0]["param_summary"].as<std::string>()));
                 } catch (const nlohmann::json::exception&) {
                 }
             }

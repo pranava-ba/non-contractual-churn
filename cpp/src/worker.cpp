@@ -597,6 +597,7 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
     std::string fit_method = "amortized";
     std::string fit_note = decision.note;
     std::string draws_key;
+    std::string posterior_json;  // "" -> NULL: only an MCMC fit has one
     ParetoNbdParams params{};
     bool have_params = false;
 
@@ -624,6 +625,7 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
             have_params = true;
             fit_method = "mcmc";
             draws_key = mcmc.draws_key;
+            if (!mcmc.posterior.is_null()) posterior_json = mcmc.posterior.dump();
         } else {
             fit_note = mcmc.note;
         }
@@ -669,13 +671,13 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
             "UPDATE jobs SET status = 'done', completed_at = t.ts, fit_method = $2, "
             "fit_note = NULLIF($3, ''), mcmc_draws_path = NULLIF($4, ''), "
             "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, ''), has_clv = $7, "
-            "pit_summary = NULLIF($8, '')::jsonb, "
+            "pit_summary = NULLIF($8, '')::jsonb, param_summary = NULLIF($9, '')::jsonb, "
             // When the files are due (retention), in the same statement as the done flip.
             "files_expire_at = " + FilesExpireAtSql("t.ts") + " "
             "FROM (SELECT clock_timestamp() AS ts) t "
             "WHERE id = $1::uuid AND status = 'running'",
             job_id, fit_method, fit_note, draws_key, ToString(intervals.method), intervals.note,
-            forecast.has_clv, pit_json);
+            forecast.has_clv, pit_json, posterior_json);
         if (updated.affectedRows() == 0) {
             throw JobNoLongerRunning("job is no longer running (reaped after its lease expired); "
                                      "results discarded");
