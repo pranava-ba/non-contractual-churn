@@ -57,6 +57,14 @@ async function main() {
   if (mc.source_job_id !== job_id) fail(`refit source_job_id is ${mc.source_job_id}`);
   if (mc.fit_method !== 'mcmc') fail(`refit used '${mc.fit_method}' (${mc.fit_note ?? 'no note'}), expected mcmc`);
   ok(`refit done with MCMC in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  const mcSummary = await (await get(`/api/jobs/${refit_id}/summary`)).json();
+  for (const k of ['r', 'alpha', 's', 'beta']) {
+    const q = mcSummary.params?.[k];
+    if (!q || !(q.mean > 0) || !(q.lo <= q.hi)) fail(`MCMC summary has no valid posterior for ${k}`);
+  }
+  const fastSummary = await (await get(`/api/jobs/${job_id}/summary`)).json();
+  if (fastSummary.params !== null) fail('amortized summary should have params: null');
+  ok('MCMC summary serves the posterior of r, alpha, s, beta; the amortized one serves null');
 
   // fit_mode=auto picks MCMC for a cohort inside the small-cohort window, else the fast path.
   const tAuto = Date.now();

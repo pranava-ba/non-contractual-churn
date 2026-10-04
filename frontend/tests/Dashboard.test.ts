@@ -119,6 +119,27 @@ describe('Dashboard', () => {
     }
   );
 
+  it('renders the model parameters card for an MCMC fit', async () => {
+    const stat = (m: number) => ({ mean: m, sd: m / 10, lo: m * 0.8, hi: m * 1.2 });
+    getSummary.mockResolvedValue({
+      ...summary,
+      params: { r: stat(0.7), alpha: stat(11), s: stat(2), beta: stat(13) }
+    });
+    render(Dashboard, { props: { jobId: 'j' } });
+    expect(await screen.findByTestId('params-card')).toBeInTheDocument();
+    expect(screen.getByTestId('param-beta')).toBeInTheDocument();
+  });
+
+  it.each([['null', { params: null }], ['absent (legacy API)', {}]])(
+    'shows no model parameters card when params is %s',
+    async (_n, extra) => {
+      getSummary.mockResolvedValue({ ...summary, ...extra });
+      render(Dashboard, { props: { jobId: 'j' } });
+      await screen.findByLabelText('Distribution of P(alive)');
+      expect(screen.queryByTestId('params-card')).not.toBeInTheDocument();
+    }
+  );
+
   it('shows an error when the summary cannot be loaded', async () => {
     getSummary.mockRejectedValue(new ApiError(500, 'Request failed (HTTP 500)'));
     render(Dashboard, { props: { jobId: 'j' } });

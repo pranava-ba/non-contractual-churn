@@ -7,6 +7,7 @@
   import Chart from './Chart.svelte';
   import CustomerTable from './CustomerTable.svelte';
   import ExportBar from './ExportBar.svelte';
+  import ParamsCard from './ParamsCard.svelte';
   import PitCard from './PitCard.svelte';
   import SummaryTiles from './SummaryTiles.svelte';
 
@@ -77,6 +78,8 @@
     {/if}
     <!-- A legacy API reply without the field renders the same as null. -->
     <PitCard pit={summary.pit ?? null} {intervalMethod} />
+    <!-- Only an MCMC fit has a posterior; amortized fits and older replies show no card. -->
+    {#if summary.params}<ParamsCard params={summary.params} />{/if}
   </div>
   <CustomerTable
     {jobId}

@@ -84,6 +84,22 @@ export interface PitSummary {
   calibrated: boolean;
 }
 
+/** Posterior summary of one Pareto/NBD parameter: mean, sd, and a 90% credible interval. */
+export interface ParamStat {
+  mean: number;
+  sd: number;
+  lo: number;
+  hi: number;
+}
+
+/** Posterior summary of the model parameters from a high-precision (MCMC) fit. */
+export interface ParamSummary {
+  r: ParamStat;
+  alpha: ParamStat;
+  s: ParamStat;
+  beta: ParamStat;
+}
+
 export interface JobSummary {
   job_id: string;
   n_customers: number;
@@ -98,4 +114,6 @@ export interface JobSummary {
   histograms: { p_alive: Histogram; expected_purchases: Histogram; clv_point: Histogram | null };
   /** null when no backtest ran (too little history, too few customers, or CLV range off); absent on an older API. */
   pit?: PitSummary | null;
+  /** null for an amortized fit (no posterior); absent on an older API. */
+  params?: ParamSummary | null;
 }
