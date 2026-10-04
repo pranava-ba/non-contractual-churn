@@ -72,9 +72,10 @@ TEST_CASE("GET /jobs/{id}/results paginates forecast_results for a done job", "[
             pareto_nbd::kDefaultBusinessId, "cust-" + job_id + "-" + std::to_string(i), job_id);
         db->execSqlSync(
             "INSERT INTO forecast_results "
-            "(job_id, customer_id, expected_purchases, p_alive, clv_point, clv_lower, "
-            "clv_upper, model_params, data_quality) "
-            "VALUES ($1::uuid, $2::uuid, 1.0, 0.5, 10.0, 8.0, 12.0, '{}'::jsonb, $3)",
+            "(job_id, customer_id, external_customer_id, expected_purchases, p_alive, "
+            "clv_point, clv_lower, clv_upper, model_params, data_quality) "
+            "SELECT $1::uuid, c.id, c.external_customer_id, 1.0, 0.5, 10.0, 8.0, 12.0, "
+            "'{}'::jsonb, $3 FROM customers c WHERE c.id = $2::uuid",
             job_id, cust_rows[0]["id"].as<std::string>(), std::string(kQualities[i]));
     }
 
@@ -162,9 +163,11 @@ TEST_CASE("GET /jobs/{id}/results sorts, filters by quality, and searches by cus
             "VALUES ($1::uuid, $2, $3::uuid) RETURNING id",
             pareto_nbd::kDefaultBusinessId, "Cust-" + job_id + "-" + r.suffix, job_id);
         db->execSqlSync(
-            "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, "
-            "clv_point, clv_lower, clv_upper, model_params, data_quality) "
-            "VALUES ($1::uuid, $2::uuid, 1.0, $3, $4, $4, $4, '{}'::jsonb, $5)",
+            "INSERT INTO forecast_results (job_id, customer_id, external_customer_id, "
+            "expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params, "
+            "data_quality) "
+            "SELECT $1::uuid, c.id, c.external_customer_id, 1.0, $3, $4, $4, $4, '{}'::jsonb, "
+            "$5 FROM customers c WHERE c.id = $2::uuid",
             job_id, cust[0]["id"].as<std::string>(), r.p, r.clv, std::string(r.q));
     }
     auto id_of = [&](const char* s) { return "Cust-" + job_id + "-" + s; };
@@ -244,9 +247,11 @@ std::string InsertDoneJobWithRows(const drogon::orm::DbClientPtr& db,
         "FROM generate_series(1, $3::int) AS g",
         pareto_nbd::kDefaultBusinessId, job_id, n);
     db->execSqlSync(
-        "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, "
-        "clv_point, clv_lower, clv_upper, model_params, data_quality) "
-        "SELECT $1::uuid, c.id, 1.0, 0.5, 2.0, 2.0, 2.0, '{}'::jsonb, 'ok' "
+        "INSERT INTO forecast_results (job_id, customer_id, external_customer_id, "
+        "expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params, "
+        "data_quality) "
+        "SELECT $1::uuid, c.id, c.external_customer_id, 1.0, 0.5, 2.0, 2.0, 2.0, '{}'::jsonb, "
+        "'ok' "
         "FROM customers c WHERE c.first_seen_job_id = $1::uuid",
         job_id);
     return job_id;

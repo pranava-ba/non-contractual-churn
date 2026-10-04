@@ -140,6 +140,23 @@ ALTER TABLE forecast_results ADD COLUMN IF NOT EXISTS data_quality TEXT NOT NULL
 -- LOCK ORDER above).
 CREATE INDEX IF NOT EXISTS forecast_results_customer_id_idx ON forecast_results (customer_id);
 
+-- Export key (schema version 3). GET /jobs/{id}/export.csv lists a job's results ordered by the
+-- customer's external id, one keyset page at a time. With that id only in customers, every page
+-- had to join and sort the job's whole result set (in practice a scan of both tables). So each
+-- result row also carries a copy of its customer's external_customer_id, written by the worker
+-- in the same statement that creates the customer, and the index below makes every page one
+-- index range scan of page-size rows. The copy never changes (customers.external_customer_id
+-- is never updated to a different value). Rows written before this column existed are filled
+-- from customers here, before the NOT NULL constraint goes on. Also after every jobs statement
+-- (see LOCK ORDER above).
+ALTER TABLE forecast_results ADD COLUMN IF NOT EXISTS external_customer_id TEXT;
+UPDATE forecast_results fr SET external_customer_id = c.external_customer_id
+FROM customers c
+WHERE c.id = fr.customer_id AND fr.external_customer_id IS NULL;
+ALTER TABLE forecast_results ALTER COLUMN external_customer_id SET NOT NULL;
+CREATE INDEX IF NOT EXISTS forecast_results_export_idx
+    ON forecast_results (job_id, external_customer_id, customer_id);
+
 -- schema_version holds one row: the version of this file last applied (kSchemaVersion in
 -- db.hpp, bumped whenever this file changes). ApplySchema reads it with a plain SELECT and runs
 -- none of the DDL above when the database is already current, so a routine api_server start

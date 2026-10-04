@@ -23,13 +23,18 @@
 #include <drogon/drogon.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "pareto_nbd/api_routes.hpp"
 #include "pareto_nbd/db.hpp"
@@ -85,9 +90,10 @@ void InsertResult(const drogon::orm::DbClientPtr& db, const std::string& job_id,
         pareto_nbd::kDefaultBusinessId, external_id, job_id);
     db->execSqlSync(
         "INSERT INTO forecast_results "
-        "(job_id, customer_id, expected_purchases, p_alive, clv_point, clv_lower, clv_upper, "
-        "model_params, data_quality) "
-        "VALUES ($1::uuid, $2::uuid, 1.5, 0.75, $3, $3, $3, '{}'::jsonb, $4)",
+        "(job_id, customer_id, external_customer_id, expected_purchases, p_alive, clv_point, "
+        "clv_lower, clv_upper, model_params, data_quality) "
+        "SELECT $1::uuid, c.id, c.external_customer_id, 1.5, 0.75, $3, $3, $3, '{}'::jsonb, $4 "
+        "FROM customers c WHERE c.id = $2::uuid",
         job_id, cust_rows[0]["id"].as<std::string>(), clv, data_quality);
 }
 
@@ -343,9 +349,10 @@ void InsertRows(const drogon::orm::DbClientPtr& db, const std::string& job_id,
         "FROM generate_series(1, $4::int) AS g",
         pareto_nbd::kDefaultBusinessId, prefix, job_id, n);
     db->execSqlSync(
-        "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, "
-        "clv_point, clv_lower, clv_upper, model_params, data_quality) "
-        "SELECT $1::uuid, c.id, 1.5, 0.75, 3.0, 2.0, 4.0, '{}'::jsonb, 'ok' "
+        "INSERT INTO forecast_results (job_id, customer_id, external_customer_id, "
+        "expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params, "
+        "data_quality) "
+        "SELECT $1::uuid, c.id, c.external_customer_id, 1.5, 0.75, 3.0, 2.0, 4.0, '{}'::jsonb, 'ok' "
         "FROM customers c WHERE c.first_seen_job_id = $1::uuid",
         job_id);
 }
@@ -374,9 +381,10 @@ TEST_CASE("GET /jobs/{id}/export.csv streams more than one 10,000-row page in a 
         "FROM generate_series(1, $3::int) AS g",
         pareto_nbd::kDefaultBusinessId, job_id, kRows);
     db->execSqlSync(
-        "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, "
-        "clv_point, clv_lower, clv_upper, model_params, data_quality) "
-        "SELECT $1::uuid, c.id, 1.5, 0.75, 3.0, 2.0, 4.0, '{}'::jsonb, 'ok' "
+        "INSERT INTO forecast_results (job_id, customer_id, external_customer_id, "
+        "expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params, "
+        "data_quality) "
+        "SELECT $1::uuid, c.id, c.external_customer_id, 1.5, 0.75, 3.0, 2.0, 4.0, '{}'::jsonb, 'ok' "
         "FROM customers c WHERE c.first_seen_job_id = $1::uuid",
         job_id);
 
@@ -577,4 +585,277 @@ TEST_CASE("GET /jobs/{id}/export.csv over HTTP/1.0 is unframed and ends with an 
                                 "#ERROR: export interrupted, please download again\n");
         REQUIRE(log.Messages().size() == 1);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ops hardening 2, Task 2: the export is slow-tolerant but STABLE for any job size. Every page is
+// an index range scan (its cost follows the page size, not the job or table size), the export
+// never monopolises a server IO thread, and anything that changes the job's result set while it
+// streams makes the download fail visibly instead of ending as a complete-looking short file.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// One request over a fresh TCP connection ("Connection: close"), read to the end; returns the
+// wall time in milliseconds, or -1 when the response did not start with "HTTP/1.1 200".
+double TimedProbe(const std::string& path) {
+#ifdef _WIN32
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+    const auto start = std::chrono::steady_clock::now();
+    RawSocket s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#ifdef _WIN32
+    const DWORD timeout_ms = 30000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms),
+               sizeof(timeout_ms));
+#else
+    timeval tv{30, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(18080);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    std::string data;
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+        const std::string request =
+            "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        send(s, request.data(), static_cast<int>(request.size()), 0);
+        char buf[4096];
+        while (true) {
+            const int n = recv(s, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            data.append(buf, static_cast<size_t>(n));
+        }
+    }
+    CLOSE_RAW_SOCKET(s);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+            .count();
+    return data.rfind("HTTP/1.1 200", 0) == 0 ? ms : -1.0;
+}
+
+// Rows a plan touches: for every scan node, the rows it returned plus the rows it read and
+// discarded, times its loops (parallel workers included). Deterministic, unlike timings.
+double RowsTouched(const nlohmann::json& node) {
+    double total = 0;
+    const std::string type = node.value("Node Type", "");
+    if (type.find("Scan") != std::string::npos) {
+        const double per_loop = node.value("Actual Rows", 0.0) +
+                                node.value("Rows Removed by Filter", 0.0) +
+                                node.value("Rows Removed by Index Recheck", 0.0);
+        total += per_loop * node.value("Actual Loops", 1.0);
+    }
+    if (node.contains("Plans")) {
+        for (const auto& child : node["Plans"]) total += RowsTouched(child);
+    }
+    return total;
+}
+
+struct PagePlan {
+    double rows_touched = 0;
+    double execution_ms = 0;
+    std::string text;  // the plain-text plan, for the failure message and the report
+};
+
+// EXPLAIN (ANALYZE, BUFFERS) of the export's own page SQL for the page after `after_external_id`
+// (the first page when empty).
+PagePlan ExplainExportPage(const drogon::orm::DbClientPtr& db, const std::string& job_id,
+                           const std::string& after_external_id) {
+    PagePlan plan;
+    const bool after = !after_external_id.empty();
+    const std::string sql = pareto_nbd::ExportPageSql(after, pareto_nbd::kExportPageRows);
+    std::string cid;
+    if (after) {
+        cid = db->execSqlSync(
+                    "SELECT id::text AS id FROM customers WHERE business_id = $1::uuid AND "
+                    "external_customer_id = $2",
+                    pareto_nbd::kDefaultBusinessId, after_external_id)[0]["id"]
+                  .as<std::string>();
+    }
+    // In a transaction with the export's own planner setting, exactly as the export runs a page.
+    auto run = [&](const std::string& options) {
+        auto trans = db->newTransaction();
+        trans->execSqlSync(pareto_nbd::kExportPagePlannerSetting);
+        const std::string explain = "EXPLAIN (" + options + ") " + sql;
+        return after ? trans->execSqlSync(explain, job_id, after_external_id, cid)
+                     : trans->execSqlSync(explain, job_id);
+    };
+    const auto json_rows = run("ANALYZE, BUFFERS, FORMAT JSON");
+    const auto parsed = nlohmann::json::parse(json_rows[0][0].as<std::string>());
+    plan.rows_touched = RowsTouched(parsed[0]["Plan"]);
+    plan.execution_ms = parsed[0].value("Execution Time", 0.0);
+    for (const auto& row : run("ANALYZE, BUFFERS")) plan.text += row[0].as<std::string>() + "\n";
+    return plan;
+}
+
+}  // namespace
+
+TEST_CASE("GET /jobs/{id}/export.csv of a 100,000-row job: index range scans, byte-correct, and "
+          "the server keeps answering",
+          "[api][export][stable]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+
+    constexpr int kRows = 100000;
+    std::string job_id = InsertJob(db, cleanup, "done");
+    const std::string prefix = "stable-" + job_id;
+    // Deliberately not ANALYZEd: an export usually starts right after the worker wrote the job,
+    // before autovacuum has updated the statistics, and the page plan must not depend on them.
+    InsertRows(db, job_id, prefix, kRows);
+
+    // (d) Every page touches O(page) rows -- the first, a middle and the last page alike --
+    // however large the job or the shared table is.
+    {
+        auto key = [&](int i) {
+            const std::string n = std::to_string(i);
+            return prefix + "-" + std::string(6 - n.size(), '0') + n;
+        };
+        const PagePlan first = ExplainExportPage(db, job_id, "");
+        const PagePlan middle = ExplainExportPage(db, job_id, key(50000));
+        const PagePlan last = ExplainExportPage(db, job_id, key(90000));
+        INFO("first page plan:\n" << first.text << "\nmiddle page plan:\n" << middle.text
+                                  << "\nlast page plan:\n" << last.text);
+        const double bound = 1.5 * pareto_nbd::kExportPageRows;
+        CHECK(first.rows_touched <= bound);
+        CHECK(middle.rows_touched <= bound);
+        CHECK(last.rows_touched <= bound);
+        CHECK(last.rows_touched <= 3 * first.rows_touched);
+    }
+
+    // (a) The whole export arrives byte-correct while the server keeps answering other requests.
+    // Fresh connections are spread round-robin over the IO threads, so probing in a loop also
+    // lands on the export's own thread.
+    std::string expected = kHeader;
+    expected.reserve(kHeader.size() + static_cast<size_t>(kRows) * 64);
+    for (int i = 1; i <= kRows; ++i) expected += RowFor(prefix, i);
+
+    std::atomic<bool> export_done{false};
+    RawExchange raw;
+    double export_ms = 0;
+    std::thread exporter([&] {
+        const auto start = std::chrono::steady_clock::now();
+        raw = RawGet("/jobs/" + job_id + "/export.csv");
+        export_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
+        export_done = true;
+    });
+    double worst_probe_ms = 0;
+    int probes = 0;
+    bool probe_failed = false;
+    while (!export_done) {
+        const double ms = TimedProbe(probes % 2 == 0 ? "/healthz" : "/jobs/" + job_id);
+        if (ms < 0) probe_failed = true;
+        worst_probe_ms = (std::max)(worst_probe_ms, ms);
+        ++probes;
+    }
+    exporter.join();
+    INFO("export took " << export_ms << " ms; " << probes << " probes, worst " << worst_probe_ms
+                        << " ms");
+    REQUIRE_FALSE(raw.timed_out);
+    REQUIRE(raw.head.rfind("http/1.1 200", 0) == 0);
+    const Dechunked wire = Dechunk(raw.body);
+    REQUIRE(wire.complete);
+    REQUIRE(wire.payload.size() == expected.size());
+    REQUIRE(wire.payload == expected);
+    REQUIRE_FALSE(probe_failed);
+    REQUIRE(probes >= 4);
+    // The spec's bound is 2 s per probe. A probe that lands behind a monopolised IO thread waits
+    // for the rest of the export, a probe on a free thread takes a few ms, hence the tighter check.
+    REQUIRE(worst_probe_ms < 2000);
+    REQUIRE(worst_probe_ms < 500);
+}
+
+TEST_CASE("GET /jobs/{id}/export.csv fails visibly when the job's results are purged mid-export",
+          "[api][export][stable]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+
+    std::string job_id = InsertJob(db, cleanup, "done");
+    const std::string prefix = "purge-" + job_id;
+    InsertRows(db, job_id, prefix, 6);
+
+    // Pages of 2 rows. Once page 2 is on its way, the job's results are deleted (a purge).
+    FailureLog log;
+    pareto_nbd::ExportTestHooks h;
+    h.page_rows = 2;
+    h.failure_log = log.Sink();
+    h.after_page = [db, job_id](int page) {
+        if (page == 2) {
+            db->execSqlSync("DELETE FROM forecast_results WHERE job_id = $1::uuid", job_id);
+        }
+    };
+    ScopedExportHooks hooks(h);
+
+    const RawExchange raw = RawGet("/jobs/" + job_id + "/export.csv");
+    INFO("raw response head:\n" << raw.head << "\nraw body:\n" << raw.body);
+    REQUIRE(raw.head.rfind("http/1.1 200", 0) == 0);
+    REQUIRE(raw.closed_by_server);
+    REQUIRE_FALSE(raw.timed_out);
+    const Dechunked wire = Dechunk(raw.body);
+    REQUIRE_FALSE(wire.complete);  // never a complete-looking short file
+    REQUIRE(wire.payload == kHeader + RowFor(prefix, 1) + RowFor(prefix, 2) + RowFor(prefix, 3) +
+                                RowFor(prefix, 4));
+    const auto messages = log.Messages();
+    REQUIRE(messages.size() == 1);
+    REQUIRE(messages[0].rfind("export of job " + job_id + " interrupted", 0) == 0);
+}
+
+TEST_CASE("GET /jobs/{id}/export.csv is unaffected by other jobs' churn during the export",
+          "[api][export][stable]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+
+    std::string job_id = InsertJob(db, cleanup, "done");
+    std::string other_id = InsertJob(db, cleanup, "done");
+    const std::string prefix = "churn-" + job_id;
+    InsertRows(db, job_id, prefix, 9);
+    std::string expected = kHeader;
+    for (int i = 1; i <= 9; ++i) expected += RowFor(prefix, i);
+
+    // After page 1 another job writes results: for new customers whose ids sort between this
+    // job's ids, and for this job's own (shared) customers. After page 2 it deletes some again.
+    pareto_nbd::ExportTestHooks h;
+    h.page_rows = 3;
+    h.after_page = [db, job_id, other_id, prefix](int page) {
+        if (page == 1) {
+            db->execSqlSync(
+                "INSERT INTO customers (business_id, external_customer_id, first_seen_job_id) "
+                "SELECT $1::uuid, $2::text || '-' || lpad(g::text, 6, '0') || 'x', $3::uuid "
+                "FROM generate_series(1, 9) AS g",
+                pareto_nbd::kDefaultBusinessId, prefix, other_id);
+            db->execSqlSync(
+                "INSERT INTO forecast_results (job_id, customer_id, external_customer_id, "
+                "expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params, "
+                "data_quality) "
+                "SELECT $1::uuid, c.id, c.external_customer_id, 9.0, 0.5, 9.0, 9.0, 9.0, '{}'::jsonb, 'ok' "
+                "FROM customers c WHERE c.business_id = $2::uuid AND "
+                "c.external_customer_id LIKE $3::text || '-%'",
+                other_id, pareto_nbd::kDefaultBusinessId, prefix);
+        } else if (page == 2) {
+            db->execSqlSync(
+                "DELETE FROM forecast_results WHERE job_id = $1::uuid AND customer_id IN "
+                "(SELECT id FROM customers WHERE first_seen_job_id = $2::uuid)",
+                other_id, job_id);
+        }
+    };
+    ScopedExportHooks hooks(h);
+
+    const RawExchange raw = RawGet("/jobs/" + job_id + "/export.csv");
+    INFO("raw body:\n" << raw.body);
+    REQUIRE_FALSE(raw.timed_out);
+    const Dechunked wire = Dechunk(raw.body);
+    REQUIRE(wire.complete);
+    REQUIRE(wire.payload == expected);
 }

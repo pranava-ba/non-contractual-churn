@@ -53,13 +53,29 @@ bool ConnectionHeaderRequestsClose(std::string_view header);
 // Test seam for GET /jobs/{id}/export.csv (never set in production). page_rows > 0 replaces
 // the 10,000-row keyset page size; fail_on_page > 0 makes the fetch of that 1-based page throw,
 // as a database failure would; failure_log, when set, receives the "export interrupted" message
-// instead of the server log (LOG_ERROR). Applies to exports started after the call.
+// instead of the server log (LOG_ERROR); after_page, when set, is called with the 1-based page
+// number once that page has been handed to the connection and before the next page is fetched
+// (on a server thread: tests use it to change the database mid-export). Applies to exports
+// started after the call.
 struct ExportTestHooks {
     int page_rows = 0;
     int fail_on_page = 0;
     std::function<void(const std::string&)> failure_log;
+    std::function<void(int)> after_page;
 };
 void SetExportTestHooks(const ExportTestHooks& hooks);
+
+// Rows per page of GET /jobs/{id}/export.csv.
+inline constexpr int kExportPageRows = 10000;
+
+// The SQL of one export page, exactly as the export runs it (tests EXPLAIN it). $1 is the job
+// id; when after_key is true $2/$3 are the (external customer id, customer uuid) key of the
+// last row already sent and the page starts strictly after it.
+std::string ExportPageSql(bool after_key, int page_rows);
+// Run (in the same transaction) before every export page: with sorting priced out, the only plan
+// left for ExportPageSql is the ordered range scan of the export index, whatever the table
+// statistics say (a freshly written job is usually not analyzed yet).
+inline constexpr const char* kExportPagePlannerSetting = "SET LOCAL enable_sort = off";
 
 // Counts in-flight holders of a scarce resource (here: upload validations) against a fixed
 // limit. Lock-free; safe to share between IO threads. Use it through ConcurrencyGuard.

@@ -110,8 +110,8 @@ uint64_t SchemaFileHash() {
 TEST_CASE("db/schema.sql is pinned to kSchemaVersion", "[db][schema]") {
     // When this fails you changed db/schema.sql: bump kSchemaVersion in db.hpp (so existing
     // databases get the change applied) and then update both numbers below.
-    constexpr int kPinnedVersion = 2;
-    constexpr uint64_t kPinnedHash = 9325789698366223471ULL;
+    constexpr int kPinnedVersion = 3;
+    constexpr uint64_t kPinnedHash = 16061704474742437960ULL;
     INFO("schema.sql FNV-1a (CR-stripped): " << SchemaFileHash() << "ULL");
     REQUIRE(pareto_nbd::kSchemaVersion == kPinnedVersion);
     REQUIRE(SchemaFileHash() == kPinnedHash);

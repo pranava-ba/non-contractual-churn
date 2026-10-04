@@ -97,11 +97,20 @@ libc++ >= 17 (MSVC 2022 works).
   always closes its connection, although an HTTP/1.1 response says `connection: keep-alive`
   (Node's fetch would otherwise accept a cut-short body); a pooling client may occasionally try
   to reuse that socket before noticing the close, and that one follow-up request then fails.
-- **Cost.** Rows are read in keyset pages of 10,000, and each page is a fresh query that re-scans
-  the job's results (the sort key lives in `customers`, so no index serves the page order); the
-  total work therefore grows with (rows x pages). That is fine up to hundreds of thousands of
-  customers per job; beyond that, a server-side cursor (one scan for the whole export) is the
-  follow-up. This is a known characteristic, not a bug.
+- **Cost.** Rows are read in keyset pages of 10,000. Each result row carries a copy of its
+  customer's external id (schema version 3) and the index `forecast_results (job_id,
+  external_customer_id, customer_id)` serves the page order, so every page is one index range scan
+  of 10,000 entries whatever the job or table size. Measured on a 100,000-row job in a table of
+  425,000 results: 5-9 ms and about 270-500 buffers per page (first, middle and last page alike),
+  where each page used to scan both whole tables (46-100 ms, about 20,000 buffers). The whole
+  export took 0.39-0.44 s instead of 1.7 s, with byte-identical output.
+- **Never starves the server.** HTTP/1.1 exports fetch each page asynchronously (pooled connection
+  per page) and pause when the client has not drained 1 MiB yet, so a slow client costs bounded
+  memory (+4 MB peak for a 300 KB/s download) and no IO thread ever waits on the database: during a
+  100,000-row export other requests took at most 33 ms (they used to stall up to 1.1 s on the
+  export's IO thread). HTTP/1.0 exports keep the old pull model.
+- **Never a complete-looking wrong file.** The job's result rows are counted when the export starts;
+  if a different number was sent (results purged or added mid-export), the download fails as above.
 
 ## Tests
 

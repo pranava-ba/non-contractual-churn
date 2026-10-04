@@ -183,9 +183,11 @@ TEST_CASE("GET /jobs/{id} exposes has_clv: stored value, legacy fallback, null u
             "VALUES ($1::uuid, $2, $3::uuid) RETURNING id",
             pareto_nbd::kDefaultBusinessId, "legacy-" + job_id, job_id);
         db->execSqlSync(
-            "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, "
-            "clv_point, clv_lower, clv_upper, model_params, data_quality) "
-            "VALUES ($1::uuid, $2::uuid, 1, 0.5, 1, 1, 1, '{}'::jsonb, $3)",
+            "INSERT INTO forecast_results (job_id, customer_id, external_customer_id, "
+            "expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params, "
+            "data_quality) "
+            "SELECT $1::uuid, c.id, c.external_customer_id, 1, 0.5, 1, 1, 1, '{}'::jsonb, $3 "
+            "FROM customers c WHERE c.id = $2::uuid",
             job_id, cust[0]["id"].as<std::string>(), quality);
     };
     const std::string legacy_ok = insert("done", "");

@@ -9,6 +9,45 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-04 — C++ SaaS app: stable export for any job size
+- **Problem (measured first).** On a 100,000-customer job in the dev database (425,000 result rows in
+  all), `EXPLAIN (ANALYZE, BUFFERS)` of the export's page query showed two parallel sequential scans
+  (`forecast_results` and `customers`), a hash join and an on-disk sort for every page: 102.7 ms / 66.3 ms /
+  46.3 ms for the first, middle and last page, about 20,000 buffers each. Page cost followed the size of
+  the whole table, not the page. Worse, Drogon's pull stream runs the page fetch on the connection's IO
+  thread and trantor keeps calling it until the socket is full, so with a fast client the export
+  monopolised its IO thread for the whole download: a request landing on that thread waited 1.1 s
+  behind a 1.3-1.7 s export. And a purge of the job's rows mid-export ended the download as a
+  complete-looking short file.
+- **Index-backed keyset (schema version 3).** `forecast_results.external_customer_id` is a copy of the
+  customer's external id, written by the worker in the statement that upserts the customer (legacy rows
+  are backfilled by `db/schema.sql`, then the column is `NOT NULL`). The new index
+  `forecast_results_export_idx (job_id, external_customer_id, customer_id)` serves the page order, and the
+  page query reads only `forecast_results`. Each page runs in its own short transaction with
+  `SET LOCAL enable_sort = off`, so the ordered index range scan is the only plan left whatever the
+  statistics say (without it the planner chose a bitmap scan plus sort of all remaining rows for a job
+  that was not analyzed yet). After: 9.5 / 5.0 / 8.3 ms, 270-505 buffers per page. CSV row order and
+  bytes are identical (same SHA-256 before and after).
+- **No IO-thread starvation.** HTTP/1.1 exports now use Drogon's async stream (`AsyncCsvExport`): pages
+  are fetched with asynchronous queries on a pooled connection per page, formatted on the database
+  client's thread, and handed to the IO thread, which only copies them into the send buffer.
+  Back-pressure: the next page is sent only once the client has drained the connection below 1 MiB
+  (polled every 10 ms), and fetched only after the previous one was sent. Whole 100,000-row export:
+  0.39-0.44 s (was 1.7 s); concurrent probes worst 33 ms (was 1.1 s); a 300 KB/s client peaked at +4 MB
+  working set. HTTP/1.0 clients keep the synchronous pull stream (`Http10CsvExport`).
+- **Completeness check.** The job's rows are counted when the export starts (index-only scan, async) and
+  the export ends as complete only when exactly that many rows were sent. Otherwise (results purged or
+  added mid-export) it fails visibly: no terminating chunk and a closed connection (HTTP/1.1), or the
+  `#ERROR` line (HTTP/1.0). Failure contract, `connection: keep-alive` header and close-after-export
+  behaviour are unchanged.
+- **Tests.** 100,000-row job (`generate_series`, not analyzed): every page's plan touches at most 1.5 x
+  page size rows and the last page at most 3 x the first; the export is byte-correct while `/healthz` and
+  `/jobs/{id}` probes on fresh connections stay under 500 ms. A purge after page 2 fails the download
+  visibly. Other jobs' churn (interleaving customers, results for shared customers, deletes) changes
+  nothing. About 15 s added to the suite.
+- **Deploy note.** Upgrade the worker together with `api_server`: an old worker binary would insert
+  results without the new `NOT NULL` column and its jobs would fail (visibly, never silently).
+
 ### 2026-10-04 — C++ SaaS app: locale-independent lock-timeout detection
 - **Problem.** `ApplySchemaWithRetry` decided whether to retry by finding "lock timeout" in the error text.
   A server with a non-English `lc_messages` writes, for example, "storniere Anfrage wegen Zeitüberschreitung
@@ -180,9 +219,8 @@ All notable changes to this project are documented here. The format is based on
   file as complete. HTTP/1.0 clients (no chunked framing) still get the `#ERROR` line. Every export
   connection is closed after the download (no reuse). This also fixes a latent bug: a client that sent
   `Connection: close` used to get a `transfer-encoding: chunked` header with an unframed body.
-- **Export cost (known characteristic, not a bug).** Each 10,000-row keyset page re-scans the job's results,
-  so an export's total work grows with rows x pages: fine up to hundreds of thousands of customers per job;
-  the follow-up beyond that is a server-side cursor.
+- **Export cost.** (Superseded on 2026-10-04 by "stable export for any job size": every page is now an
+  index range scan, measured 5-9 ms per page on a 100,000-row job, flat from first to last page.)
 - **Strict `PARETO_REDIS_URI` parsing.** The port must be an integer in 1..65535 with nothing after it
   (`6379abc`, `99999`, `6379/0` are rejected; they used to become 6379, 34463 and 6379), the password is
   percent-decoded (`%40` = `@`), IPv6 hosts are accepted in brackets (`redis://[::1]:6379`), and another

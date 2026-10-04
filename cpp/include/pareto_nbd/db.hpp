@@ -36,7 +36,8 @@ drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size
 // The schema version this binary's db/schema.sql produces, recorded in the single-row table
 // schema_version once the file has been applied. BUMP IT WHENEVER db/schema.sql CHANGES
 // (test_db.cpp pins the file's content to this number and fails until both are updated).
-inline constexpr int kSchemaVersion = 2;  // 2: jobs.pit_summary
+// 2: jobs.pit_summary. 3: forecast_results.external_customer_id + the export index.
+inline constexpr int kSchemaVersion = 3;
 
 // The version recorded in schema_version, or 0 when that table or its row does not exist yet
 // (a database set up before versioning, or a brand-new one). Plain SELECTs only: takes no lock

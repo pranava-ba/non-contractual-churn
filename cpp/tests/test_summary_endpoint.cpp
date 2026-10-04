@@ -46,9 +46,11 @@ void AddRow(const drogon::orm::DbClientPtr& db, const std::string& job_id, int i
         "VALUES ($1::uuid, $2, $3::uuid) RETURNING id",
         pareto_nbd::kDefaultBusinessId, "cust-" + job_id + "-" + std::to_string(idx), job_id);
     db->execSqlSync(
-        "INSERT INTO forecast_results (job_id, customer_id, expected_purchases, p_alive, "
-        "clv_point, clv_lower, clv_upper, model_params, data_quality) "
-        "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, '{}'::jsonb, $8)",
+        "INSERT INTO forecast_results (job_id, customer_id, external_customer_id, "
+        "expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params, "
+        "data_quality) "
+        "SELECT $1::uuid, c.id, c.external_customer_id, $3, $4, $5, $6, $7, '{}'::jsonb, $8 "
+        "FROM customers c WHERE c.id = $2::uuid",
         job_id, cust[0]["id"].as<std::string>(), expected, p_alive, clv, lower, upper, quality);
 }
 
