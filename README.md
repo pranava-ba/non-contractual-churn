@@ -104,6 +104,20 @@ The first term (individual stochasticity in $\lambda_i, \mu_i, \tau_i$ compounde
 
 ---
 
+## Forecasting service: customer package (Windows)
+
+`packaging/build_dist.ps1` builds a self-contained folder and zip with a one-click `ParetoNBD.exe`
+(portable PostgreSQL and Redis, the service, the UI, an embedded Python for the high-precision fit, and
+the CDNOW sample). After a Release build of `cpp\build` and downloading the four files listed at the top of
+the script into `C:\pnbd-dist-src`, run:
+
+```
+powershell -File packaging\build_dist.ps1 -Out C:\pnbd-dist\ParetoNBD
+```
+
+The customer unzips it and double-clicks `ParetoNBD.exe`; see `packaging/README-FIRST.txt`. The script
+refuses to overwrite an existing `-Out`.
+
 ## Forecasting service: build
 
 Windows, from a Developer prompt (or after `vcvars64.bat`), with `VCPKG_ROOT` set to a vcpkg checkout:

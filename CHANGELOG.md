@@ -9,6 +9,38 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-04 — Customer-ready Windows package, first-run tutorial, sample dataset
+
+- **One-click package.** `packaging/build_dist.ps1` assembles `ParetoNBD/` (and a zip, 206 MB, 616 MB
+  unpacked): `ParetoNBD.exe`, the C++ service, portable PostgreSQL 16 and Redis 5 for Windows, Node, an
+  embedded Python 3.13 with numpy/scipy/pandas (so the high-precision refit works), the ONNX model, the UI
+  and the CDNOW sample. Nothing else has to be installed on the customer's PC; the Visual C++ runtime ships
+  app-local.
+- **`ParetoNBD.exe`** (`cpp/launcher/launcher.cpp`, static CRT, pure Win32): creates its own database on
+  first run, picks free ports on 127.0.0.1, starts postgres, redis, api_server, worker and the web UI in
+  order, waits for each, opens the browser, and stops everything when its window is closed. Data lives in
+  `%LOCALAPPDATA%\ParetoNBD`. Children run in a job object, so even a killed launcher leaves nothing
+  running. One instance per data folder; a second launch opens the running one.
+- **Relocatable service.** `PARETO_MODELS_DIR` overrides the compile-time models directory (the other paths
+  were already configurable).
+- **First-run tutorial.** A five-step dialog shows on first load (what the tool does, the file format,
+  options, reading the results, try the sample). "Don't show this again" is remembered in localStorage;
+  the Help button reopens it. A bug found by driving the real UI: the tutorial's sample button did nothing
+  when the upload page was already open (navigating to the same route does not re-run on-mount code); it
+  now asks the page directly.
+- **Sample data.** "Try the sample data" loads the bundled CDNOW sample (6,919 purchases, 2,357 customers,
+  78 weeks) as if it were picked: 1.1 s to forecast, with a calibrated CLV range and a calibration check;
+  the MCMC refit gives r 0.57, alpha 12.6, s 0.42, beta 11.1 (published Pareto/NBD fits are r 0.55,
+  alpha 10.6).
+- **Tested in the unzipped package, with Docker's containers stopped:** the full smoke script (including a
+  real MCMC refit with the bundled Python), a headless-Edge run of the whole customer flow with
+  screenshots, a restart after a hard kill (4 s, data intact), a clean stop (PostgreSQL "server stopped",
+  no processes left). The smoke script now accepts 403 as well as 415 for a text/plain upload: the
+  production web server's own cross-site check answers first.
+- **Not done / known:** the package is unsigned (Windows SmartScreen will warn), has not been run on a
+  machine without Visual Studio, and the CDNOW file carries no redistribution terms (see
+  `THIRD-PARTY-NOTICES.txt`).
+
 ### 2026-10-04 — C++ SaaS app: model-parameter posterior, and fixes from a code review of the retention work
 
 **New: the MCMC posterior is used.** Until now the saved draws were written and never read.
