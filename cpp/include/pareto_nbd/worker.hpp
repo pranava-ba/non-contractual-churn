@@ -6,10 +6,13 @@
 #include <drogon/nosql/RedisClient.h>
 #include <drogon/orm/DbClient.h>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <vector>
+#include "pareto_nbd/db.hpp"
 #include "pareto_nbd/forecast.hpp"
 #include "pareto_nbd/ingest.hpp"
 #include "pareto_nbd/interval.hpp"
@@ -154,9 +157,37 @@ void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
 // flight). Each iteration, dequeue included, runs inside a catch-all: an unexpected exception
 // costs at most that one iteration, never the loop or the thread. `redis` must not be shared
 // with another thread's blocking pop; `db` (a Drogon client) and `storage` may be shared.
+class WorkerSchemaGate;
+// When `gate` is not null, the loop asks it before every dequeue and, while it says no, claims
+// nothing (jobs stay queued for a compatible worker) and waits poll_timeout_seconds instead.
 void RunWorkerLoop(drogon::nosql::RedisClientPtr redis, drogon::orm::DbClientPtr db,
                    UploadStorage& storage, const std::string& queue_key,
-                   const std::atomic<bool>& stop, int poll_timeout_seconds = 5);
+                   const std::atomic<bool>& stop, int poll_timeout_seconds = 5,
+                   WorkerSchemaGate* gate = nullptr);
+
+// Mixed-version guard: whether this worker binary (built for schema `worker_version`) may claim
+// jobs. MayClaim() reads the database's schema_version row through `reader` at most once per
+// `recheck` interval (cached in between, shared by all lane threads) and answers
+// WorkerSchemaCompatible. While incompatible -- the database is older than the worker, or
+// api_server raised min_worker_version above it -- it logs the reason loudly at every recheck.
+// A failed read also means "no" (logged): a job left queued is safe, a job written with a
+// mismatched schema is not. Thread-safe.
+class WorkerSchemaGate {
+public:
+    using Reader = std::function<SchemaVersions()>;
+    explicit WorkerSchemaGate(Reader reader, int worker_version = kSchemaVersion,
+                              std::chrono::milliseconds recheck = std::chrono::seconds(30));
+    bool MayClaim();
+
+private:
+    Reader reader_;
+    const int worker_version_;
+    const std::chrono::milliseconds recheck_;
+    std::mutex mutex_;
+    bool checked_ = false;
+    bool allowed_ = false;
+    std::chrono::steady_clock::time_point checked_at_;
+};
 
 struct LaneCounts {
     int fast = 2;

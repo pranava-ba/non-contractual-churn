@@ -55,27 +55,32 @@ bool ConnectionHeaderRequestsClose(std::string_view header);
 // as a database failure would; failure_log, when set, receives the "export interrupted" message
 // instead of the server log (LOG_ERROR); after_page, when set, is called with the 1-based page
 // number once that page has been handed to the connection and before the next page is fetched
-// (on a server thread: tests use it to change the database mid-export). Applies to exports
-// started after the call.
+// (on a server thread: tests use it to change the database mid-export); on_path, when set, is
+// called once per export with true when it uses the legacy join-based page query (the job still
+// has rows without forecast_results.external_customer_id); page_delay_ms > 0 makes every page
+// query wait that long inside its transaction (a slow database). Applies to exports started
+// after the call.
 struct ExportTestHooks {
     int page_rows = 0;
     int fail_on_page = 0;
     std::function<void(const std::string&)> failure_log;
     std::function<void(int)> after_page;
+    std::function<void(bool)> on_path;
+    int page_delay_ms = 0;
 };
 void SetExportTestHooks(const ExportTestHooks& hooks);
 
 // Rows per page of GET /jobs/{id}/export.csv.
 inline constexpr int kExportPageRows = 10000;
 
-// The SQL of one export page, exactly as the export runs it (tests EXPLAIN it). $1 is the job
-// id; when after_key is true $2/$3 are the (external customer id, customer uuid) key of the
-// last row already sent and the page starts strictly after it.
-std::string ExportPageSql(bool after_key, int page_rows);
-// Run (in the same transaction) before every export page: with sorting priced out, the only plan
-// left for ExportPageSql is the ordered range scan of the export index, whatever the table
-// statistics say (a freshly written job is usually not analyzed yet).
-inline constexpr const char* kExportPagePlannerSetting = "SET LOCAL enable_sort = off";
+// The SQL of one export page (for a job whose rows all have their export key), exactly as the
+// export runs it (tests EXPLAIN it): one call of db/schema.sql's pareto_export_page, an ordered
+// range scan of the export index. $1 is the job id, $2/$3 the (external customer id, customer
+// uuid) key of the last row already sent -- kExportStartExternalId/kExportStartCustomerId for
+// the first page, which sort before every real key.
+std::string ExportPageSql(int page_rows);
+inline constexpr const char* kExportStartExternalId = "";
+inline constexpr const char* kExportStartCustomerId = "00000000-0000-0000-0000-000000000000";
 
 // Counts in-flight holders of a scarce resource (here: upload validations) against a fixed
 // limit. Lock-free; safe to share between IO threads. Use it through ConcurrencyGuard.

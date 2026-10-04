@@ -144,25 +144,54 @@ CREATE INDEX IF NOT EXISTS forecast_results_customer_id_idx ON forecast_results 
 -- customer's external id, one keyset page at a time. With that id only in customers, every page
 -- had to join and sort the job's whole result set (in practice a scan of both tables). So each
 -- result row also carries a copy of its customer's external_customer_id, written by the worker
--- in the same statement that creates the customer, and the index below makes every page one
+-- in the same statement that upserts the customer, and the index below makes every page one
 -- index range scan of page-size rows. The copy never changes (customers.external_customer_id
--- is never updated to a different value). Rows written before this column existed are filled
--- from customers here, before the NOT NULL constraint goes on. Also after every jobs statement
--- (see LOCK ORDER above).
+-- is never updated to a different value). Metadata-cheap only: adding a nullable column without
+-- a default rewrites no row. Rows written before this column existed stay NULL here and are
+-- filled afterwards, in small batches outside this transaction, by api_server's background
+-- backfill (BackfillExportKeys in db.cpp). Until a job has no NULL left, its export uses the
+-- older join-based page query. The column stays nullable for good. Also after every jobs
+-- statement (see LOCK ORDER above).
 ALTER TABLE forecast_results ADD COLUMN IF NOT EXISTS external_customer_id TEXT;
-UPDATE forecast_results fr SET external_customer_id = c.external_customer_id
-FROM customers c
-WHERE c.id = fr.customer_id AND fr.external_customer_id IS NULL;
-ALTER TABLE forecast_results ALTER COLUMN external_customer_id SET NOT NULL;
 CREATE INDEX IF NOT EXISTS forecast_results_export_idx
     ON forecast_results (job_id, external_customer_id, customer_id);
+
+-- One export page: the next p_limit result rows of job p_job after the key (p_after_external_id,
+-- p_after_customer), in export order. The function exists for its SET clause: with sorting priced
+-- out, the only plan left is the ordered range scan of forecast_results_export_idx, touching
+-- p_limit index entries whatever the statistics say (a job is usually exported before autovacuum
+-- has analyzed it, and the planner then picked a bitmap scan plus sort of the job's remaining
+-- rows). A SET clause also keeps the function from being inlined, so the setting really applies.
+-- One plain statement per page (no per-page transaction, which Drogon's pool would serve ahead of
+-- every other waiting query). Only used for jobs without NULL export keys.
+CREATE OR REPLACE FUNCTION pareto_export_page(p_job UUID, p_after_external_id TEXT,
+                                              p_after_customer UUID, p_limit INTEGER)
+RETURNS TABLE (out_external_id TEXT, out_customer_id TEXT,
+               out_expected_purchases DOUBLE PRECISION, out_p_alive DOUBLE PRECISION,
+               out_clv_point DOUBLE PRECISION, out_clv_lower DOUBLE PRECISION,
+               out_clv_upper DOUBLE PRECISION, out_data_quality TEXT)
+LANGUAGE sql STABLE
+SET enable_sort = off
+AS $pareto_export_page$
+    SELECT fr.external_customer_id, fr.customer_id::text, fr.expected_purchases, fr.p_alive,
+           fr.clv_point, fr.clv_lower, fr.clv_upper, fr.data_quality
+    FROM forecast_results fr
+    WHERE fr.job_id = p_job
+      AND (fr.external_customer_id, fr.customer_id) > (p_after_external_id, p_after_customer)
+    ORDER BY fr.external_customer_id, fr.customer_id
+    LIMIT p_limit
+$pareto_export_page$;
 
 -- schema_version holds one row: the version of this file last applied (kSchemaVersion in
 -- db.hpp, bumped whenever this file changes). ApplySchema reads it with a plain SELECT and runs
 -- none of the DDL above when the database is already current, so a routine api_server start
 -- takes no ACCESS EXCLUSIVE lock. It writes the row itself, in the same transaction as the rest
 -- of this file. The worker refuses to start while the recorded version is older than its own.
+-- min_worker_version (schema version 3) is the oldest worker schema version that may still run
+-- against this database: ApplySchema raises it to kMinWorkerSchemaVersion in the same
+-- transaction, and a worker built for an older schema stops claiming jobs (they stay queued).
 CREATE TABLE IF NOT EXISTS schema_version (
     id       INTEGER PRIMARY KEY CHECK (id = 1),
     version  INTEGER NOT NULL
 );
+ALTER TABLE schema_version ADD COLUMN IF NOT EXISTS min_worker_version INTEGER NOT NULL DEFAULT 0;

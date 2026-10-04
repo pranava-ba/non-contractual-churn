@@ -136,20 +136,17 @@ ExportTestHooks CurrentExportTestHooks() {
 }
 }  // namespace
 
-// One index range scan of forecast_results_export_idx (job_id, external_customer_id,
-// customer_id): the page touches page_rows index entries and their rows, whatever the size of
-// the job or of the table, and no join or sort is needed. The order is exactly the old
-// "ORDER BY customers.external_customer_id, customers.id" (the same values, copied).
-std::string ExportPageSql(bool after_key, int page_rows) {
-    std::string sql =
-        "SELECT fr.external_customer_id, fr.customer_id::text AS cid, fr.expected_purchases, "
-        "fr.p_alive, fr.clv_point, fr.clv_lower, fr.clv_upper, fr.data_quality "
-        "FROM forecast_results fr WHERE fr.job_id = $1::uuid ";
-    if (after_key) {
-        sql += "AND (fr.external_customer_id, fr.customer_id) > ($2::text, $3::uuid) ";
-    }
-    return sql + "ORDER BY fr.external_customer_id, fr.customer_id LIMIT " +
-           std::to_string(page_rows);
+// See db/schema.sql's pareto_export_page: one ordered range scan of forecast_results_export_idx,
+// so a page touches page_rows index entries and their rows whatever the size of the job or the
+// table, with no join and no sort. The order is exactly the old "ORDER BY
+// customers.external_customer_id, customers.id" (the same values, copied).
+std::string ExportPageSql(int page_rows) {
+    return "SELECT out_external_id AS external_customer_id, out_customer_id AS cid, "
+           "out_expected_purchases AS expected_purchases, out_p_alive AS p_alive, "
+           "out_clv_point AS clv_point, out_clv_lower AS clv_lower, out_clv_upper AS clv_upper, "
+           "out_data_quality AS data_quality "
+           "FROM pareto_export_page($1::uuid, $2::text, $3::uuid, " +
+           std::to_string(page_rows) + ")";
 }
 
 void SetExportTestHooks(const ExportTestHooks& hooks) {
@@ -336,17 +333,24 @@ nlohmann::json BuildHistogram(const drogon::orm::DbClientPtr& db, const std::str
 // ---------------------------------------------------------------------------------------------
 // GET /jobs/{id}/export.csv. The CSV is produced one keyset page of kExportPageRows rows at a time,
 // ordered by (external_customer_id, customer uuid): each page starts strictly after the last key
-// of the previous one, so no row is repeated or skipped across page boundaries, and every page is
-// one index range scan (ExportPageSql). Only one page is ever held in memory.
+// of the previous one, so no row is repeated or skipped across page boundaries. Only one page is
+// ever held in memory.
 //
-// Completeness: the number of the job's result rows is counted when the export starts, and the
-// export only ends as a complete download when exactly that many rows were sent. Anything that
-// changes the job's result set while it streams (a purge deleting the rows, say) therefore makes
-// the download fail visibly, never end as a complete-looking short or mixed file.
+// Two page queries, same order and bytes. ExportPageSql (db/schema.sql's pareto_export_page) is
+// one index range scan of forecast_results_export_idx. It needs forecast_results.external_customer_id, which rows written
+// before schema version 3 lack until api_server's background backfill has filled them, so a job
+// with any NULL there is exported with LegacyExportPageSql (the older join with customers, whose
+// cost grows with the job) -- decided once, when the export starts.
+//
+// Completeness: the job's result rows are counted when the export starts, and the export only
+// ends as a complete download when exactly that many rows were sent. Anything that changes the
+// job's result set while it streams (a purge deleting the rows, say) therefore makes the download
+// fail visibly, never end as a complete-looking short or mixed file.
 // ---------------------------------------------------------------------------------------------
 
 const char* const kCsvHeader =
     "customer_id,expected_purchases,p_alive,clv_point,clv_lower,clv_upper,data_quality\n";
+const char* const kHttp10ErrorLine = "#ERROR: export interrupted, please download again\n";
 
 // Most bytes one export may have handed to its connection that the socket has not taken yet.
 // The next page is only sent once the client has drained the buffer below this, so a slow
@@ -354,6 +358,17 @@ const char* const kCsvHeader =
 constexpr int64_t kExportMaxBufferedBytes = 1 << 20;
 // How often a paused export checks whether its client has drained the buffer.
 constexpr double kExportDrainPollSeconds = 0.01;
+
+// The pre-v3 page query: joins customers for the sort key (used while a job still has rows
+// without forecast_results.external_customer_id). Same columns, same order as ExportPageSql.
+std::string LegacyExportPageSql(int page_rows) {
+    return "SELECT c.external_customer_id, c.id::text AS cid, fr.expected_purchases, "
+           "fr.p_alive, fr.clv_point, fr.clv_lower, fr.clv_upper, fr.data_quality "
+           "FROM forecast_results fr JOIN customers c ON c.id = fr.customer_id "
+           "WHERE fr.job_id = $1::uuid AND (c.external_customer_id, c.id) > ($2::text, $3::uuid) "
+           "ORDER BY c.external_customer_id, c.id LIMIT " +
+           std::to_string(page_rows);
+}
 
 // One formatted page: its CSV text, its row count and the key of its last row.
 struct ExportPage {
@@ -385,184 +400,133 @@ ExportPage FormatExportPage(const drogon::orm::Result& rows) {
     return page;
 }
 
-constexpr const char* kExportCountSql =
-    "SELECT count(*) AS n FROM forecast_results WHERE job_id = $1::uuid";
+// HTTP/1.1 chunk framing: "<hex size>\r\n<data>\r\n".
+std::string FrameChunk(const std::string& data) {
+    char size_line[2 * sizeof(size_t) + 3];
+    const int n = std::snprintf(size_line, sizeof(size_line), "%zx\r\n", data.size());
+    std::string out;
+    out.reserve(static_cast<size_t>(n) + data.size() + 2);
+    out.append(size_line, static_cast<size_t>(n));
+    out += data;
+    out += "\r\n";
+    return out;
+}
 
-// The paging state both export flavours share: keyset position, row accounting, test hooks.
-class ExportPager {
+// Marks every export response with the Connection header value to send ("keep-alive", or "close"
+// when the client asked for it or speaks HTTP/1.0). Drogon re-derives the response's close flag
+// from the request after the handler, and with it set Drogon would shut the connection down right
+// after the (body-less) response head, so the pre-sending advice clears it again (the export
+// shuts the connection down itself when its body ends) and writes the header.
+constexpr const char* kExportConnectionHeader = "x-pareto-export-connection";
+
+// One export download. Every page is fetched with one asynchronous query (a pooled connection,
+// released as soon as the page is in), formatted on the database client's thread and handed to
+// the connection's IO thread, which only copies it into the send buffer. No step of the export ever waits for the database on an IO thread.
+//
+// Why not Drogon's stream responses: its synchronous pull stream (newStreamResponse) is called
+// by trantor over and over until the socket would block or the body ends, so every page fetch
+// ran on -- and monopolised -- one IO thread for the whole download (measured: a request on that
+// thread waited 1.1 s behind a 100,000-row export). Its async stream (newAsyncStreamResponse)
+// frames every send as a chunk and always appends the terminating chunk when it is released, so
+// it can neither end a failed export without that chunk nor serve HTTP/1.0 (Drogon refuses it
+// there). So the response head goes out through Drogon as a pass-through response with no body
+// (Drogon adds no length or encoding of its own), and the body follows on a raw trantor async
+// stream the export opens on the same connection right after it: chunk-framed here for HTTP/1.1,
+// raw for HTTP/1.0 (ended by closing the connection).
+//
+// Back-pressure: the next page is sent only when the client has drained the connection's buffer
+// below kExportMaxBufferedBytes (polled every kExportDrainPollSeconds), and fetched only after the
+// previous page has been sent, so memory per export stays bounded however slow the client.
+//
+// Failure contract (Task 6b): the download must FAIL, not look complete. HTTP/1.1: the chunked
+// body ends WITHOUT its terminating zero-length chunk and the connection is shut down, which curl,
+// browsers and fetch/undici report as a failed transfer. HTTP/1.0 (no framing to cut short): the
+// body ends with a visible "#ERROR" line, then the connection is shut down. A failure before the
+// first page (status lookup, first page) is still a plain 500, an unknown or unfinished job a 404.
+//
+// Every member is used on the connection's IO thread only (database callbacks post back to it).
+class CsvExport : public std::enable_shared_from_this<CsvExport> {
 public:
-    explicit ExportPager(std::string job_id) : job_id_(std::move(job_id)) {
+    CsvExport(drogon::orm::DbClientPtr db, std::string job_id,
+              const trantor::TcpConnectionPtr& conn, bool http10, bool head,
+              std::string connection_header)
+        : db_(std::move(db)),
+          job_id_(std::move(job_id)),
+          loop_(conn->getLoop()),
+          conn_(conn),
+          framed_(!http10),
+          head_(head),
+          connection_header_(std::move(connection_header)) {
         ExportTestHooks hooks = CurrentExportTestHooks();
         page_rows_ = hooks.page_rows > 0 ? hooks.page_rows : kExportPageRows;
         fail_on_page_ = hooks.fail_on_page;
         failure_log_ = std::move(hooks.failure_log);
         after_page_ = std::move(hooks.after_page);
+        on_path_ = std::move(hooks.on_path);
+        page_delay_ms_ = hooks.page_delay_ms;
     }
 
-    const std::string& JobId() const { return job_id_; }
-    int PageRows() const { return page_rows_; }
-    bool FetchedAll() const { return fetched_all_; }
-
-    // Counts a page fetch about to start; throws for the test hook's injected failure.
-    void BeginFetch() {
-        if (++pages_fetched_ == fail_on_page_) {
-            throw std::runtime_error("injected export page failure (test hook)");
-        }
-    }
-    bool FirstFetch() const { return pages_fetched_ == 1; }
-
-    // Records a fetched page (moves the keyset past it).
-    void Accept(const ExportPage& page) {
-        rows_fetched_ += page.rows;
-        if (page.rows < page_rows_) {
-            fetched_all_ = true;
-        } else {
-            last_external_id_ = page.last_external_id;
-            last_customer_id_ = page.last_customer_id;
-        }
-    }
-
-    const std::string& LastExternalId() const { return last_external_id_; }
-    const std::string& LastCustomerId() const { return last_customer_id_; }
-
-    // Calls the after_page test hook for the page just handed to the connection.
-    void PageSent() {
-        ++pages_sent_;
-        if (after_page_) after_page_(pages_sent_);
-    }
-
-    // Throws unless exactly the rows counted at the start were sent.
-    void CheckComplete(int64_t expected_rows) const {
-        if (rows_fetched_ != expected_rows) {
-            throw std::runtime_error("the job's results changed during the export (" +
-                                     std::to_string(expected_rows) + " rows when it started, " +
-                                     std::to_string(rows_fetched_) + " found)");
-        }
-    }
-
-    void LogFailure(const std::string& reason) const {
-        const std::string message = "export of job " + job_id_ + " interrupted: " + reason;
-        if (failure_log_) {
-            failure_log_(message);
-        } else {
-            LOG_ERROR << message;
-        }
-    }
-
-private:
-    std::string job_id_;
-    int page_rows_ = kExportPageRows;
-    int fail_on_page_ = 0;
-    int pages_fetched_ = 0;
-    int pages_sent_ = 0;
-    int64_t rows_fetched_ = 0;
-    bool fetched_all_ = false;
-    std::string last_external_id_;
-    std::string last_customer_id_;
-    std::function<void(const std::string&)> failure_log_;
-    std::function<void(int)> after_page_;
-};
-
-// Fetches the pager's next page synchronously (on the calling thread).
-// Every page runs in its own short transaction (a pooled connection, released when the page is
-// in) so that kExportPagePlannerSetting applies to it.
-ExportPage FetchExportPageSync(const drogon::orm::DbClientPtr& db, ExportPager& pager) {
-    pager.BeginFetch();
-    auto trans = db->newTransaction();
-    trans->execSqlSync(kExportPagePlannerSetting);
-    const drogon::orm::Result rows =
-        pager.FirstFetch()
-            ? trans->execSqlSync(ExportPageSql(false, pager.PageRows()), pager.JobId())
-            : trans->execSqlSync(ExportPageSql(true, pager.PageRows()), pager.JobId(),
-                                 pager.LastExternalId(), pager.LastCustomerId());
-    trans.reset();  // COMMIT, connection back to the pool
-    ExportPage page = FormatExportPage(rows);
-    pager.Accept(page);
-    return page;
-}
-
-// HTTP/1.0 exports (no chunked encoding exists there): Drogon's synchronous pull stream sends
-// the body raw, and closing the connection is what ends it. A failure after the first page ends
-// the body with a visible "#ERROR" line instead. Pages are fetched on the IO thread here, which
-// Drogon keeps calling until the socket is full or the body ends -- acceptable for this legacy
-// path. HTTP/1.1 exports use AsyncCsvExport below, which never blocks an IO thread.
-class Http10CsvExport {
-public:
-    Http10CsvExport(drogon::orm::DbClientPtr db, std::string job_id, int64_t expected_rows)
-        : db_(std::move(db)), pager_(std::move(job_id)), expected_rows_(expected_rows) {}
-
-    // In the handler, before the response starts (so a database failure is still a plain 500).
-    void FetchFirstPage() { buf_ = std::string(kCsvHeader) + FetchExportPageSync(db_, pager_).csv; }
-
-    size_t Read(char* out, size_t len) {
-        if (finished_) return 0;
-        try {
-            while (pos_ >= buf_.size()) {
-                if (pager_.FetchedAll()) {
-                    pager_.CheckComplete(expected_rows_);
-                    finished_ = true;
-                    return 0;
+    // In the handler (IO thread): starts the asynchronous status/legacy probe. The response
+    // (404, 500, or the CSV head once the first page is in) is sent from the IO thread later.
+    void Begin(std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+        callback_ = std::move(callback);
+        auto self = shared_from_this();
+        // One index lookup each: the job row, and whether any of its result rows still lacks the
+        // export key (an IS NULL range of forecast_results_export_idx).
+        db_->execSqlAsync(
+            "SELECT j.status, EXISTS (SELECT 1 FROM forecast_results fr WHERE fr.job_id = j.id "
+            "AND fr.external_customer_id IS NULL) AS legacy FROM jobs j WHERE j.id = $1::uuid",
+            [self](const drogon::orm::Result& r) {
+                int state = 0;  // 0: not found / not done, 1: done (index path), 2: done (legacy)
+                try {
+                    if (!r.empty() && r[0]["status"].as<std::string>() == "done") {
+                        state = r[0]["legacy"].as<bool>() ? 2 : 1;
+                    }
+                } catch (const std::exception&) {
+                    state = -1;
                 }
-                pager_.PageSent();  // the previous page has been handed over in full
-                buf_ = FetchExportPageSync(db_, pager_).csv;
-                pos_ = 0;
-            }
-        } catch (const std::exception& e) {
-            pager_.LogFailure(e.what());
-            buf_ = "#ERROR: export interrupted, please download again\n";
-            pos_ = 0;
-            failed_ = true;
-        }
-        const size_t n = (std::min)(len, buf_.size() - pos_);
-        std::memcpy(out, buf_.data() + pos_, n);
-        pos_ += n;
-        if (failed_ && pos_ >= buf_.size()) finished_ = true;
-        return n;
+                self->loop_->queueInLoop([self, state] { self->OnProbe(state); });
+            },
+            [self](const drogon::orm::DrogonDbException& e) {
+                std::string what = e.base().what();
+                self->loop_->queueInLoop([self, what] { self->Fail(what); });
+            },
+            job_id_);
     }
 
 private:
-    drogon::orm::DbClientPtr db_;
-    ExportPager pager_;
-    int64_t expected_rows_;
-    std::string buf_;
-    size_t pos_ = 0;
-    bool failed_ = false;
-    bool finished_ = false;
-};
+    void Respond(const drogon::HttpResponsePtr& resp) {
+        if (!callback_) return;
+        auto callback = std::move(callback_);
+        callback_ = nullptr;
+        callback(resp);
+    }
 
-// HTTP/1.1 exports. Drogon's synchronous pull stream cannot be used here: trantor calls a pull
-// callback over and over until the socket would block or the body ends, so with a client that
-// reads as fast as the database delivers, every page fetch ran on -- and monopolised -- one IO
-// thread for the whole export, stalling every other connection on that thread (measured: a
-// /healthz probe waited 1.1 s behind a 100,000-row export). This export instead runs on Drogon's
-// async stream: each page is fetched with an asynchronous query (on the database client's own
-// thread, connection taken from the pool per page and released after it), formatted there, and
-// handed to the IO thread, which only copies it into the connection's send buffer. Back-pressure
-// is explicit: the next page is sent only when the client has drained the connection's buffer
-// below kExportMaxBufferedBytes (polled every kExportDrainPollSeconds), and fetched only when the
-// previous page has been sent, so memory per export stays bounded however slow the client.
-//
-// Every member is used on the connection's IO thread only (database callbacks post back to it).
-//
-// Failure contract (Task 6b): the download must FAIL, not look complete. A failure ends the
-// chunked body WITHOUT the terminating zero-length chunk and closes the connection: once what was
-// already handed over has drained, the connection is force-closed and only then is Drogon's
-// ResponseStream released (its destructor would otherwise send the terminating chunk, but on a
-// closed connection it sends nothing). Clients (curl, browsers, fetch/undici) report that as a
-// failed transfer. A complete export sends the terminating chunk, then shuts the connection
-// down, as every export always has.
-class AsyncCsvExport : public std::enable_shared_from_this<AsyncCsvExport> {
-public:
-    AsyncCsvExport(drogon::orm::DbClientPtr db, std::string job_id, trantor::EventLoop* loop)
-        : db_(std::move(db)), pager_(std::move(job_id)), loop_(loop) {}
-
-    // On the IO thread, in the handler, before the response starts: counts the job's rows
-    // (asynchronously) and fetches the first page (synchronously, one index range scan, so a
-    // database failure up front is still a plain 500).
-    void Prepare() {
+    void OnProbe(int state) {
+        if (state < 0) {
+            Fail("could not read the job's status");
+            return;
+        }
+        if (state == 0) {
+            finished_ = true;
+            Respond(
+                JsonResponse({{"error", "job not found or not done"}}, drogon::k404NotFound));
+            return;
+        }
+        legacy_ = state == 2;
+        if (on_path_) on_path_(legacy_);
+        if (head_) {  // HEAD: the head of a CSV response, no body
+            finished_ = true;
+            auto resp = drogon::HttpResponse::newHttpResponse();
+            resp->setContentTypeCodeAndCustomString(drogon::CT_CUSTOM, "text/csv");
+            Respond(resp);
+            return;
+        }
+        // The expected row total (an index-only count, O(job), asynchronous), issued before the
+        // first page so it is a snapshot from the start of the export.
         auto self = shared_from_this();
         db_->execSqlAsync(
-            kExportCountSql,
+            "SELECT count(*) AS n FROM forecast_results WHERE job_id = $1::uuid",
             [self](const drogon::orm::Result& r) {
                 int64_t n = -1;
                 try {
@@ -582,23 +546,45 @@ public:
                 std::string what = e.base().what();
                 self->loop_->queueInLoop([self, what] { self->Fail(what); });
             },
-            pager_.JobId());
-        pending_ = std::string(kCsvHeader) + FetchExportPageSync(db_, pager_).csv;
+            job_id_);
+        pending_ = kCsvHeader;
+        FetchNext();
     }
 
-    // Drogon's async-stream callback (on the IO thread, right after the response header).
-    void Start(drogon::ResponseStreamPtr stream, std::weak_ptr<trantor::TcpConnection> conn) {
-        stream_ = std::move(stream);
-        conn_ = std::move(conn);
-        if (auto c = conn_.lock()) base_bytes_ = static_cast<int64_t>(c->bytesSent());
-        Pump();
+    // Sends the response head (once the first page is in) and opens the raw body stream.
+    void StartBody() {
+        auto conn = conn_.lock();
+        if (!conn || !conn->connected()) {
+            Abandon();
+            return;
+        }
+        auto resp = drogon::HttpResponse::newHttpResponse();
+        resp->setPassThrough(true);  // Drogon adds no content-length / encoding of its own
+        resp->addHeader("content-type", "text/csv");
+        if (framed_) resp->addHeader("transfer-encoding", "chunked");
+        resp->addHeader(kExportConnectionHeader, connection_header_);
+        Respond(resp);  // on this IO thread Drogon writes the head now
+        // The body node goes right behind the head on the connection's write queue. (Drogon
+        // holds a response back only behind an earlier pipelined request still in progress on
+        // the same connection, which browsers, fetch and curl never send.)
+        raw_ = conn->sendAsyncStream(false);
+        // The socket usually takes the head at once, so it is already in bytesSent(); if part of
+        // it were still queued, Unsent() would undercount by at most the head's size -- harmless,
+        // it only lets one page go out slightly earlier.
+        base_bytes_ = static_cast<int64_t>(conn->bytesSent());
+        started_ = true;
     }
 
-private:
-    // Bytes handed to the connection that the socket has not taken yet.
+    // Bytes handed to the connection that the socket has not taken yet (never negative).
     int64_t Unsent(const trantor::TcpConnectionPtr& conn) const {
         const int64_t taken = static_cast<int64_t>(conn->bytesSent()) - base_bytes_;
         return (std::max)(int64_t{0}, handed_bytes_ - taken);
+    }
+
+    bool SendRaw(const std::string& bytes) {
+        if (!raw_ || !raw_->send(bytes.data(), bytes.size())) return false;
+        handed_bytes_ += static_cast<int64_t>(bytes.size());
+        return true;
     }
 
     void PollLater() {
@@ -611,23 +597,29 @@ private:
         });
     }
 
+    // Ends the body (complete or failed) and shuts the connection down after the queued bytes.
+    void EndBody(const std::shared_ptr<trantor::TcpConnection>& conn, bool complete) {
+        finished_ = true;
+        if (complete) {
+            if (framed_) SendRaw("0\r\n\r\n");  // the terminating chunk: the export is complete
+        } else if (!framed_) {
+            SendRaw(kHttp10ErrorLine);
+        }
+        if (raw_) raw_->close();  // marks the body done -- without a terminating chunk of its own
+        raw_.reset();
+        conn->shutdown();  // FIN once everything queued has been written
+    }
+
     // Advances the export as far as it can right now. Never blocks.
     void Pump() {
-        if (finished_ || !stream_) return;  // not started yet, or over
+        if (finished_ || !started_) return;
         auto conn = conn_.lock();
         if (!conn || !conn->connected()) {
             Abandon();
             return;
         }
         if (failing_) {
-            // Let what was handed over reach the client, then cut the transfer short.
-            if (Unsent(conn) > 0) {
-                PollLater();
-                return;
-            }
-            finished_ = true;
-            conn->forceClose();
-            stream_.reset();  // the connection is closed: no terminating chunk goes out
+            EndBody(conn, false);
             return;
         }
         if (!pending_.empty()) {
@@ -635,108 +627,104 @@ private:
                 PollLater();
                 return;
             }
-            // ResponseStream::send frames the data as one chunk (never send an empty string:
-            // that would frame as the terminating chunk).
-            char size_line[2 * sizeof(size_t) + 1];
-            const int hex_digits = std::snprintf(size_line, sizeof(size_line), "%zx",
-                                                 pending_.size());
-            const size_t framed = static_cast<size_t>(hex_digits) + 2 + pending_.size() + 2;
-            if (!stream_->send(pending_)) {
+            // Never an empty chunk: that would read as the terminating one.
+            if (!SendRaw(framed_ ? FrameChunk(pending_) : pending_)) {
                 Abandon();
                 return;
             }
-            handed_bytes_ += static_cast<int64_t>(framed);
             pending_.clear();
-            pager_.PageSent();
+            ++pages_sent_;
+            if (after_page_) after_page_(pages_sent_);
         }
-        if (!pager_.FetchedAll()) {
+        if (!fetched_all_) {
             if (!fetching_) FetchNext();
             return;
         }
         if (fetching_ || expected_rows_ < 0) return;  // the count's callback pumps again
-        try {
-            pager_.CheckComplete(expected_rows_);
-        } catch (const std::exception& e) {
-            Fail(e.what());
+        if (rows_fetched_ != expected_rows_) {
+            Fail("the job's results changed during the export (" +
+                 std::to_string(expected_rows_) + " rows when it started, " +
+                 std::to_string(rows_fetched_) + " found)");
             return;
         }
-        finished_ = true;
-        stream_->close();  // the terminating chunk: the export is complete
-        stream_.reset();
-        conn->shutdown();  // after the buffered bytes, as every export ends
+        EndBody(conn, true);
     }
 
     void FetchNext() {
         fetching_ = true;
         auto self = shared_from_this();
-        try {
-            pager_.BeginFetch();
-        } catch (const std::exception& e) {
-            std::string what = e.what();
-            loop_->queueInLoop([self, what] {
-                self->fetching_ = false;
-                self->Fail(what);
-            });
-            return;
-        }
         auto fail = [self](const std::string& what) {
             self->loop_->queueInLoop([self, what] {
                 self->fetching_ = false;
                 self->Fail(what);
             });
         };
-        // Its own short transaction, like FetchExportPageSync: the SET LOCAL and the page query
-        // are queued back to back on one pooled connection. Drogon keeps the transaction alive
-        // while a queued query is pending and sends the COMMIT (releasing the connection) once
-        // the last reference is gone, i.e. right after the page query.
-        db_->newTransactionAsync([self, fail, job_id = pager_.JobId(),
-                                  last_external_id = pager_.LastExternalId(),
-                                  last_customer_id = pager_.LastCustomerId(),
-                                  page_rows = pager_.PageRows()](
-                                     const std::shared_ptr<drogon::orm::Transaction>& trans) {
-            if (!trans) {
-                fail("no database connection for the next export page");
-                return;
-            }
-            trans->execSqlAsync(
-                kExportPagePlannerSetting, [](const drogon::orm::Result&) {},
-                [](const drogon::orm::DrogonDbException&) {});  // reported by the page query
-            trans->execSqlAsync(
-                ExportPageSql(true, page_rows),
-                [self](const drogon::orm::Result& rows) {
-                    // Formatted on the database client's thread, not on the IO thread.
-                    std::shared_ptr<ExportPage> page;
-                    std::string error;
-                    try {
-                        page = std::make_shared<ExportPage>(FormatExportPage(rows));
-                    } catch (const std::exception& e) {
-                        error = e.what();
+        if (++pages_fetched_ == fail_on_page_) {
+            fail("injected export page failure (test hook)");
+            return;
+        }
+        std::string sql = legacy_ ? LegacyExportPageSql(page_rows_) : ExportPageSql(page_rows_);
+        if (page_delay_ms_ > 0) {  // test hook: a slow database (the sleep runs in the query)
+            sql = "SELECT p.* FROM (SELECT pg_sleep(" + std::to_string(page_delay_ms_) +
+                  " / 1000.0)) d, (" + sql + ") p";
+        }
+        // One plain statement on a pooled connection (released as soon as the page is in).
+        // No transaction around it: Drogon's pool hands a free connection to a waiting
+        // transaction before any waiting plain query, so per-page transactions would let an
+        // export starve every other request's queries on a busy pool.
+        db_->execSqlAsync(
+            sql,
+            [self](const drogon::orm::Result& rows) {
+                // Formatted on the database client's thread, not on the IO thread.
+                std::shared_ptr<ExportPage> page;
+                std::string error;
+                try {
+                    page = std::make_shared<ExportPage>(FormatExportPage(rows));
+                } catch (const std::exception& e) {
+                    error = e.what();
+                }
+                self->loop_->queueInLoop([self, page, error] {
+                    if (!page) {
+                        self->fetching_ = false;
+                        self->Fail(error);
+                        return;
                     }
-                    self->loop_->queueInLoop([self, page, error] {
-                        if (!page) {
-                            self->fetching_ = false;
-                            self->Fail(error);
-                            return;
-                        }
-                        self->OnPage(std::move(*page));
-                    });
-                },
-                [fail](const drogon::orm::DrogonDbException& e) { fail(e.base().what()); },
-                job_id, last_external_id, last_customer_id);
-        });
+                    self->OnPage(std::move(*page));
+                });
+            },
+            [fail](const drogon::orm::DrogonDbException& e) { fail(e.base().what()); },
+            job_id_, last_external_id_, last_customer_id_);
     }
 
     void OnPage(ExportPage page) {
         fetching_ = false;
         if (finished_ || failing_) return;
-        pager_.Accept(page);
-        pending_ = std::move(page.csv);
+        rows_fetched_ += page.rows;
+        if (page.rows < page_rows_) {
+            fetched_all_ = true;
+        } else {
+            last_external_id_ = page.last_external_id;
+            last_customer_id_ = page.last_customer_id;
+        }
+        pending_ += page.csv;
+        if (!started_) StartBody();
         Pump();
     }
 
     void Fail(const std::string& reason) {
         if (finished_ || failing_) return;
-        pager_.LogFailure(reason);
+        const std::string message = "export of job " + job_id_ + " interrupted: " + reason;
+        if (failure_log_) {
+            failure_log_(message);
+        } else {
+            LOG_ERROR << message;
+        }
+        if (!started_) {  // nothing sent yet: still an ordinary error response
+            finished_ = true;
+            Respond(JsonResponse({{"error", "export failed, please retry"}},
+                                 drogon::k500InternalServerError));
+            return;
+        }
         failing_ = true;
         pending_.clear();
         Pump();
@@ -746,34 +734,47 @@ private:
     void Abandon() {
         finished_ = true;
         pending_.clear();
-        stream_.reset();
+        raw_.reset();
+        if (callback_) {
+            Respond(JsonResponse({{"error", "connection closed"}},
+                                 drogon::k500InternalServerError));
+        }
     }
 
     drogon::orm::DbClientPtr db_;
-    ExportPager pager_;
+    std::string job_id_;
     trantor::EventLoop* loop_;
-    drogon::ResponseStreamPtr stream_;
     std::weak_ptr<trantor::TcpConnection> conn_;
+    const bool framed_;
+    const bool head_;
+    const std::string connection_header_;
+    std::function<void(const drogon::HttpResponsePtr&)> callback_;
+    trantor::AsyncStreamPtr raw_;
+
+    int page_rows_ = kExportPageRows;
+    int fail_on_page_ = 0;
+    int page_delay_ms_ = 0;
+    std::function<void(const std::string&)> failure_log_;
+    std::function<void(int)> after_page_;
+    std::function<void(bool)> on_path_;
+
+    bool legacy_ = false;
     std::string pending_;  // formatted CSV not yet handed to the connection
+    int pages_fetched_ = 0;
+    int pages_sent_ = 0;
+    int64_t rows_fetched_ = 0;
     int64_t expected_rows_ = -1;  // -1 until the count arrives
+    std::string last_external_id_ = kExportStartExternalId;
+    std::string last_customer_id_ = kExportStartCustomerId;
     int64_t base_bytes_ = 0;
     int64_t handed_bytes_ = 0;
+    bool fetched_all_ = false;
     bool fetching_ = false;
+    bool started_ = false;
     bool failing_ = false;
     bool finished_ = false;
     bool poll_scheduled_ = false;
 };
-
-// Marks every HTTP/1.0 export response: its connection must be closed after the body (that is
-// what ends an unframed body). The pre-sending advice registered with the export route acts on
-// it and removes it before the response is sent.
-constexpr const char* kCloseAfterExportHeader = "x-pareto-close-after-export";
-// Marks every HTTP/1.1 (async) export response, with the Connection header value to send
-// ("keep-alive", or "close" when the client asked for it). Drogon starts an async stream only on
-// a response whose connection is NOT flagged to close, and it re-derives that flag from the
-// request after the handler returns, so the pre-sending advice clears the flag again (the export
-// shuts the connection down itself when it ends) and sets the header.
-constexpr const char* kAsyncExportHeader = "x-pareto-async-export";
 
 }  // namespace
 
@@ -1349,48 +1350,34 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // (RFC 4180 quoting + formula-injection guard); numeric fields through FormatDouble
     // (shortest round-trip, no precision loss).
     //
-    // Streamed (audit M2) in keyset pages of kExportPageRows rows, each one index range scan
-    // (ExportPageSql), so neither the whole Result nor the whole CSV is ever held in memory and
-    // the cost of a page does not grow with the job (ops hardening 2, Task 2: measured 46-100 ms
-    // per page before, each page scanning both whole tables). The first page is fetched here,
-    // before the response starts, so a database failure up front is still a plain 500. The job's
-    // row count is taken at the start, and only an export that sent exactly that many rows ends
-    // as complete (see ExportPager).
+    // Streamed (audit M2) in keyset pages of kExportPageRows rows by CsvExport (see there): each
+    // page an index range scan once the job's export keys are filled, fetched asynchronously so
+    // no IO thread ever waits on the database, sent with back-pressure, and checked against the
+    // job's row count from the start. The handler itself only validates the id and starts the
+    // export: even the job-status lookup is asynchronous.
     //
-    // HTTP/1.1 (every browser, fetch/undici, curl): AsyncCsvExport, on Drogon's async stream --
-    // later pages are fetched asynchronously and never block an IO thread, with explicit
-    // back-pressure. HTTP/1.0: Http10CsvExport, Drogon's synchronous pull stream (see both).
+    // Failure contract (Task 6b): after the head is out a failure cannot become an HTTP error
+    // any more, so the download FAILS instead: HTTP/1.1 ends without the terminating chunk,
+    // HTTP/1.0 with an "#ERROR" line, and the connection is shut down (see CsvExport).
     //
-    // Failure contract after the first page (Task 6b): the download must FAIL, not look
-    // complete. HTTP/1.1: the chunked body ends without its terminating chunk and the connection
-    // is closed (AsyncCsvExport), which clients report as an error. HTTP/1.0 responses are never
-    // chunked; there a failure ends the body with an "#ERROR" line, and closing the connection is
-    // what ends the (length-less) body at all, also for an HTTP/1.0 keep-alive client.
-    //
-    // Connection handling: Drogon resets a response's close flag from the request's keep-alive
-    // state after this handler returns, so a pre-sending advice (registered below) sets it again
-    // for every HTTP/1.0 export (kCloseAfterExportHeader) and clears it for every HTTP/1.1 export
-    // (kAsyncExportHeader: Drogon refuses to start an async stream on a closing connection). An
-    // HTTP/1.1 export still shuts its connection down when it ends, but its response must not SAY
-    // "connection: close" unless the client asked for that: Node's fetch (undici, used by the
-    // SvelteKit proxy) then treats the server's close as the end of the body and accepts a
-    // cut-short chunked export as complete. With "keep-alive" it reports the missing terminating
-    // chunk as an error (verified against undici in Node 24; curl reports both cases as error
-    // 18). A server may close a persistent connection after any complete response, so this is
-    // still valid HTTP. Trade-off: a pooling client (undici) may try to reuse that socket for its
-    // next request before it has seen the close; such a request fails on the dead socket (undici
-    // retries only some idempotent cases), so an occasional follow-up request can error.
+    // Connection handling: every export shuts its connection down when its body ends. An
+    // HTTP/1.1 response must still not SAY "connection: close" unless the client asked for that:
+    // Node's fetch (undici, used by the SvelteKit proxy) then treats the server's close as the end
+    // of the body and accepts a cut-short chunked export as complete. With "keep-alive" it reports
+    // the missing terminating chunk as an error (verified against undici in Node 24; curl reports
+    // both cases as error 18). A server may close a persistent connection after any complete
+    // response, so this is still valid HTTP. Trade-off: a pooling client (undici) may try to reuse
+    // that socket for its next request before it has seen the close; such a request fails on the
+    // dead socket (undici retries only some idempotent cases), so an occasional follow-up request
+    // can error. The pre-sending advice below writes the header and clears Drogon's close flag
+    // (see kExportConnectionHeader).
     drogon::app().registerPreSendingAdvice(
         [](const drogon::HttpRequestPtr&, const drogon::HttpResponsePtr& resp) {
-            if (!resp->getHeader(kCloseAfterExportHeader).empty()) {
-                resp->removeHeader(kCloseAfterExportHeader);
-                resp->setCloseConnection(true);
-            }
-            const std::string async_connection = resp->getHeader(kAsyncExportHeader);
-            if (!async_connection.empty()) {
-                resp->removeHeader(kAsyncExportHeader);
+            const std::string connection = resp->getHeader(kExportConnectionHeader);
+            if (!connection.empty()) {
+                resp->removeHeader(kExportConnectionHeader);
                 resp->setCloseConnection(false);
-                resp->addHeader("connection", async_connection);
+                resp->addHeader("connection", connection);
             }
         });
     drogon::app().registerHandler(
@@ -1403,54 +1390,20 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                     JsonResponse({{"error", "invalid job id format"}}, drogon::k400BadRequest));
                 return;
             }
-
-            auto job_rows = db->execSqlSync("SELECT status FROM jobs WHERE id = $1::uuid", id);
-            if (job_rows.empty() || job_rows[0]["status"].as<std::string>() != "done") {
-                callback(
-                    JsonResponse({{"error", "job not found or not done"}}, drogon::k404NotFound));
-                return;
-            }
-
-            if (req->getVersion() == drogon::Version::kHttp10) {
-                const int64_t expected =
-                    db->execSqlSync(kExportCountSql, id)[0]["n"].as<int64_t>();
-                auto stream = std::make_shared<Http10CsvExport>(db, id, expected);
-                stream->FetchFirstPage();
-                // Drogon's ContentType enum has no CSV entry, so the type is passed as a custom
-                // string (addHeader would add a second content-type line next to Drogon's own
-                // default). The callback is called with nullptr when the send finishes or is
-                // interrupted; the shared state is released with it.
-                auto resp = drogon::HttpResponse::newStreamResponse(
-                    [stream](char* out, std::size_t len) -> std::size_t {
-                        if (out == nullptr) return 0;
-                        return stream->Read(out, len);
-                    },
-                    "", drogon::CT_CUSTOM, "text/csv", req);
-                resp->setCloseConnection(true);
-                resp->addHeader(kCloseAfterExportHeader, "1");
-                callback(resp);
-                return;
-            }
-
             const auto conn = req->getConnectionPtr().lock();
             if (!conn) {  // the client is already gone: nothing will be sent
                 callback(JsonResponse({{"error", "connection closed"}},
                                       drogon::k500InternalServerError));
                 return;
             }
-            auto exporter = std::make_shared<AsyncCsvExport>(db, id, conn->getLoop());
-            exporter->Prepare();
-            std::weak_ptr<trantor::TcpConnection> weak_conn = conn;
-            auto resp = drogon::HttpResponse::newAsyncStreamResponse(
-                [exporter, weak_conn](drogon::ResponseStreamPtr stream) {
-                    exporter->Start(std::move(stream), weak_conn);
-                });
-            resp->setContentTypeCodeAndCustomString(drogon::CT_CUSTOM, "text/csv");
-            resp->addHeader(kAsyncExportHeader,
-                            ConnectionHeaderRequestsClose(req->getHeader("connection"))
-                                ? "close"
-                                : "keep-alive");
-            callback(resp);
+            const bool http10 = req->getVersion() == drogon::Version::kHttp10;
+            const std::string connection_header =
+                http10 || ConnectionHeaderRequestsClose(req->getHeader("connection"))
+                    ? "close"
+                    : "keep-alive";
+            auto exporter = std::make_shared<CsvExport>(db, id, conn, http10, req->isHead(),
+                                                        connection_header);
+            exporter->Begin(std::move(callback));
         },
         {drogon::Get});
 }

@@ -1,7 +1,9 @@
 #pragma once
 #include <drogon/orm/DbClient.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <ostream>
@@ -36,8 +38,62 @@ drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size
 // The schema version this binary's db/schema.sql produces, recorded in the single-row table
 // schema_version once the file has been applied. BUMP IT WHENEVER db/schema.sql CHANGES
 // (test_db.cpp pins the file's content to this number and fails until both are updated).
-// 2: jobs.pit_summary. 3: forecast_results.external_customer_id + the export index.
+// 2: jobs.pit_summary. 3: forecast_results.external_customer_id + the export index, and
+// schema_version.min_worker_version.
 inline constexpr int kSchemaVersion = 3;
+
+// The oldest worker schema version that may run against a database this binary has migrated.
+// ApplySchema raises schema_version.min_worker_version to it (never lowers it). 3: a worker built
+// for version 2 writes result rows without forecast_results.external_customer_id.
+inline constexpr int kMinWorkerSchemaVersion = 3;
+
+// schema_version's row: version and min_worker_version (both 0 when the table, the row or the
+// min_worker_version column does not exist yet). Plain SELECTs only. Throws on a database error.
+struct SchemaVersions {
+    int version = 0;
+    int min_worker_version = 0;
+};
+SchemaVersions ReadSchemaVersions(drogon::orm::DbClientPtr db);
+
+// Whether a worker built for schema `worker_version` may claim jobs on a database at
+// `versions`: the database is at least that new, and it does not require a newer worker
+// (versions.min_worker_version <= worker_version). WorkerSchemaIncompatibility gives the reason
+// to log ("" when compatible).
+bool WorkerSchemaCompatible(const SchemaVersions& versions, int worker_version);
+std::string WorkerSchemaIncompatibility(const SchemaVersions& versions, int worker_version);
+
+// Where BackfillExportKeys continues: the last (job_id, customer_id) key it handled (the nil
+// uuid pair to start from the beginning).
+struct ExportKeyBackfillCursor {
+    std::string job_id = "00000000-0000-0000-0000-000000000000";
+    std::string customer_id = "00000000-0000-0000-0000-000000000000";
+};
+struct ExportKeyBackfillProgress {
+    int64_t rows_scanned = 0;
+    int64_t rows_updated = 0;
+    int batches = 0;
+    bool complete = false;  // the cursor reached the end of forecast_results
+};
+// Fills forecast_results.external_customer_id (NULL in rows written before schema version 3)
+// from customers, after `cursor`, in batches of batch_rows rows in (job_id, customer_id) order.
+// Each batch is one short autocommit statement over a range of the unique (job_id, customer_id)
+// index, with `pause` between batches. Stops after max_batches batches (0: no limit), when *stop
+// becomes true, or at the end of the table (complete). Advances `cursor`, so a later call
+// resumes where this one stopped. Idempotent: a row already filled is never written again.
+// Progress lines go to `log` when it is not null. Throws on a database error.
+ExportKeyBackfillProgress BackfillExportKeys(drogon::orm::DbClientPtr db,
+                                             ExportKeyBackfillCursor& cursor, int batch_rows,
+                                             int max_batches = 0,
+                                             std::chrono::milliseconds pause =
+                                                 std::chrono::milliseconds(0),
+                                             const std::atomic<bool>* stop = nullptr,
+                                             std::ostream* log = nullptr);
+// api_server's background job (started once the listener is up): returns at once when no row
+// needs the export key (one EXISTS probe), else runs BackfillExportKeys from the start in
+// batches of 5000 rows with 50 ms pauses until complete or *stop. A database error is logged and
+// retried after 30 s. Never throws.
+void RunExportKeyBackfill(drogon::orm::DbClientPtr db, const std::atomic<bool>& stop,
+                          std::ostream& log);
 
 // The version recorded in schema_version, or 0 when that table or its row does not exist yet
 // (a database set up before versioning, or a brand-new one). Plain SELECTs only: takes no lock

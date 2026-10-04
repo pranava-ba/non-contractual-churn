@@ -9,44 +9,103 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
-### 2026-10-04 — C++ SaaS app: stable export for any job size
-- **Problem (measured first).** On a 100,000-customer job in the dev database (425,000 result rows in
-  all), `EXPLAIN (ANALYZE, BUFFERS)` of the export's page query showed two parallel sequential scans
-  (`forecast_results` and `customers`), a hash join and an on-disk sort for every page: 102.7 ms / 66.3 ms /
-  46.3 ms for the first, middle and last page, about 20,000 buffers each. Page cost followed the size of
-  the whole table, not the page. Worse, Drogon's pull stream runs the page fetch on the connection's IO
-  thread and trantor keeps calling it until the socket is full, so with a fast client the export
-  monopolised its IO thread for the whole download: a request landing on that thread waited 1.1 s
-  behind a 1.3-1.7 s export. And a purge of the job's rows mid-export ended the download as a
-  complete-looking short file.
-- **Index-backed keyset (schema version 3).** `forecast_results.external_customer_id` is a copy of the
-  customer's external id, written by the worker in the statement that upserts the customer (legacy rows
-  are backfilled by `db/schema.sql`, then the column is `NOT NULL`). The new index
-  `forecast_results_export_idx (job_id, external_customer_id, customer_id)` serves the page order, and the
-  page query reads only `forecast_results`. Each page runs in its own short transaction with
-  `SET LOCAL enable_sort = off`, so the ordered index range scan is the only plan left whatever the
-  statistics say (without it the planner chose a bitmap scan plus sort of all remaining rows for a job
-  that was not analyzed yet). After: 9.5 / 5.0 / 8.3 ms, 270-505 buffers per page. CSV row order and
-  bytes are identical (same SHA-256 before and after).
-- **No IO-thread starvation.** HTTP/1.1 exports now use Drogon's async stream (`AsyncCsvExport`): pages
-  are fetched with asynchronous queries on a pooled connection per page, formatted on the database
-  client's thread, and handed to the IO thread, which only copies them into the send buffer.
-  Back-pressure: the next page is sent only once the client has drained the connection below 1 MiB
-  (polled every 10 ms), and fetched only after the previous one was sent. Whole 100,000-row export:
-  0.39-0.44 s (was 1.7 s); concurrent probes worst 33 ms (was 1.1 s); a 300 KB/s client peaked at +4 MB
-  working set. HTTP/1.0 clients keep the synchronous pull stream (`Http10CsvExport`).
-- **Completeness check.** The job's rows are counted when the export starts (index-only scan, async) and
-  the export ends as complete only when exactly that many rows were sent. Otherwise (results purged or
-  added mid-export) it fails visibly: no terminating chunk and a closed connection (HTTP/1.1), or the
-  `#ERROR` line (HTTP/1.0). Failure contract, `connection: keep-alive` header and close-after-export
-  behaviour are unchanged.
-- **Tests.** 100,000-row job (`generate_series`, not analyzed): every page's plan touches at most 1.5 x
-  page size rows and the last page at most 3 x the first; the export is byte-correct while `/healthz` and
-  `/jobs/{id}` probes on fresh connections stay under 500 ms. A purge after page 2 fails the download
-  visibly. Other jobs' churn (interleaving customers, results for shared customers, deletes) changes
-  nothing. About 15 s added to the suite.
-- **Deploy note.** Upgrade the worker together with `api_server`: an old worker binary would insert
-  results without the new `NOT NULL` column and its jobs would fail (visibly, never silently).
+### 2026-10-04 — C++ SaaS app: stable export for any job size (revised after review)
+
+**Problem (measured first).** The test job: 100,000 customers in the dev database, 425,000 result rows in all.
+- **Per-page cost.** `EXPLAIN (ANALYZE, BUFFERS)` of the export's page query showed the same plan for every
+  page: two parallel sequential scans (`forecast_results` and `customers`), a hash join and an on-disk sort.
+  The first, middle and last pages took 102.7, 66.3 and 46.3 ms, about 20,000 buffers each. Page cost
+  followed the size of the whole table, not the page.
+- **IO-thread starvation.** Drogon's pull stream runs the page fetch on the connection's IO thread, and
+  trantor keeps calling it until the socket is full. With a fast client, the export held its IO thread for
+  the whole download: a request landing on that thread waited 1.1 s behind a 1.3-1.7 s export.
+- **Silent short files.** A purge of the job's rows mid-export ended the download as a complete-looking
+  short file.
+
+**Index-backed keyset (schema version 3).**
+- `forecast_results.external_customer_id` is a copy of the customer's external id. The worker writes it in
+  the statement that upserts the customer.
+- `forecast_results_export_idx (job_id, external_customer_id, customer_id)` serves the page order.
+- A page is one call of the SQL function `pareto_export_page`. It is a plain statement, not a transaction:
+  Drogon's pool hands a free connection to a waiting transaction before any waiting plain query. An
+  intermediate version ran each page in its own transaction, and a probe then waited 3.8 s behind an
+  export on the single-connection test pool.
+- The function's `SET enable_sort = off` leaves the ordered range scan of the index as the only plan,
+  whatever the statistics say. Without it, the planner chose a bitmap scan plus a sort of all the job's
+  remaining rows for a job that had not been analyzed yet.
+- After: 9.5, 5.0 and 8.3 ms per page in psql. In the test, 487-763 buffers per page as called, and 10,000
+  rows touched per page. CSV row order and bytes are identical (same SHA-256 before and after).
+
+**Two-phase migration.**
+- Applying v3 is metadata-only: it adds the nullable column, the index, the function, and
+  `schema_version.min_worker_version`. It rewrites no row (a test checks that `xmin` and `ctid` stay the
+  same).
+- Rows from before v3 are filled by `BackfillExportKeys`. api_server runs it on a background thread once
+  the listener is up. It works in batches of 5,000 over the `(job_id, customer_id)` index: short
+  autocommit statements with 50 ms pauses. It is idempotent, resumable through its cursor, and logs its
+  progress.
+- Until a job has no NULL key left, its export uses the older join-based page query. The output is
+  byte-identical. The choice is made once, when the export starts.
+- Measured times:
+
+  | Step | 325,000 rows (dev) | 2,000,000 rows (scratch database) |
+  |---|---|---|
+  | Index build | 0.6 s | 2.5 s |
+  | ADD COLUMN | 1 ms | 1 ms |
+  | Backfill | — | 106 s (about 19,000 rows/s) |
+
+- **Very large tables.** Create the index by hand with `CREATE INDEX CONCURRENTLY` before upgrading. The
+  schema apply then finds it already there.
+
+**Storage and write cost.**
+- For 1,000,000 rows, the column and index add 118 MB: 328 MB becomes 446 MB (heap +12 MB, index 106 MB).
+- A worker-style insert of 100,000 rows in 5,000-row statements takes about 17% longer: 3.0 s becomes 3.5 s.
+
+**Mixed-version safety.**
+- api_server raises `schema_version.min_worker_version` to `kMinWorkerSchemaVersion` (3), in the same
+  transaction as the version row. It never lowers it.
+- A worker requires `db.version >= its version >= db.min_worker_version` at startup. It checks again before
+  claiming jobs, with the result cached for 30 s. While incompatible, it claims nothing and logs the reason
+  at every check, so jobs stay queued instead of failing.
+- **v2 binaries predate this guard.** For the v2 to v3 upgrade, the order is: stop all workers, start the
+  new api_server (it migrates), then start the new workers.
+
+**No IO-thread starvation, HTTP/1.1 and HTTP/1.0.** Every export (`CsvExport`) works the same way:
+- It looks up the job status and checks for missing keys asynchronously, counts the rows asynchronously,
+  and fetches every page asynchronously.
+- Pages are formatted on the database client's thread. The IO thread only copies bytes.
+- The response head goes out as a Drogon pass-through response. The body follows on a raw trantor async
+  stream on the same connection: chunk-framed for HTTP/1.1, raw for HTTP/1.0.
+- Back-pressure is 1 MiB, polled every 10 ms.
+- Results:
+  - Whole 100,000-row export: 0.39-0.44 s (was 1.7 s).
+  - Concurrent probes: worst 33 ms (was 1.1 s).
+  - With every page query slowed to 300 ms (test hook): probes worst about 0.4 s over HTTP/1.1 and 1.0.
+  - 12 concurrent 20,000-row exports: done in 1.1 s, worst probe 0.6 s.
+  - A 300 KB/s client: +4 MB peak working set.
+- Drogon's own stream responses cannot do this. The pull stream monopolises the IO thread. The async
+  stream always appends the terminating chunk, and Drogon refuses it for HTTP/1.0.
+
+**Completeness check.**
+- The job's rows are counted when the export starts. The export ends as complete only if exactly that many
+  rows were sent.
+- Otherwise it fails visibly: the chunked body ends without its terminating chunk (HTTP/1.1), or with the
+  `#ERROR` line (HTTP/1.0), and the connection is shut down.
+- A failure before the first page is still a 500, and an unknown or unfinished job a 404.
+- Export responses no longer carry `date` or `server` headers.
+
+**Tests.**
+- 100,000-row job, not analyzed: the function body touches at most 1.5 x page size rows per page. The call
+  as sent uses at most 2,000 buffers. The last page costs at most 3 x the first.
+- Byte-correct exports over HTTP/1.1 and HTTP/1.0 with a 300 ms page delay, while probes stay under 1 s.
+  Before the fix, the probes stalled for the whole export.
+- A purge mid-export fails visibly over HTTP/1.1 and HTTP/1.0.
+- Other jobs' churn changes nothing.
+- Legacy rows use the join path with identical bytes. The backfill works in partial batches, then resumes,
+  is idempotent (same `xmin`), and switches the job to the index path.
+- The worker gate and loop leave a job queued while incompatible. Compatibility branches are covered, and
+  `min_worker_version` is never lowered.
+- A load test runs 12 concurrent exports.
 
 ### 2026-10-04 — C++ SaaS app: locale-independent lock-timeout detection
 - **Problem.** `ApplySchemaWithRetry` decided whether to retry by finding "lock timeout" in the error text.

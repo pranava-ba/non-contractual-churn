@@ -16,6 +16,7 @@
 #include <drogon/orm/Exception.h>
 
 #include "pareto_nbd/db.hpp"
+#include "job_cleanup.hpp"
 #include "scoped_env.hpp"
 
 TEST_CASE("ConnectDb connects and ApplySchema seeds the default business", "[db]") {
@@ -111,7 +112,7 @@ TEST_CASE("db/schema.sql is pinned to kSchemaVersion", "[db][schema]") {
     // When this fails you changed db/schema.sql: bump kSchemaVersion in db.hpp (so existing
     // databases get the change applied) and then update both numbers below.
     constexpr int kPinnedVersion = 3;
-    constexpr uint64_t kPinnedHash = 16061704474742437960ULL;
+    constexpr uint64_t kPinnedHash = 16345480513107980534ULL;
     INFO("schema.sql FNV-1a (CR-stripped): " << SchemaFileHash() << "ULL");
     REQUIRE(pareto_nbd::kSchemaVersion == kPinnedVersion);
     REQUIRE(SchemaFileHash() == kPinnedHash);
@@ -489,4 +490,108 @@ TEST_CASE("CurrentSchemaVersion follows the connection's search_path", "[db][sch
     scoped->execSqlSync("INSERT INTO schema_version VALUES (1, 42)");
     REQUIRE(pareto_nbd::CurrentSchemaVersion(scoped) == 42);
     REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
+    // A schema_version table from before min_worker_version existed reads as minimum 0.
+    const auto versions = pareto_nbd::ReadSchemaVersions(scoped);
+    REQUIRE(versions.version == 42);
+    REQUIRE(versions.min_worker_version == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ops hardening 2, Task 2 fixes: mixed-version safety and a metadata-only v3 migration.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("WorkerSchemaCompatible: database at least as new, and not requiring a newer worker",
+          "[db][schema][compat]") {
+    using pareto_nbd::SchemaVersions;
+    using pareto_nbd::WorkerSchemaCompatible;
+    // A new worker against an old database: refused.
+    REQUIRE_FALSE(WorkerSchemaCompatible(SchemaVersions{2, 0}, 3));
+    REQUIRE(pareto_nbd::WorkerSchemaIncompatibility(SchemaVersions{2, 0}, 3).find("out of date") !=
+            std::string::npos);
+    // An old worker against a database whose api_server raised the minimum above it: refused.
+    REQUIRE_FALSE(WorkerSchemaCompatible(SchemaVersions{3, 3}, 2));
+    REQUIRE_FALSE(WorkerSchemaCompatible(SchemaVersions{4, 4}, 3));
+    REQUIRE(pareto_nbd::WorkerSchemaIncompatibility(SchemaVersions{4, 4}, 3).find("too old") !=
+            std::string::npos);
+    // Equal: fine.
+    REQUIRE(WorkerSchemaCompatible(SchemaVersions{3, 3}, 3));
+    REQUIRE(pareto_nbd::WorkerSchemaIncompatibility(SchemaVersions{3, 3}, 3).empty());
+    // A newer database whose minimum still admits this worker: fine.
+    REQUIRE(WorkerSchemaCompatible(SchemaVersions{5, 3}, 3));
+    REQUIRE(WorkerSchemaCompatible(SchemaVersions{5, 0}, 3));
+}
+
+TEST_CASE("ApplySchema records min_worker_version and never lowers it", "[db][schema][compat]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    auto v = pareto_nbd::ReadSchemaVersions(db);
+    REQUIRE(v.version == pareto_nbd::kSchemaVersion);
+    REQUIRE(v.min_worker_version == pareto_nbd::kMinWorkerSchemaVersion);
+    REQUIRE(pareto_nbd::WorkerSchemaCompatible(v, pareto_nbd::kSchemaVersion));
+
+    // A newer api_server raised the minimum: this binary's worker is refused, and re-applying
+    // this binary's schema does not lower it again.
+    db->execSqlSync("UPDATE schema_version SET min_worker_version = $1 WHERE id = 1",
+                    pareto_nbd::kSchemaVersion + 1);
+    SetRecordedVersion(db, 0);
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    v = pareto_nbd::ReadSchemaVersions(db);
+    REQUIRE(v.min_worker_version == pareto_nbd::kSchemaVersion + 1);
+    REQUIRE_FALSE(pareto_nbd::WorkerSchemaCompatible(v, pareto_nbd::kSchemaVersion));
+    db->execSqlSync("UPDATE schema_version SET min_worker_version = $1 WHERE id = 1",
+                    pareto_nbd::kMinWorkerSchemaVersion);
+    REQUIRE(pareto_nbd::WorkerSchemaCompatible(pareto_nbd::ReadSchemaVersions(db),
+                                               pareto_nbd::kSchemaVersion));
+}
+
+TEST_CASE("Applying schema v3 to a v2 database rewrites no existing result row",
+          "[db][schema][export-key]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    const std::string job_id = cleanup.Track(
+        db->execSqlSync("INSERT INTO jobs (business_id, status, upload_path) "
+                        "VALUES ($1::uuid, 'done', 'x') RETURNING id",
+                        pareto_nbd::kDefaultBusinessId)[0]["id"]
+            .as<std::string>());
+    db->execSqlSync(
+        "INSERT INTO customers (business_id, external_customer_id, first_seen_job_id) "
+        "SELECT $1::uuid, 'mig-' || $2::text || '-' || g, $2::uuid FROM generate_series(1, 6) g",
+        pareto_nbd::kDefaultBusinessId, job_id);
+    // Half the rows as written before v3 (no export key), half as a v3 worker writes them.
+    db->execSqlSync(
+        "INSERT INTO forecast_results (job_id, customer_id, external_customer_id, "
+        "expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params) "
+        "SELECT $1::uuid, c.id, CASE WHEN right(c.external_customer_id, 1)::int <= 3 THEN NULL "
+        "ELSE c.external_customer_id END, 1, 1, 1, 1, 1, '{}'::jsonb "
+        "FROM customers c WHERE c.first_seen_job_id = $1::uuid",
+        job_id);
+    auto snapshot = [&] {
+        std::string out;
+        for (const auto& r : db->execSqlSync(
+                 "SELECT xmin::text AS x, ctid::text AS t, "
+                 "coalesce(external_customer_id, '<null>') AS e FROM forecast_results "
+                 "WHERE job_id = $1::uuid ORDER BY customer_id",
+                 job_id)) {
+            out += r["x"].as<std::string>() + "/" + r["t"].as<std::string>() + "/" +
+                   r["e"].as<std::string>() + "\n";
+        }
+        return out;
+    };
+    const std::string before = snapshot();
+    REQUIRE(before.find("<null>") != std::string::npos);
+
+    SetRecordedVersion(db, 2);  // as if this database were still at v2
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
+    // Same row versions in the same places, NULLs still NULL: the migration only touched
+    // metadata (the backfill fills them later, outside the schema transaction).
+    REQUIRE(snapshot() == before);
+    auto nullable = db->execSqlSync(
+        "SELECT is_nullable FROM information_schema.columns WHERE table_name = "
+        "'forecast_results' AND column_name = 'external_customer_id' "
+        "AND table_schema = current_schema()");
+    REQUIRE(nullable[0]["is_nullable"].as<std::string>() == "YES");
 }

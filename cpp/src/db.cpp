@@ -1,6 +1,7 @@
 #include "pareto_nbd/db.hpp"
 
 #include <drogon/orm/Exception.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -50,6 +51,119 @@ int CurrentSchemaVersion(drogon::orm::DbClientPtr db) {
     if (!exists[0]["present"].as<bool>()) return 0;
     auto rows = db->execSqlSync("SELECT version FROM schema_version WHERE id = 1");
     return rows.empty() ? 0 : rows[0]["version"].as<int>();
+}
+
+SchemaVersions ReadSchemaVersions(drogon::orm::DbClientPtr db) {
+    SchemaVersions v;
+    auto exists = db->execSqlSync(
+        "SELECT to_regclass('schema_version') IS NOT NULL AS present");
+    if (!exists[0]["present"].as<bool>()) return v;
+    // row_to_json: a database migrated before min_worker_version existed simply has no such key.
+    auto rows =
+        db->execSqlSync("SELECT row_to_json(s)::text AS j FROM schema_version s WHERE id = 1");
+    if (rows.empty()) return v;
+    const auto j = nlohmann::json::parse(rows[0]["j"].as<std::string>());
+    v.version = j.value("version", 0);
+    v.min_worker_version = j.value("min_worker_version", 0);
+    return v;
+}
+
+bool WorkerSchemaCompatible(const SchemaVersions& versions, int worker_version) {
+    return versions.version >= worker_version && worker_version >= versions.min_worker_version;
+}
+
+std::string WorkerSchemaIncompatibility(const SchemaVersions& versions, int worker_version) {
+    if (versions.version < worker_version) {
+        return "schema is out of date (database version " + std::to_string(versions.version) +
+               ", this worker needs " + std::to_string(worker_version) +
+               "): start the new api_server first";
+    }
+    if (worker_version < versions.min_worker_version) {
+        return "this worker is too old for the database (worker schema version " +
+               std::to_string(worker_version) + ", the database requires at least " +
+               std::to_string(versions.min_worker_version) +
+               "): not claiming jobs, upgrade the worker";
+    }
+    return "";
+}
+
+ExportKeyBackfillProgress BackfillExportKeys(drogon::orm::DbClientPtr db,
+                                             ExportKeyBackfillCursor& cursor, int batch_rows,
+                                             int max_batches, std::chrono::milliseconds pause,
+                                             const std::atomic<bool>* stop, std::ostream* log) {
+    ExportKeyBackfillProgress progress;
+    while (max_batches <= 0 || progress.batches < max_batches) {
+        if (stop != nullptr && stop->load()) break;
+        // One short statement: the next batch_rows keys of the unique (job_id, customer_id)
+        // index after the cursor, and the NULL rows among them filled from customers.
+        auto r = db->execSqlSync(
+            "WITH batch AS ("
+            " SELECT job_id, customer_id FROM forecast_results"
+            " WHERE (job_id, customer_id) > ($1::uuid, $2::uuid)"
+            " ORDER BY job_id, customer_id LIMIT $3::int),"
+            " upd AS ("
+            " UPDATE forecast_results fr SET external_customer_id = c.external_customer_id"
+            " FROM batch b, customers c"
+            " WHERE fr.job_id = b.job_id AND fr.customer_id = b.customer_id"
+            " AND c.id = fr.customer_id AND fr.external_customer_id IS NULL"
+            " RETURNING 1),"
+            " last AS (SELECT job_id, customer_id FROM batch"
+            " ORDER BY job_id DESC, customer_id DESC LIMIT 1) "
+            "SELECT (SELECT count(*) FROM batch) AS scanned, (SELECT count(*) FROM upd) AS updated,"
+            " (SELECT job_id::text FROM last) AS last_job,"
+            " (SELECT customer_id::text FROM last) AS last_customer",
+            cursor.job_id, cursor.customer_id, batch_rows);
+        const int64_t scanned = r[0]["scanned"].as<int64_t>();
+        progress.rows_scanned += scanned;
+        progress.rows_updated += r[0]["updated"].as<int64_t>();
+        ++progress.batches;
+        if (scanned > 0) {
+            cursor.job_id = r[0]["last_job"].as<std::string>();
+            cursor.customer_id = r[0]["last_customer"].as<std::string>();
+        }
+        if (scanned < batch_rows) {
+            progress.complete = true;
+            break;
+        }
+        if (log != nullptr && progress.batches % 100 == 0) {
+            *log << "export key backfill: " << progress.rows_scanned << " rows scanned, "
+                 << progress.rows_updated << " filled so far\n" << std::flush;
+        }
+        if (pause.count() > 0) std::this_thread::sleep_for(pause);
+    }
+    return progress;
+}
+
+void RunExportKeyBackfill(drogon::orm::DbClientPtr db, const std::atomic<bool>& stop,
+                          std::ostream& log) {
+    ExportKeyBackfillCursor cursor;
+    while (!stop.load()) {
+        try {
+            auto pending = db->execSqlSync(
+                "SELECT EXISTS (SELECT 1 FROM forecast_results "
+                "WHERE external_customer_id IS NULL) AS pending");
+            if (!pending[0]["pending"].as<bool>()) return;
+            log << "export key backfill: filling forecast_results.external_customer_id for rows "
+                   "written before schema version 3 (in the background)\n"
+                << std::flush;
+            const auto p = BackfillExportKeys(db, cursor, 5000, 0, std::chrono::milliseconds(50),
+                                              &stop, &log);
+            if (p.complete) {
+                log << "export key backfill: done (" << p.rows_updated << " rows filled)\n"
+                    << std::flush;
+                return;
+            }
+        } catch (const std::exception& e) {
+            try {
+                log << "export key backfill: " << e.what() << " (retrying in 30 s)\n"
+                    << std::flush;
+            } catch (...) {
+            }
+            for (int i = 0; i < 300 && !stop.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    }
 }
 
 namespace {
@@ -182,10 +296,13 @@ void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path
         // Recorded in the same transaction: the version exists exactly when the schema does.
         // GREATEST keeps a newer version a newer api_server already recorded.
         ExecWithSqlState(trans,
-                         "INSERT INTO schema_version (id, version) VALUES (1, " +
-                             std::to_string(kSchemaVersion) +
+                         "INSERT INTO schema_version (id, version, min_worker_version) VALUES (1, " +
+                             std::to_string(kSchemaVersion) + ", " +
+                             std::to_string(kMinWorkerSchemaVersion) +
                              ") ON CONFLICT (id) DO UPDATE SET version = "
-                             "GREATEST(schema_version.version, EXCLUDED.version)");
+                             "GREATEST(schema_version.version, EXCLUDED.version), "
+                             "min_worker_version = GREATEST(schema_version.min_worker_version, "
+                             "EXCLUDED.min_worker_version)");
         // Leave nothing behind on the pooled connection.
         trans->execSqlSync("DROP FUNCTION pg_temp.pareto_try_exec(text)");
     } catch (...) {

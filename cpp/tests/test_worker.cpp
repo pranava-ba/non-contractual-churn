@@ -1907,3 +1907,68 @@ TEST_CASE("schema.sql locks jobs before forecast_results (worker transaction loc
         REQUIRE(code.rfind(jobs_stmt) < first_results_lock);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Ops hardening 2, Task 2 fixes: mixed-version safety. A worker re-checks the database's schema
+// row before claiming jobs (cached for the recheck interval) and claims nothing while it is
+// incompatible, so the jobs stay queued for a matching worker instead of failing.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("WorkerSchemaGate caches the schema check and refuses when incompatible",
+          "[worker][compat]") {
+    int reads = 0;
+    pareto_nbd::SchemaVersions db_versions{3, 3};
+    bool throw_on_read = false;
+    auto reader = [&] {
+        ++reads;
+        if (throw_on_read) throw std::runtime_error("database down");
+        return db_versions;
+    };
+
+    pareto_nbd::WorkerSchemaGate cached(reader, 3, std::chrono::seconds(30));
+    REQUIRE(cached.MayClaim());
+    db_versions = {3, 4};  // a newer api_server raised the minimum...
+    REQUIRE(cached.MayClaim());  // ...unseen until the recheck interval has passed
+    REQUIRE(reads == 1);
+
+    reads = 0;
+    pareto_nbd::WorkerSchemaGate every_time(reader, 3, std::chrono::milliseconds(0));
+    REQUIRE_FALSE(every_time.MayClaim());  // too old for the database: stop claiming
+    db_versions = {2, 0};
+    REQUIRE_FALSE(every_time.MayClaim());  // database older than the worker
+    db_versions = {4, 3};
+    REQUIRE(every_time.MayClaim());  // newer database that still admits this worker
+    throw_on_read = true;
+    REQUIRE_FALSE(every_time.MayClaim());  // cannot tell: do not claim
+    REQUIRE(reads == 4);
+}
+
+TEST_CASE("RunWorkerLoop claims nothing while the schema gate refuses", "[worker][compat]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db) { SKIP("Postgres not reachable"); }
+    if (!redis) { SKIP("Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    pareto_nbd::LocalDiskStorage storage("./data/test_worker_uploads");
+    std::string job_id = InsertJobWithMode(db, cleanup, "uploads/never-read.csv", "fast");
+    REQUIRE(pareto_nbd::EnqueueJob(redis, job_id, pareto_nbd::kTestJobQueueKey));
+
+    // This worker is built for version 3, the database demands at least 4.
+    pareto_nbd::WorkerSchemaGate gate(
+        [] { return pareto_nbd::SchemaVersions{4, 4}; }, 3, std::chrono::milliseconds(0));
+    std::atomic<bool> stop{false};
+    std::thread t([&] {
+        pareto_nbd::RunWorkerLoop(redis, db, storage, pareto_nbd::kTestJobQueueKey, stop, 1,
+                                  &gate);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    stop = true;
+    t.join();
+
+    // Untouched: still queued in the database and still on the queue.
+    REQUIRE(JobStatus(db, job_id) == "queued");
+    auto popped = pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestJobQueueKey);
+    REQUIRE(popped.has_value());
+    REQUIRE(*popped == job_id);
+}

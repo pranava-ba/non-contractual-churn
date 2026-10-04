@@ -1,6 +1,7 @@
 #include <drogon/drogon.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -121,6 +122,17 @@ int main() {
     drogon::app().addListener(listen_host, listen_port);
     std::cout << "api_server: listening on " << listen_host << ":" << listen_port << " with "
               << threads << " IO threads" << std::endl;
+    // Rows written before schema version 3 get their export key in the background, in small
+    // batches, once the listener is up: startup never waits for it, and their jobs export
+    // through the older join-based page query until it is done (see BackfillExportKeys).
+    std::atomic<bool> backfill_stop{false};
+    std::thread backfill;
+    drogon::app().registerBeginningAdvice([&] {
+        backfill = std::thread(
+            [&] { pareto_nbd::RunExportKeyBackfill(db, backfill_stop, std::cerr); });
+    });
     drogon::app().run();
+    backfill_stop = true;
+    if (backfill.joinable()) backfill.join();
     return 0;
 }

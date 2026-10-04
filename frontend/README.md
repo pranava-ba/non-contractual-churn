@@ -34,6 +34,29 @@ refuses to start ("schema is out of date ... start api_server first") until the 
 version. **Upgrade order:** stop all old workers, start the new `api_server`, then start the new
 workers.
 
+**Mixed versions (schema version 3).** `schema_version` also records `min_worker_version`, the oldest
+worker schema version allowed to run (raised, never lowered, by each `api_server` that applies the
+schema). A worker re-reads it before claiming jobs, at most every 30 s, and while it is too old (or the
+database is older than the worker) it claims nothing and logs the reason at every check, so jobs stay
+queued instead of failing. Binaries built for schema version 2 predate this guard: for the v2 -> v3
+upgrade the order above is required (a v2 worker left running would write results without the export
+key).
+
+**v3 migration and backfill.** Applying v3 only adds the nullable column
+`forecast_results.external_customer_id` and the index `forecast_results_export_idx`. It rewrites no
+row. Building the index holds a SHARE lock on `forecast_results`, which blocks result writes but not
+reads. Measured: 0.6 s for 325,000 rows, 2.5 s for 2,000,000 rows. Rows written before v3 then get
+their key from `api_server`'s background backfill after it starts listening. The backfill runs in
+batches of 5,000 rows, short autocommit statements with 50 ms pauses, and it resumes after a restart.
+Measured: about 19,000 rows/s, 106 s for 2,000,000 rows. Until a job's rows are all filled, its
+export uses the older join-based page query, with identical bytes. **Very large tables:** before
+upgrading, run `CREATE INDEX CONCURRENTLY forecast_results_export_idx ON forecast_results (job_id,
+external_customer_id, customer_id)` by hand. It cannot run inside a transaction and blocks no
+writes. Then the schema apply only adds the column and finds the index already there.
+**Cost of the new key:** on a 1,000,000-row table the column and index add 118 MB (328 -> 446 MB;
+heap +12 MB, index 106 MB). Inserting a 100,000-row job in 5,000-row statements takes about 17%
+longer (3.0 s -> 3.5 s).
+
 **Database privilege.** To apply the schema, `api_server`'s role needs the `TEMPORARY` privilege
 on the database. PUBLIC has it by default, so this only matters if you revoked it. Each schema
 statement runs through a temporary PL/pgSQL function, `pg_temp.pareto_try_exec`, which reports
@@ -103,12 +126,19 @@ libc++ >= 17 (MSVC 2022 works).
   of 10,000 entries whatever the job or table size. Measured on a 100,000-row job in a table of
   425,000 results: 5-9 ms and about 270-500 buffers per page (first, middle and last page alike),
   where each page used to scan both whole tables (46-100 ms, about 20,000 buffers). The whole
-  export took 0.39-0.44 s instead of 1.7 s, with byte-identical output.
-- **Never starves the server.** HTTP/1.1 exports fetch each page asynchronously (pooled connection
-  per page) and pause when the client has not drained 1 MiB yet, so a slow client costs bounded
-  memory (+4 MB peak for a 300 KB/s download) and no IO thread ever waits on the database: during a
+  export took 0.39-0.44 s instead of 1.7 s, with byte-identical output. A job that still has rows
+  from before schema version 3 (key not yet backfilled) is exported with the older join-based page
+  query: same bytes, but the cost of each page grows with the job.
+- **Never starves the server.** Every export (HTTP/1.1 and HTTP/1.0) fetches its pages with
+  asynchronous queries, one plain statement per page on a pooled connection. Even the job lookup is
+  asynchronous. It pauses while the client has not drained 1 MiB, so a slow client costs bounded
+  memory (+4 MB peak for a 300 KB/s download). No IO thread ever waits on the database. During a
   100,000-row export other requests took at most 33 ms (they used to stall up to 1.1 s on the
-  export's IO thread). HTTP/1.0 exports keep the old pull model.
+  export's IO thread). With every page query slowed to 300 ms they still took at most about 0.4 s
+  (one page query ahead of them on the test server's single connection).
+- **Response headers.** The response head is a pass-through response: `content-type`,
+  `connection`, and for HTTP/1.1 `transfer-encoding: chunked`. There are no `date` or `server`
+  headers. The body follows on the same connection. A `HEAD` request gets the head with no body.
 - **Never a complete-looking wrong file.** The job's result rows are counted when the export starts;
   if a different number was sent (results purged or added mid-export), the download fails as above.
 

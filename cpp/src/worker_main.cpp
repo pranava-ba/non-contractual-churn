@@ -44,13 +44,14 @@ int main() {
     // Only api_server applies db/schema.sql. A worker that ran against an older schema would
     // write to columns that do not exist yet (or, mixed with old workers, resurrect jobs), so it
     // refuses to start until api_server has brought the schema up to this binary's version.
+    // The same check (plus "is this worker too old for the database", min_worker_version) runs
+    // again before claiming jobs, at most every 30 s (WorkerSchemaGate in StartLanesInto): a
+    // worker overtaken by a newer api_server's migration stops claiming instead of failing jobs.
     try {
-        if (!pareto_nbd::SchemaIsCurrent(db)) {
-            pareto_nbd::LogLine("worker: schema is out of date (database version " +
-                                std::to_string(pareto_nbd::CurrentSchemaVersion(db)) +
-                                ", this worker needs " +
-                                std::to_string(pareto_nbd::kSchemaVersion) +
-                                "): start api_server first");
+        const auto versions = pareto_nbd::ReadSchemaVersions(db);
+        if (!pareto_nbd::WorkerSchemaCompatible(versions, pareto_nbd::kSchemaVersion)) {
+            pareto_nbd::LogLine("worker: " + pareto_nbd::WorkerSchemaIncompatibility(
+                                                 versions, pareto_nbd::kSchemaVersion));
             return 1;
         }
     } catch (const std::exception& e) {

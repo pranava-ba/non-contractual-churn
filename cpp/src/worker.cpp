@@ -799,14 +799,48 @@ void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
     }
 }
 
+WorkerSchemaGate::WorkerSchemaGate(Reader reader, int worker_version,
+                                   std::chrono::milliseconds recheck)
+    : reader_(std::move(reader)), worker_version_(worker_version), recheck_(recheck) {}
+
+bool WorkerSchemaGate::MayClaim() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (checked_ && now - checked_at_ < recheck_) return allowed_;
+    checked_ = true;
+    checked_at_ = now;
+    try {
+        const SchemaVersions versions = reader_();
+        allowed_ = WorkerSchemaCompatible(versions, worker_version_);
+        if (!allowed_) {
+            LogLine("worker: " + WorkerSchemaIncompatibility(versions, worker_version_) +
+                    " (rechecking in " + std::to_string(recheck_.count() / 1000) + " s)");
+        }
+    } catch (const std::exception& e) {
+        allowed_ = false;
+        LogLine(std::string("worker: could not check the schema version, not claiming jobs: ") +
+                e.what());
+    }
+    return allowed_;
+}
+
 void RunWorkerLoop(drogon::nosql::RedisClientPtr redis, drogon::orm::DbClientPtr db,
                    UploadStorage& storage, const std::string& queue_key,
-                   const std::atomic<bool>& stop, int poll_timeout_seconds) {
+                   const std::atomic<bool>& stop, int poll_timeout_seconds,
+                   WorkerSchemaGate* gate) {
     while (!stop.load()) {
         // Last line of defence: ProcessOneJob is documented never to throw, but an unexpected
         // exception from any iteration (dequeue included) must cost at most that one job,
         // never the thread.
         try {
+            if (gate != nullptr && !gate->MayClaim()) {
+                // Incompatible schema: claim nothing, the job stays queued for a worker that
+                // matches the database.
+                for (int i = 0; i < poll_timeout_seconds * 5 && !stop.load(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+                continue;
+            }
             auto job_id = DequeueJob(redis, poll_timeout_seconds, queue_key);
             if (!job_id) { continue; }
             LogLine("worker[" + queue_key + "]: processing job " + *job_id);
@@ -847,12 +881,14 @@ bool StartLanesInto(std::vector<std::thread>& out, const LaneCounts& counts,
         }
         clients.push_back(redis);
     }
+    // One mixed-version guard for all lanes (one schema_version read per 30 s at most).
+    auto gate = std::make_shared<WorkerSchemaGate>([db] { return ReadSchemaVersions(db); });
     out.reserve(out.size() + static_cast<size_t>(total));  // emplace_back then never reallocates
     for (int i = 0; i < total; ++i) {
         std::string queue = i < counts.fast ? fast_queue_key : slow_queue_key;
         out.emplace_back([redis = clients[static_cast<size_t>(i)], db, &storage,
-                          queue = std::move(queue), &stop, poll_timeout_seconds] {
-            RunWorkerLoop(redis, db, storage, queue, stop, poll_timeout_seconds);
+                          queue = std::move(queue), &stop, poll_timeout_seconds, gate] {
+            RunWorkerLoop(redis, db, storage, queue, stop, poll_timeout_seconds, gate.get());
         });
     }
     return true;
