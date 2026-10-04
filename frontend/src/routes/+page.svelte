@@ -1,5 +1,6 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
+  import { onMount } from 'svelte';
   import { api, ApiError } from '$lib/api';
   import { validateFile } from '$lib/csvHeader';
   import Dropzone from '$lib/components/Dropzone.svelte';
@@ -30,6 +31,27 @@
     if (check.ok) file = f;
   }
 
+  const SAMPLE_URL = '/cdnow_sample.csv';
+  let sampleError = $state('');
+
+  // Loads the bundled CDNOW sample as if the user had picked the file.
+  async function loadSample() {
+    sampleError = '';
+    try {
+      const res = await fetch(SAMPLE_URL);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      await onselect(new File([blob], 'cdnow_sample.csv', { type: 'text/csv' }));
+    } catch {
+      sampleError = 'Could not load the sample data.';
+    }
+  }
+
+  // The tutorial's last step sends people here as /?sample=1.
+  onMount(() => {
+    if (new URLSearchParams(window.location.search).get('sample') === '1') void loadSample();
+  });
+
   async function submit() {
     if (!file) return;
     busy = true;
@@ -52,6 +74,13 @@
 </p>
 
 <Dropzone {onselect} disabled={busy} />
+
+<p class="sample">
+  No file handy?
+  <button type="button" class="link" onclick={loadSample} disabled={busy}>Try the sample data</button>
+  (6,919 purchases, 2,357 customers: the CDNOW CD-store data).
+</p>
+{#if sampleError}<p class="errors" role="alert">{sampleError}</p>{/if}
 
 {#if problems.length}
   <ul class="errors" role="alert">
@@ -115,6 +144,18 @@
   }
   .note {
     color: var(--warn);
+  }
+  .sample {
+    color: var(--muted);
+  }
+  .link {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--accent);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
   }
   .ready {
     margin-top: 1rem;

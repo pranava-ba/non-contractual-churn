@@ -119,3 +119,11 @@ target_compile_definitions(unit_tests PRIVATE
 )
 include(CTest)
 add_test(NAME unit_tests COMMAND unit_tests)
+
+# ParetoNBD.exe: the one-click launcher of a packaged install (see launcher/launcher.cpp and
+# packaging/). Pure Win32, statically linked CRT, so it runs on a machine with nothing installed.
+if(WIN32)
+    add_executable(ParetoNBD launcher/launcher.cpp)
+    set_property(TARGET ParetoNBD PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_link_libraries(ParetoNBD PRIVATE ws2_32 bcrypt shell32)
+endif()

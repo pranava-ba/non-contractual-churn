@@ -123,4 +123,37 @@ describe('upload page', () => {
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/between 1 and 14/);
   });
+  it('loads the bundled sample dataset on request and lets the user forecast it', async () => {
+    const csv = 'customer_id,transaction_date,amount\n1,1997-01-01,29.33\n';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(csv, { status: 200 }));
+    uploadCsv.mockResolvedValue({ job_id: 'job-sample' });
+    render(Page);
+    await fireEvent.click(screen.getByRole('button', { name: /try the sample data/i }));
+    expect(fetchSpy).toHaveBeenCalledWith('/cdnow_sample.csv');
+    expect(await screen.findByText(/cdnow_sample\.csv/)).toBeInTheDocument();
+    await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
+    await waitFor(() => expect(uploadCsv).toHaveBeenCalled());
+    expect((uploadCsv.mock.calls[0][0] as File).name).toBe('cdnow_sample.csv');
+    fetchSpy.mockRestore();
+  });
+
+  it('says so when the sample cannot be loaded', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('nope', { status: 404 }));
+    render(Page);
+    await fireEvent.click(screen.getByRole('button', { name: /try the sample data/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/could not load the sample/i);
+    fetchSpy.mockRestore();
+  });
+
+  it('loads the sample straight away when opened as /?sample=1', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('customer_id,transaction_date\n1,1997-01-01\n', { status: 200 }));
+    window.history.pushState({}, '', '/?sample=1');
+    render(Page);
+    expect(await screen.findByText(/cdnow_sample\.csv/)).toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledWith('/cdnow_sample.csv');
+    window.history.pushState({}, '', '/');
+    fetchSpy.mockRestore();
+  });
 });

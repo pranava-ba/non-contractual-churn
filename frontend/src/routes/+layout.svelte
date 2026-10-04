@@ -1,9 +1,12 @@
 <script lang="ts">
+  import HelpTour from '$lib/components/HelpTour.svelte';
+
   let { children } = $props();
 </script>
 
 <header class="bar">
   <a href="/" class="brand">CLV Forecasts</a>
+  <HelpTour />
 </header>
 <main>{@render children()}</main>
 
@@ -16,7 +19,7 @@
     margin: 0; background: var(--bg); color: var(--fg);
     font: 16px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif;
   }
-  .bar { background: var(--card); border-bottom: 1px solid var(--line); padding: 0.75rem 1.5rem; }
+  .bar { background: var(--card); border-bottom: 1px solid var(--line); padding: 0.75rem 1.5rem; display: flex; align-items: center; justify-content: space-between; }
   .brand { font-weight: 600; color: var(--fg); text-decoration: none; }
   main { max-width: 72rem; margin: 0 auto; padding: 1.5rem; }
 </style>

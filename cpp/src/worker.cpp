@@ -607,9 +607,13 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
     const auto model = std::make_shared<std::unique_ptr<AmortizedModel>>();
     const ParamFitter fit_amortized = [model](const CustomerFeatures& c) {
         if (!*model) {
-            *model = std::make_unique<AmortizedModel>(
-                std::string(PROJECT_MODELS_DIR) + "/amortizer_mlp.onnx",
-                std::string(PROJECT_MODELS_DIR) + "/amortizer_scalers.json");
+            // PARETO_MODELS_DIR lets a packaged install keep the models next to its binaries
+            // (the compile-time directory is the source tree of the machine that built it).
+            const char* env_dir = std::getenv("PARETO_MODELS_DIR");
+            const std::string dir =
+                (env_dir != nullptr && *env_dir != '\0') ? env_dir : PROJECT_MODELS_DIR;
+            *model = std::make_unique<AmortizedModel>(dir + "/amortizer_mlp.onnx",
+                                                      dir + "/amortizer_scalers.json");
             g_amortized_model_loads.fetch_add(1);
         }
         auto a = (*model)->predict(cohort_features(c.x, c.t_x, c.T_cal));
