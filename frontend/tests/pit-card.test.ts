@@ -68,6 +68,13 @@ describe('PitCard', () => {
     expect(m[1]).not.toBe(m[2]);
   });
 
+  it('says "just above" when ks exceeds the limit by less than the display precision', () => {
+    render(PitCard, { props: { pit: pit({ ks: 0.068 + 1e-9, ks_critical_5pct: 0.068, n: 400, calibrated: false }), intervalMethod: 'parametric' } });
+    const text = screen.getByText(/miscalibrated/).textContent!;
+    expect(text).toMatch(/just above the allowed 0\.068000/);
+    expect(text).not.toMatch(/vs/);
+  });
+
   it('states the expected count per bar for screen readers', () => {
     render(PitCard, { props: { pit: pit({ n: 150 }), intervalMethod: 'conformal' } });
     expect(screen.getByText(/expected about 15 per bar if calibrated/)).toBeInTheDocument();

@@ -9,16 +9,17 @@
   const MIN_VERDICT_N = 100;
   const verdict = $derived(pit !== null && pit.n >= MIN_VERDICT_N);
 
-  // Two decimals, unless that would make KS and the critical value look equal next to a different verdict.
-  function fmtKs(ks: number, crit: number): [string, string] {
-    for (let d = 2; d < 6; d++) {
+  // "KS x vs y allowed" with two decimals, adding precision (up to 6) if rounding would make the two look equal
+  // next to a different verdict; if even that fails (ks barely above the limit), say so in words.
+  function ksPhrase(ks: number, crit: number): string {
+    for (let d = 2; d <= 6; d++) {
       const a = ks.toFixed(d);
       const b = crit.toFixed(d);
-      if (a !== b || ks === crit) return [a, b];
+      if (a !== b || ks === crit) return `KS ${a} vs ${b} allowed`;
     }
-    return [ks.toFixed(6), crit.toFixed(6)];
+    return `KS ${ks.toFixed(6)} (just above the allowed ${crit.toFixed(6)})`;
   }
-  const ksText = $derived(pit ? fmtKs(pit.ks, pit.ks_critical_5pct) : (['', ''] as [string, string]));
+  const ksText = $derived(pit ? ksPhrase(pit.ks, pit.ks_critical_5pct) : '');
   const perBar = $derived(pit ? Number((pit.n / 10).toFixed(1)) : 0);
 </script>
 
@@ -37,7 +38,7 @@
         <p class="verdict ok">Forecasts look well calibrated on your earlier history.</p>
       {:else}
         <p class="verdict bad">
-          Forecasts are miscalibrated on your earlier history (KS {ksText[0]} vs {ksText[1]} allowed).{intervalMethod ===
+          Forecasts are miscalibrated on your earlier history ({ksText}).{intervalMethod ===
           'conformal'
             ? ' The CLV range is corrected for this when set to Calibrated.'
             : ''}
@@ -46,7 +47,7 @@
     {/if}
     <p class="muted">
       Based on {pit.n} customers; expected about {perBar} per bar if calibrated.{verdict && pit.calibrated
-        ? ` KS ${ksText[0]} vs ${ksText[1]} allowed.`
+        ? ` ${ksText}.`
         : ''}
     </p>
     <p class="muted">

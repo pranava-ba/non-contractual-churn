@@ -51,12 +51,12 @@ job queue and job-status cache between the API and workers.
   diagnostic, P(active) histogram) via **ECharts** (through a Svelte
   wrapper), plus a sortable/filterable per-customer table (expected
   purchases, P(alive), CLV point + interval). *(The PIT/calibration
-  diagnostic is no longer deferred: it uses the PITs of the conformal backtest and is shown
-  when that backtest ran, as a 10-bin histogram with a KS verdict. It describes the fast estimator fitted on the earlier
-  window, so for
-  MCMC-fitted jobs it reflects the model family's calibration, not that exact fit.
-  CLV intervals follow the upload's
-  `interval_mode`: `auto` (calibrated when the history allows, else model-based),
+  diagnostic is no longer deferred: it uses the PITs of the conformal
+  backtest and is shown when that backtest ran, as a 10-bin histogram with a
+  KS verdict. It describes the fast estimator fitted on the earlier window, so
+  for MCMC-fitted jobs it reflects the model family's calibration, not that
+  exact fit. CLV intervals follow the upload's `interval_mode`: `auto`
+  (calibrated when the history allows, else model-based),
   `conformal` (calibrated by a temporal backtest of the upload itself),
   `parametric` (model-based predictive quantiles, uncalibrated) or `none`
   (point CLV only). The job reports the method actually used. See
