@@ -21,7 +21,7 @@ describe('PitCard', () => {
     render(PitCard, { props: { pit: null, intervalMethod: null } });
     expect(
       screen.getByText(
-        'Calibration check needs at least 26 weeks of earlier history and 100 customers, and the CLV range set to Automatic or Calibrated.'
+        /^Calibration check needs at least 26 weeks of earlier history and 100 customers, and the CLV range set to Automatic or Calibrated\. It is also skipped for very large uploads or if the backtest could not run/
       )
     ).toBeInTheDocument();
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
@@ -62,10 +62,21 @@ describe('PitCard', () => {
     expect(screen.queryByText(/corrected for this/)).not.toBeInTheDocument();
   });
 
+  it('shows differing numbers next to a miscalibrated verdict even when they round alike', () => {
+    render(PitCard, { props: { pit: pit({ ks: 0.0705, ks_critical_5pct: 0.068, n: 400, calibrated: false }), intervalMethod: 'parametric' } });
+    const m = screen.getByText(/miscalibrated/).textContent!.match(/KS ([\d.]+) vs ([\d.]+) allowed/)!;
+    expect(m[1]).not.toBe(m[2]);
+  });
+
+  it('states the expected count per bar for screen readers', () => {
+    render(PitCard, { props: { pit: pit({ n: 150 }), intervalMethod: 'conformal' } });
+    expect(screen.getByText(/expected about 15 per bar if calibrated/)).toBeInTheDocument();
+  });
+
   it('explains how to read the histogram', () => {
     render(PitCard, { props: { pit: pit(), intervalMethod: 'conformal' } });
     expect(screen.getByText(/flat histogram means well calibrated/i)).toBeInTheDocument();
-    expect(screen.getByText(/U shape means intervals too narrow/i)).toBeInTheDocument();
-    expect(screen.getByText(/hump means too wide/i)).toBeInTheDocument();
+    expect(screen.getByText(/U shape means forecasts too confident/i)).toBeInTheDocument();
+    expect(screen.getByText(/hump means not confident enough/i)).toBeInTheDocument();
   });
 });

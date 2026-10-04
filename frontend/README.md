@@ -138,6 +138,7 @@ Environment variables:
 
 ## Known gaps
 
-- No PIT/calibration diagnostic: it needs a held-out future, which production uploads do not have.
-- CLV intervals are shown only when the API reports them (`has_clv_interval`); the worker does not
-  yet fit a conformal interval, so today the table shows point CLV only.
+- The calibration check describes the fast estimator fitted on the earlier window, so for MCMC-fitted jobs it
+  reflects calibration of the model family on your data, not of that exact fit.
+- The CLV range is shown only when the API reports it (`has_clv_interval`): it is absent when the CLV
+  range is set to none, the upload has no spend data, or the interval could not be computed.
