@@ -1,6 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { onMount } from 'svelte';
+  import { LOAD_SAMPLE_EVENT, SAMPLE_URL } from '$lib/sample';
   import { api, ApiError } from '$lib/api';
   import { validateFile } from '$lib/csvHeader';
   import Dropzone from '$lib/components/Dropzone.svelte';
@@ -31,7 +32,6 @@
     if (check.ok) file = f;
   }
 
-  const SAMPLE_URL = '/cdnow_sample.csv';
   let sampleError = $state('');
 
   // Loads the bundled CDNOW sample as if the user had picked the file.
@@ -50,6 +50,9 @@
   // The tutorial's last step sends people here as /?sample=1.
   onMount(() => {
     if (new URLSearchParams(window.location.search).get('sample') === '1') void loadSample();
+    const onRequest = () => void loadSample();
+    window.addEventListener(LOAD_SAMPLE_EVENT, onRequest);
+    return () => window.removeEventListener(LOAD_SAMPLE_EVENT, onRequest);
   });
 
   async function submit() {

@@ -110,8 +110,9 @@ async function main() {
   // CSRF-style guards (audit I7): an upload not declared as text/csv is refused, and a refit
   // the browser marks as cross-site never gets the X-Pareto-Client header from the proxy.
   const plain = await fetch(`${base}/api/uploads`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: csv });
-  if (plain.status !== 415) fail(`text/plain upload should be 415, got ${plain.status}`);
-  ok('text/plain upload rejected with 415');
+  // 415 from the API (dev server); the production web server's own cross-site form check answers 403 first.
+  if (plain.status !== 415 && plain.status !== 403) fail(`text/plain upload should be 415 or 403, got ${plain.status}`);
+  ok(`text/plain upload rejected with ${plain.status}`);
   const crossSite = await fetch(`${base}/api/jobs/${job_id}/refit`, {
     method: 'POST',
     headers: { origin: 'http://evil.example', 'x-pareto-client': 'ui' }

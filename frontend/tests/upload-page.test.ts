@@ -156,4 +156,13 @@ describe('upload page', () => {
     window.history.pushState({}, '', '/');
     fetchSpy.mockRestore();
   });
+  it('loads the sample when asked by the tutorial while already open', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('customer_id,transaction_date\n1,1997-01-01\n', { status: 200 }));
+    render(Page);
+    window.dispatchEvent(new CustomEvent('pnbd-load-sample'));
+    expect(await screen.findByText(/cdnow_sample\.csv/)).toBeInTheDocument();
+    fetchSpy.mockRestore();
+  });
 });

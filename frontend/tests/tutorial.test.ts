@@ -72,9 +72,25 @@ describe('HelpTour (first-run tutorial)', () => {
       expect(screen.getByTestId('tutorial-step')).toHaveTextContent(`Step ${n} of 5`);
     }
     expect(screen.queryByRole('button', { name: /^next$/i })).toBeNull();
+    // On the upload page itself the page is asked directly (navigating to the same route would
+    // not re-run its start-up check).
+    const asked = vi.fn();
+    window.addEventListener('pnbd-load-sample', asked);
+    await fireEvent.click(screen.getByRole('button', { name: /try the sample data/i }));
+    window.removeEventListener('pnbd-load-sample', asked);
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(goto).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('from another page the sample button navigates to the upload page with the request', async () => {
+    window.history.pushState({}, '', '/jobs/abc');
+    render(HelpTour);
+    await screen.findByRole('dialog');
+    for (let n = 2; n <= 5; n++) await fireEvent.click(screen.getByRole('button', { name: /^next$/i }));
     await fireEvent.click(screen.getByRole('button', { name: /try the sample data/i }));
     expect(goto).toHaveBeenCalledWith('/?sample=1');
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    window.history.pushState({}, '', '/');
   });
 
   it('still opens when localStorage is unavailable', async () => {

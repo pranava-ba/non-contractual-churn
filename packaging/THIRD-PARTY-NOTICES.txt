@@ -1,0 +1,26 @@
+THIRD-PARTY SOFTWARE AND DATA INCLUDED IN THIS PACKAGE
+=====================================================
+
+This package bundles the following programs unmodified. Each is used under its own licence;
+the licence texts are in the folders named below or at the project sites.
+
+PostgreSQL 16 (folder pg\)            PostgreSQL Licence        https://www.postgresql.org/about/licence/
+                                      (EnterpriseDB binary distribution)
+Redis 5.0 for Windows (redis\)        BSD 3-Clause              https://github.com/tporadowski/redis
+Node.js (node\)                       MIT and others            https://github.com/nodejs/node/blob/main/LICENSE
+Python 3.13 (python\)                 Python Software Foundation Licence   https://docs.python.org/3/license.html
+NumPy, SciPy, pandas (python\Lib)     BSD 3-Clause              https://numpy.org, https://scipy.org, https://pandas.pydata.org
+ONNX Runtime, ONNX, Protobuf (bin\)   MIT / Apache-2.0 / BSD    https://onnxruntime.ai
+Apache Arrow (bin\)                   Apache-2.0                https://arrow.apache.org
+Drogon, Trantor (bin\)                MIT                       https://github.com/drogonframework/drogon
+Boost, OpenSSL, libpq, zlib, ...      their respective licences (see vcpkg port documentation)
+SvelteKit, Svelte, ECharts, undici    MIT / Apache-2.0          see frontend\node_modules\*\LICENSE
+Microsoft Visual C++ runtime (bin\)   Microsoft redistributable terms
+
+Sample data (sample\cdnow_sample.csv)
+  The CDNOW sample: purchases of a 1/10th systematic sample of the CDNOW cohort of 23,570
+  customers who made their first purchase in Q1 1997, as used in
+  Fader, P. S. and Hardie, B. G. S. (2001), "Forecasting Repeat Sales at CDNOW: A Case Study",
+  Interfaces 31(3), S94-S107. Obtained from the authors' data page; the file states no
+  redistribution terms, so confirm them with the authors before distributing this package
+  beyond evaluation. Customer ids are the sample's own numbering.

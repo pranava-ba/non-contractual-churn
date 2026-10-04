@@ -1,6 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { onMount } from 'svelte';
+  import { LOAD_SAMPLE_EVENT } from '$lib/sample';
   import Tutorial from './Tutorial.svelte';
 
   const KEY = 'pnbd.tutorial.hidden';
@@ -38,7 +39,12 @@
     wasOpen = open;
   });
 
-  const tryTheSample = () => goto('/?sample=1');
+  // On the upload page, ask it to load the sample (navigating to /?sample=1 from / would reuse the
+  // page and never run its start-up check); from any other page, go there with the request.
+  function tryTheSample() {
+    if (window.location.pathname === '/') window.dispatchEvent(new CustomEvent(LOAD_SAMPLE_EVENT));
+    else void goto('/?sample=1');
+  }
 </script>
 
 <button type="button" class="help" onclick={() => (open = true)} aria-label="Open the tutorial">Help</button>
