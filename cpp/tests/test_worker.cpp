@@ -1596,6 +1596,12 @@ TEST_CASE("a conformal job reaped mid-run never exposes a PIT summary", "[worker
     std::string status;
     REQUIRE(PitSummaryOf(db, id, &status) == "<null>");
     REQUIRE(status == "failed");
+    // It was the reaper that failed it, and the worker's whole result transaction (results,
+    // done flip, PIT summary) rolled back.
+    const JobSnapshot s = Snapshot(db, id);
+    REQUIRE(s.error_reason == pareto_nbd::kWorkerInterruptedReason);
+    REQUIRE(s.error_reason == "worker interrupted, please resubmit");
+    REQUIRE(s.results == 0);
 }
 
 TEST_CASE("ComputeCohortForecast gives identical rows with a precomputed P(alive)",

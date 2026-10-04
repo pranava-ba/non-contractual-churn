@@ -470,8 +470,24 @@ constexpr const char* kCloseAfterExportHeader = "x-pareto-close-after-export";
 }  // namespace
 
 nlohmann::json PitSummaryResponse(const nlohmann::json& stored) {
-    const double ks = stored.at("ks").get<double>();
-    const double crit = stored.at("ks_critical_5pct").get<double>();
+    // Anything but the shape PitSummaryJson writes is reported as null, never passed through.
+    if (!stored.is_object()) return nullptr;
+    const auto bins = stored.find("bins");
+    const auto n = stored.find("n");
+    const auto ks_it = stored.find("ks");
+    const auto crit_it = stored.find("ks_critical_5pct");
+    if (bins == stored.end() || n == stored.end() || ks_it == stored.end() ||
+        crit_it == stored.end()) {
+        return nullptr;
+    }
+    if (!bins->is_array() || bins->size() != static_cast<size_t>(kPitBins)) return nullptr;
+    for (const auto& b : *bins) {
+        if (!b.is_number_integer() || b.get<int64_t>() < 0) return nullptr;
+    }
+    if (!n->is_number_integer() || n->get<int64_t>() < 0) return nullptr;
+    if (!ks_it->is_number() || !crit_it->is_number()) return nullptr;
+    const double ks = ks_it->get<double>();
+    const double crit = crit_it->get<double>();
     return nlohmann::json{{"bins", stored.at("bins")},
                           {"n", stored.at("n").get<int64_t>()},
                           {"ks", ks},

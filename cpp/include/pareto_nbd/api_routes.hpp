@@ -101,6 +101,8 @@ drogon::HttpResponsePtr JsonResponse(const nlohmann::json& body, drogon::HttpSta
 
 // The "pit" object of GET /jobs/{id}/summary from a stored jobs.pit_summary (PitSummaryJson):
 // bins, n, ks and ks_critical_5pct copied through, plus calibrated = ks <= ks_critical_5pct.
+// JSON null when `stored` is not that shape: bins must be an array of exactly kPitBins
+// non-negative integers, n a non-negative integer, ks and ks_critical_5pct numbers.
 nlohmann::json PitSummaryResponse(const nlohmann::json& stored);
 
 // Decides whether a failed refit INSERT for source_job_id means "a refit is already pending"

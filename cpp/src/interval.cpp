@@ -1,6 +1,7 @@
 #include "pareto_nbd/interval.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -42,6 +43,9 @@ std::string ToString(IntervalMethod m) {
 namespace {
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// SetPitSummaryEnabledForTest's switch.
+std::atomic<bool> g_pit_summary_enabled{true};
 
 // Closed-form P(alive) per customer, NaN where the forecast is unavailable (same rule as the
 // worker: ForecastOverflowError, plus the cohort-level pre-filter for x == 0 customers).
@@ -147,6 +151,7 @@ std::optional<std::vector<double>> BacktestPits(const std::string& csv_path,
         auto p = randomized_pit(sel, y, tie);
         pits.insert(pits.end(), p.begin(), p.end());
     }
+    ClipPitsToUnitInterval(pits);
     if (pits.size() < kMinCalibrationCustomers) {
         why = "too few scorable customers (" + std::to_string(pits.size()) +
               ") to calibrate against";
@@ -184,6 +189,15 @@ CountIntervals Quantiles(const ParetoNbdParams& params, const CustomerFeatures& 
 }
 
 }  // namespace
+
+void ClipPitsToUnitInterval(std::vector<double>& pits) {
+    for (double& u : pits) {
+        if (u < 0.0) u = 0.0;
+        else if (u > 1.0) u = 1.0;  // NaN fails both comparisons and is left as is
+    }
+}
+
+void SetPitSummaryEnabledForTest(bool enabled) { g_pit_summary_enabled.store(enabled); }
 
 PitSummary SummarizePits(const std::vector<double>& pits) {
     if (pits.empty()) throw std::invalid_argument("SummarizePits: no PITs");
@@ -255,10 +269,12 @@ CountIntervals ComputeCountIntervals(IntervalMode mode, const std::string& csv_p
                                                  IntervalMethod::Conformal, *cohort_alive);
                     // The calibration diagnostic: the same raw (pre-warp) PITs, summarized. Read
                     // only, after the band is built, and a failure here only drops the summary.
-                    try {
-                        r.pit = SummarizePits(*pits);
-                    } catch (const std::exception&) {
-                        r.pit.reset();
+                    if (g_pit_summary_enabled.load()) {
+                        try {
+                            r.pit = SummarizePits(*pits);
+                        } catch (const std::exception&) {
+                            r.pit.reset();
+                        }
                     }
                     return r;
                 }

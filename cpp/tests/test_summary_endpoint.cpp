@@ -292,6 +292,64 @@ TEST_CASE("PitSummaryResponse adds calibrated = ks <= ks_critical_5pct", "[api][
     REQUIRE(pareto_nbd::PitSummaryResponse(eq)["calibrated"] == true);
 }
 
+TEST_CASE("PitSummaryResponse is null for a stored value of the wrong shape", "[api][summary][pit]") {
+    const nlohmann::json good{{"bins", {1, 1, 1, 1, 1, 1, 1, 1, 1, 1}}, {"n", 10}, {"ks", 0.05},
+                              {"ks_critical_5pct", 0.43}};
+    REQUIRE(pareto_nbd::PitSummaryResponse(good).is_object());
+    auto with = [&](const char* key, nlohmann::json v) {
+        nlohmann::json j = good;
+        j[key] = std::move(v);
+        return j;
+    };
+    auto without = [&](const char* key) {
+        nlohmann::json j = good;
+        j.erase(key);
+        return j;
+    };
+    const std::vector<nlohmann::json> bad{
+        nlohmann::json(nullptr), nlohmann::json::array(), nlohmann::json("x"), nlohmann::json(3),
+        without("bins"), without("n"), without("ks"), without("ks_critical_5pct"),
+        with("bins", nlohmann::json::array()),                            // 0 bins
+        with("bins", {1, 1, 1, 1, 1, 1, 1, 1, 1}),                        // 9 bins
+        with("bins", {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}),                  // 11 bins
+        with("bins", {1, 1, 1, 1, 1, 1, 1, 1, 1, 1.5}),                   // non-integer
+        with("bins", {1, 1, 1, 1, 1, 1, 1, 1, 1, "1"}),                   // string
+        with("bins", {1, 1, 1, 1, 1, 1, 1, 1, 1, -1}),                    // negative
+        with("bins", "1,1,1,1,1,1,1,1,1,1"),
+        with("n", -1), with("n", 10.5), with("n", "10"), with("n", nullptr),
+        with("ks", "0.05"), with("ks", nullptr), with("ks_critical_5pct", "x"),
+    };
+    for (const auto& j : bad) {
+        INFO(j.dump());
+        nlohmann::json r;
+        REQUIRE_NOTHROW(r = pareto_nbd::PitSummaryResponse(j));
+        REQUIRE(r.is_null());
+    }
+}
+
+TEST_CASE("summary reports pit: null for a malformed stored PIT summary", "[api][summary][pit]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+
+    for (const char* stored : {R"({"bins":[1,2,3],"n":6,"ks":0.1,"ks_critical_5pct":0.5})",
+                               R"({"bins":[1,1,1,1,1,1,1,1,1,1],"n":"ten","ks":0.1,"ks_critical_5pct":0.5})",
+                               R"([1,2,3])", R"("text")"}) {
+        INFO(stored);
+        std::string job_id = MakeDoneJob(db, cleanup);
+        db->execSqlSync("UPDATE jobs SET pit_summary = $2::jsonb WHERE id = $1::uuid", job_id,
+                        std::string(stored));
+        AddRow(db, job_id, 0, 1.0, 0.55, 10.0, 8.0, 12.0, "ok");
+        auto response = GetSummary(job_id);
+        REQUIRE(response->getStatusCode() == drogon::k200OK);
+        auto body = nlohmann::json::parse(response->getBody());
+        REQUIRE(body.contains("pit"));
+        REQUIRE(body["pit"].is_null());
+        REQUIRE(body["n_customers"] == 1);
+    }
+}
+
 TEST_CASE("summary serves the stored PIT summary, or null when there is none",
           "[api][summary][pit]") {
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);

@@ -36,6 +36,17 @@ All notable changes to this project are documented here. The format is based on
 - **`api_server` schema-failure message.** The "a long-running transaction may be holding the tables" hint
   is appended only when the failure was a lock timeout (`IsLockTimeoutError`); a missing schema file or an
   SQL error is reported as itself (`SchemaApplyFailureMessage`, unit-tested).
+- **Review fixes (2026-10-04).** The backtest now clips its PITs to [0,1] (`ClipPitsToUnitInterval`, as
+  the Python original's `np.clip(u, 0, 1)`). `randomized_pit`'s `below + tie * at` can round a hair past
+  1, which would have made `SummarizePits` throw and silently drop the summary, and would have put a
+  value outside [0,1] into the warp's calibration set. `PitSummaryResponse` returns `null` for a stored
+  value of the wrong shape (bins not exactly 10 non-negative integers, n not a non-negative integer, ks or
+  the critical value not numbers) instead of passing it through. New tests cover:
+  - values within one ulp of every bin edge (some of which naive `floor(10u)` bins wrongly)
+  - a hand-computed KS anchor
+  - a test seam (`SetPitSummaryEnabledForTest`) that proves the conformal band is identical with the
+    summary switched off
+  - the reaped job's `error_reason` and the absence of results
 
 ### 2026-10-03 — C++ SaaS app hardening (final-review re-review minors)
 - **Schema retry only on lock timeouts.** `ApplySchemaWithRetry` retries only Postgres lock_not_available

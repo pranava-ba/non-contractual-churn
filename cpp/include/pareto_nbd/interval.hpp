@@ -49,6 +49,17 @@ struct PitSummary {
 // Pure. Throws std::invalid_argument on empty input or any value that is NaN or outside [0,1].
 PitSummary SummarizePits(const std::vector<double>& pits);
 
+// Clips every PIT to [0,1] in place (NaN is left as is). randomized_pit computes
+// below + tie * at, which floating-point rounding can push a hair past 1 (or, in principle, 0):
+// the backtest applies this to its PITs before they are used for the warp and the summary, as
+// the Python original does (np.clip(u, 0, 1)).
+void ClipPitsToUnitInterval(std::vector<double>& pits);
+
+// Test seam (never used in production): when false, ComputeCountIntervals skips SummarizePits
+// entirely (pit stays nullopt), so a test can prove the intervals are the same with and without
+// the summary. Default true. Process-wide, not thread-safe against concurrent interval runs.
+void SetPitSummaryEnabledForTest(bool enabled);
+
 struct CountIntervals {
     IntervalMethod method = IntervalMethod::None;
     std::string note;  // non-empty when the result is not what was asked for

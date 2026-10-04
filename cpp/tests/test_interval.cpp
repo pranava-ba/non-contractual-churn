@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <ios>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -341,6 +342,60 @@ TEST_CASE("SummarizePits bins PITs into 10 equal bins with 1.0 in the last bin",
     REQUIRE(s.ks_critical_5pct == 1.36 / std::sqrt(static_cast<double>(u.size())));
 }
 
+TEST_CASE("SummarizePits puts values within an ulp of a bin edge in the right bin",
+          "[interval][pit]") {
+    struct Case { double u; int bin; };
+    const std::vector<Case> cases{
+        {std::nextafter(0.1, 0.0), 0}, {0.1, 1},
+        {std::nextafter(0.3, 0.0), 2}, {0.3, 3}, {0.1 * 3, 3},  // 0.30000000000000004
+        {std::nextafter(0.7, 0.0), 6}, {0.7, 7}, {std::nextafter(0.7, 1.0), 7},
+        {std::nextafter(0.9, 0.0), 8}, {0.9, 9}, {std::nextafter(0.9, 1.0), 9},
+        {std::nextafter(1.0, 0.0), 9}, {1.0, 9}, {0.0, 0}, {std::nextafter(0.0, 1.0), 0},
+    };
+    // The cases must really exercise the edge correction: for some of them the naive
+    // floor(u * 10) lands in the wrong bin (u * 10 rounds across the edge).
+    int naive_wrong = 0;
+    for (const Case& c : cases) {
+        INFO("u = " << std::hexfloat << c.u << std::defaultfloat << " expected bin " << c.bin);
+        // The expected bin agrees with the [k/10, (k+1)/10) definition on these doubles.
+        REQUIRE(c.u >= static_cast<double>(c.bin) / 10.0);
+        if (c.bin < 9) REQUIRE(c.u < static_cast<double>(c.bin + 1) / 10.0);
+        const PitSummary s = SummarizePits({c.u});
+        std::vector<int64_t> want(10, 0);
+        want[static_cast<size_t>(c.bin)] = 1;
+        REQUIRE(s.bins == want);
+        const int naive = (std::min)(static_cast<int>(std::floor(c.u * 10.0)), 9);
+        if (naive != c.bin) ++naive_wrong;
+    }
+    REQUIRE(naive_wrong > 0);
+}
+
+TEST_CASE("SummarizePits KS matches a hand-computed value", "[interval][pit]") {
+    // Sorted {0.2, 0.9}, n = 2: i=1 -> max(0.5-0.2, 0.2-0) = 0.3, i=2 -> max(1-0.9, 0.9-0.5) = 0.4.
+    const PitSummary s = SummarizePits({0.9, 0.2});
+    REQUIRE(std::fabs(s.ks - 0.4) < 1e-15);
+    // A single PIT u: KS = max(1 - u, u).
+    REQUIRE(std::fabs(SummarizePits({0.25}).ks - 0.75) < 1e-15);
+}
+
+TEST_CASE("ClipPitsToUnitInterval clips rounding drift so the summary is never dropped",
+          "[interval][pit]") {
+    const double over = std::nextafter(1.0, 2.0);  // 1.0000000000000002
+    std::vector<double> u{over, -1e-17, 0.5, 0.0, 1.0};
+    REQUIRE_THROWS_AS(SummarizePits(u), std::invalid_argument);  // unclipped: rejected
+    ClipPitsToUnitInterval(u);
+    REQUIRE(u == std::vector<double>{1.0, 0.0, 0.5, 0.0, 1.0});
+    const PitSummary s = SummarizePits(u);
+    REQUIRE(s.n == 5);
+    REQUIRE(s.bins[0] == 2);
+    REQUIRE(s.bins[5] == 1);
+    REQUIRE(s.bins[9] == 2);
+    // NaN is not "clipped" into range: it stays NaN and is still rejected.
+    std::vector<double> nan{std::nan("")};
+    ClipPitsToUnitInterval(nan);
+    REQUIRE(std::isnan(nan[0]));
+}
+
 TEST_CASE("SummarizePits KS matches a brute-force computation on random PITs", "[interval][pit]") {
     std::mt19937_64 rng(4242);
     std::uniform_real_distribution<double> unif(0.0, 1.0);
@@ -434,22 +489,30 @@ TEST_CASE("the PIT summary is null whenever the backtest did not produce PITs", 
     REQUIRE_FALSE(thrown.pit.has_value());
 }
 
-TEST_CASE("conformal intervals equal the pre-PIT-summary computation", "[interval][pit]") {
-    // The conformal band is apply_conformal_warp(raw PITs, ...) of the same simulations: the
-    // summary is computed on a copy and must never feed back into the warp. Pin it against the
-    // misspecified-model behaviour: a run whose PITs are far from uniform still yields the
-    // same band twice and a non-calibrated summary.
+TEST_CASE("conformal intervals are identical with the PIT summary disabled; a misspecified "
+          "model fails the KS check",
+          "[interval][pit]") {
+    // The summary is computed after the band is built, from the same PITs, and must never feed
+    // back into the warp: the band with SummarizePits switched off (test seam) is identical.
     TempFile f("interval_pit_misspec.csv");
     WriteSyntheticCsv(f.path, 2000, 23);
     const CustomerFeatures full = ingest_csv(f.path);
     const CustomerFeatures cohort1 = ingest_csv(f.path, ShiftIsoDate(full.as_of_date, -182));
     const ParetoNbdParams bad{kTrue.r, kTrue.alpha * 10.0, kTrue.s, kTrue.beta};
     const ParamFitter fitter = [bad](const CustomerFeatures&) { return bad; };
+    struct EnableOnExit {
+        ~EnableOnExit() { SetPitSummaryEnabledForTest(true); }
+    } restore;
+    SetPitSummaryEnabledForTest(false);
+    auto without = ComputeCountIntervals(IntervalMode::Conformal, f.path, cohort1, bad, fitter, 26.0);
+    SetPitSummaryEnabledForTest(true);
     auto a = ComputeCountIntervals(IntervalMode::Conformal, f.path, cohort1, bad, fitter, 26.0);
-    auto b = ComputeCountIntervals(IntervalMode::Conformal, f.path, cohort1, bad, fitter, 26.0);
+    REQUIRE(without.method == IntervalMethod::Conformal);
+    REQUIRE_FALSE(without.pit.has_value());  // the seam really skipped the summary
     REQUIRE(a.method == IntervalMethod::Conformal);
-    REQUIRE(a.lower == b.lower);
-    REQUIRE(a.upper == b.upper);
+    REQUIRE(a.note == without.note);
+    REQUIRE(a.lower == without.lower);
+    REQUIRE(a.upper == without.upper);
     REQUIRE(a.pit.has_value());
     INFO("ks " << a.pit->ks << " crit " << a.pit->ks_critical_5pct);
     REQUIRE(a.pit->ks > a.pit->ks_critical_5pct);  // under-predicting model: PITs pile up near 1
