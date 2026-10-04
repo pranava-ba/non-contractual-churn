@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <chrono>
 #include <drogon/orm/DbClient.h>
 
 #include <chrono>
@@ -110,19 +112,27 @@ std::vector<JobFiles> DeleteJobRows(drogon::orm::DbClient& db,
 // is left. Never throws (a storage or database error is logged and reported as false).
 bool RemoveJobFiles(drogon::orm::DbClientPtr db, UploadStorage& storage, const JobFiles& files);
 
+// What ReleaseJobFiles did.
+enum class ReleaseOutcome {
+    kReleased,     // the files were deleted now
+    kNothingToDo,  // unknown job, not finished, or already released (by another sweep or a user)
+    kFailed        // a file could not be removed or the database failed (logged; retried later)
+};
 // Deletes the files of one finished (done or failed) job whose files are not deleted yet and
 // records it: files_deleted_at = now(), mcmc_draws_path = NULL. The job row and its results stay.
-// Returns true when the files were deleted now, false when there was nothing to do (unknown job,
-// not finished, already deleted) or a file could not be removed (logged, files_deleted_at stays
-// NULL so the sweep retries). Never throws.
-bool ReleaseJobFiles(drogon::orm::DbClientPtr db, UploadStorage& storage,
-                     const std::string& job_id) noexcept;
+// files_deleted_at is set BEFORE the files are removed (see the .cpp for why); when a file cannot
+// be removed it is cleared again and files_expire_at is pushed an hour back, so a stuck job does
+// not keep the head of every sweep. Never throws.
+ReleaseOutcome ReleaseJobFiles(drogon::orm::DbClientPtr db, UploadStorage& storage,
+                               const std::string& job_id) noexcept;
 
 enum class DeleteJobOutcome { kDeleted, kNotFound, kBusy };
 // Deletes everything of one job: refuses (kBusy, nothing changed) while it is queued or running,
-// kNotFound for an unknown id, else deletes its rows with DeleteJobRows in ONE transaction (the
-// job row is locked first) and, once that committed, its files with RemoveJobFiles (best effort:
-// a file that cannot be removed is logged). Throws on a database error (nothing deleted).
+// kNotFound for an unknown id, else deletes its rows with DeleteJobRows and its files with
+// RemoveJobFiles in ONE transaction (the job row is locked first). The files go before the commit:
+// a file that cannot be removed rolls the deletion back (an exception), so a deleted job never
+// leaves files behind. A failed attempt (deadlock, file problem) is retried twice. Throws when
+// all attempts fail (nothing deleted).
 DeleteJobOutcome DeleteJobData(drogon::orm::DbClientPtr db, UploadStorage& storage,
                                const std::string& job_id);
 
@@ -131,6 +141,10 @@ struct RetentionSweepOptions {
     // did not create in a shared database.
     std::vector<std::string> only_job_ids;
     size_t batch_limit = kRetentionSweepBatch;
+    // The sweep stops starting new jobs once `stop` is set or `time_budget` has passed, so it
+    // never holds the reaper thread (which also reaps and requeues) for long.
+    const std::atomic<bool>* stop = nullptr;
+    std::chrono::seconds time_budget{30};
 };
 struct RetentionSweepResult {
     int files_released = 0;  // jobs whose files were deleted

@@ -9,6 +9,44 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-04 — C++ SaaS app: model-parameter posterior, and fixes from a code review of the retention work
+
+**New: the MCMC posterior is used.** Until now the saved draws were written and never read.
+- `src/mcmc_cli.py` also writes a posterior summary of r, alpha, s and beta (mean, sd, 5% and 95% quantiles).
+- The worker stores it in `jobs.param_summary` in the done-flip statement (schema version 6). An amortized
+  fit has no posterior, so it stores NULL.
+- `GET /jobs/{id}/summary` serves it as `params` (null for an amortized fit, an older job, or a stored value
+  of the wrong shape: `PosteriorSummaryOrNull` validates it).
+- The dashboard shows a "Model parameters" card for MCMC jobs: the four parameters with 90% ranges, and the
+  typical purchase rate (r / alpha per week) and mean lifetime (beta / (s - 1) weeks, only when s > 1).
+
+**Fixed (review findings, all in the new retention code).**
+- **Files outliving a deleted job.** `DeleteJobData` committed the row deletion and then removed the files,
+  so a file that could not be removed (a Windows reader) was left behind for good with no row to find it by.
+  The files are now removed inside the transaction, before the commit; a problem rolls the whole deletion
+  back and the job is still there to retry. A failed attempt (file problem or deadlock) is tried twice more.
+- **Deadlock risk.** The deletion locked `forecast_results` before `customers`, the reverse of the worker's
+  order. It now locks the job, then the customers it first saw (in id order), then the results.
+- **Sweep blocking the reaper.** The retention sweep shares the reaper thread with the lease and requeue
+  sweeps. It now stops starting new jobs after 30 s or when the worker is stopping.
+- **A stuck job starving the batch.** The due-files query ordered by id, so 500 jobs with unremovable files
+  would take every sweep's whole batch. Jobs are now taken most overdue first, and a job whose files cannot
+  be removed is pushed back an hour.
+- **Shared upload leaked.** A source job and its refit released at the same moment could each see the other as
+  still holding the shared upload and neither removed it. `files_deleted_at` is now set before the files are
+  removed, so the last one to look sees the other as released.
+- **Refit racing a release.** The refit INSERT now also requires `files_deleted_at IS NULL` (409 otherwise).
+- **IO thread.** `DELETE /jobs/{id}` ran on the connection's IO thread; it now runs on its own thread and
+  answers 500 with a retry message if nothing could be deleted.
+- **Upload page ignored the server's default.** It always sent `retention_days=30`. The new default choice,
+  "standard period", sends nothing, so an operator's `PARETO_UPLOAD_RETENTION_DAYS` applies.
+- Not changed: the reported `VCPKG_PROVIDED_FORTRAN` in the overlay triplet is a verbatim copy of the stock
+  triplet's line, not an addition.
+- Tests: 298 cases / 18,840 assertions pass (5 new retention tests, 2 posterior validators, worker and
+  summary coverage), 143 frontend tests, live smoke passes. A deadlock found on the way: the delete
+  transaction holds the pool's only connection, so the shared-upload check inside it must use the
+  transaction (it does).
+
 ### 2026-10-04 — C++ SaaS app: overlay triplet removes the ONNX "Schema error" noise
 
 - **Cause.** The vcpkg `onnxruntime` port requires the `onnx` port to be built with

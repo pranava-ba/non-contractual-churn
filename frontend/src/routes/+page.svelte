@@ -12,10 +12,14 @@
   let busy = $state(false);
   let fitMode = $state<FitMode>('auto');
   let intervalMode = $state<IntervalMode>('auto');
-  // '7' | '30' | '90' keep the upload that many days; 'delete' removes it once the forecast is ready.
-  let retentionChoice = $state('30');
-  const retention = (): Retention =>
-    retentionChoice === 'delete' ? { mode: 'delete' } : { mode: 'keep', days: Number(retentionChoice) };
+  // 'default' sends nothing, so the server applies its own default period (an operator may have
+  // set any); '7' | '30' | '90' keep the upload that many days (the server rejects a number above
+  // its maximum with a message); 'delete' removes it once the forecast is ready.
+  let retentionChoice = $state('default');
+  const retention = (): Retention | undefined => {
+    if (retentionChoice === 'default') return undefined;
+    return retentionChoice === 'delete' ? { mode: 'delete' } : { mode: 'keep', days: Number(retentionChoice) };
+  };
 
   async function onselect(f: File) {
     file = null;
@@ -85,6 +89,7 @@
     <label class="precision">
       Data retention
       <select bind:value={retentionChoice} disabled={busy}>
+        <option value="default">Keep my uploaded file for the standard period (lets you re-run the high-precision refit)</option>
         <option value="7">Keep my uploaded file for 7 days (lets you re-run the high-precision refit)</option>
         <option value="30">Keep my uploaded file for 30 days (lets you re-run the high-precision refit)</option>
         <option value="90">Keep my uploaded file for 90 days (lets you re-run the high-precision refit)</option>

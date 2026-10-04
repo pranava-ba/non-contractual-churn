@@ -2140,13 +2140,19 @@ TEST_CASE("a file that cannot be deleted never fails the job, and the sweep retr
     REQUIRE(row.results == 3);
     REQUIRE(stuck.Exists(key));
     REQUIRE(row.deleted_null);    // not recorded as deleted...
-    REQUIRE_FALSE(row.expire_null);  // ...but due, so the sweep picks it up
+    REQUIRE_FALSE(row.expire_null);  // ...but scheduled again, an hour on (a stuck job must not
+                                     // head every sweep), so the sweep picks it up then
 
     pareto_nbd::LocalDiskStorage storage(kRetentionRoot);
     pareto_nbd::RetentionSweepOptions only;
     only.only_job_ids = {id};
-    auto r = pareto_nbd::RunRetentionSweep(db, storage, pareto_nbd::RetentionSettings(),
-                                           std::nullopt, only);
+    auto soon = pareto_nbd::RunRetentionSweep(db, storage, pareto_nbd::RetentionSettings(),
+                                              std::nullopt, only);
+    REQUIRE(soon.files_released == 0);  // not due yet
+    REQUIRE(storage.Exists(key));
+    auto r = pareto_nbd::RunRetentionSweep(
+        db, storage, pareto_nbd::RetentionSettings(),
+        std::chrono::system_clock::now() + std::chrono::hours(24), only);
     REQUIRE(r.files_released == 1);
     REQUIRE_FALSE(storage.Exists(key));
     REQUIRE_FALSE(ReadRetention(db, id).deleted_null);

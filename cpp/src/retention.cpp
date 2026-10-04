@@ -177,6 +177,14 @@ std::vector<JobFiles> DeleteJobRows(drogon::orm::DbClient& db,
         files.push_back({r["id"].as<std::string>(), r["upload_path"].as<std::string>(),
                          r["draws"].as<std::string>()});
     }
+    // Lock order jobs -> customers -> forecast_results, the order the worker's result transaction
+    // takes (db/schema.sql): the customers these jobs first saw are locked, in id order, before
+    // anything else is changed, so a worker finishing another job that shares customers waits
+    // instead of deadlocking with this deletion.
+    db.execSqlSync(
+        "SELECT id FROM customers WHERE first_seen_job_id = ANY($1::uuid[]) ORDER BY id "
+        "FOR UPDATE",
+        ids);
     db.execSqlSync("DELETE FROM forecast_results WHERE job_id = ANY($1::uuid[])", ids);
     // A customer these jobs first saw that another job's results still reference is handed to
     // the oldest such job instead of being deleted (its own results were deleted just above, so
@@ -234,80 +242,121 @@ bool RemoveJobFiles(drogon::orm::DbClientPtr db, UploadStorage& storage,
     return false;
 }
 
-bool ReleaseJobFiles(drogon::orm::DbClientPtr db, UploadStorage& storage,
-                     const std::string& job_id) noexcept {
+ReleaseOutcome ReleaseJobFiles(drogon::orm::DbClientPtr db, UploadStorage& storage,
+                               const std::string& job_id) noexcept {
+    bool marked = false;
     try {
+        // Mark first, then remove. Two jobs sharing an upload (a source and its refit) released at
+        // the same moment each mark themselves before looking at the other, so whichever checks
+        // last sees the other as released and removes the shared file: it cannot be skipped by
+        // both. A refit starting now sees files_deleted_at and is refused.
         auto rows = db->execSqlSync(
-            "SELECT upload_path, COALESCE(mcmc_draws_path, '') AS draws FROM jobs "
-            "WHERE id = $1::uuid AND status IN ('done','failed') AND files_deleted_at IS NULL",
+            "UPDATE jobs SET files_deleted_at = now() "
+            "WHERE id = $1::uuid AND status IN ('done','failed') AND files_deleted_at IS NULL "
+            "RETURNING upload_path, COALESCE(mcmc_draws_path, '') AS draws",
             job_id);
-        if (rows.empty()) return false;
+        if (rows.empty()) return ReleaseOutcome::kNothingToDo;
+        marked = true;
         const JobFiles files{job_id, rows[0]["upload_path"].as<std::string>(),
                              rows[0]["draws"].as<std::string>()};
-        if (!RemoveJobFiles(db, storage, files)) return false;  // logged, the sweep retries
-        db->execSqlSync(
-            "UPDATE jobs SET files_deleted_at = now(), mcmc_draws_path = NULL "
-            "WHERE id = $1::uuid AND files_deleted_at IS NULL",
-            job_id);
-        return true;
+        if (RemoveJobFiles(db, storage, files)) {
+            db->execSqlSync("UPDATE jobs SET mcmc_draws_path = NULL WHERE id = $1::uuid", job_id);
+            return ReleaseOutcome::kReleased;
+        }
+        // Something is still there (logged). Un-mark, and push the job back an hour so a job
+        // whose files cannot be removed does not keep the head of every sweep's batch.
     } catch (const std::exception& e) {
         LogLine("retention: could not delete the files of job " + job_id + ": " + e.what());
     } catch (...) {
         LogLine("retention: could not delete the files of job " + job_id);
     }
-    return false;
+    if (marked) {
+        try {
+            db->execSqlSync(
+                "UPDATE jobs SET files_deleted_at = NULL, "
+                "files_expire_at = now() + interval '1 hour' WHERE id = $1::uuid",
+                job_id);
+        } catch (...) {
+            LogLine("retention: could not clear files_deleted_at of job " + job_id);
+        }
+    }
+    return ReleaseOutcome::kFailed;
 }
+
+namespace {
+
+DeleteJobOutcome DeleteJobDataOnce(drogon::orm::DbClientPtr db, UploadStorage& storage,
+                                   const std::string& job_id) {
+    auto trans = db->newTransaction();
+    auto committed = std::make_shared<std::promise<bool>>();
+    auto commit_result = committed->get_future();
+    trans->setCommitCallback([committed](bool ok) {
+        try {
+            committed->set_value(ok);
+        } catch (...) {
+        }
+    });
+    DeleteJobOutcome outcome = DeleteJobOutcome::kDeleted;
+    try {
+        // The row lock makes the status check and the deletion one decision: a worker's
+        // claim (queued -> running) waits for this transaction, then finds no row.
+        auto rows = trans->execSqlSync("SELECT status FROM jobs WHERE id = $1::uuid FOR UPDATE",
+                                       job_id);
+        if (rows.empty()) {
+            outcome = DeleteJobOutcome::kNotFound;
+        } else {
+            const std::string status = rows[0]["status"].as<std::string>();
+            if (status == "queued" || status == "running") {
+                outcome = DeleteJobOutcome::kBusy;
+            } else {
+                const std::vector<JobFiles> files = DeleteJobRows(*trans, {job_id});
+                // The files go BEFORE the commit. The other order lets a file that cannot be
+                // removed outlive its (already deleted) job row, where nothing would ever look
+                // for it again; this way a file problem rolls the deletion back and the job is
+                // still there to retry.
+                for (const auto& f : files) {
+                    // Through the transaction: it holds the pool's connection (a pool of one would
+                    // otherwise deadlock on the shared-upload check inside RemoveJobFiles).
+                    if (!RemoveJobFiles(trans, storage, f)) {
+                        throw std::runtime_error("could not remove all files of job " + f.job_id +
+                                                 "; nothing was deleted");
+                    }
+                }
+            }
+        }
+    } catch (...) {
+        trans->rollback();
+        throw;
+    }
+    if (outcome != DeleteJobOutcome::kDeleted) {
+        trans->rollback();
+        return outcome;
+    }
+    trans.reset();  // the last reference: Drogon sends COMMIT now
+    if (commit_result.wait_for(std::chrono::minutes(1)) != std::future_status::ready ||
+        !commit_result.get()) {
+        throw std::runtime_error("could not commit the deletion of job " + job_id);
+    }
+    return DeleteJobOutcome::kDeleted;
+}
+
+}  // namespace
 
 DeleteJobOutcome DeleteJobData(drogon::orm::DbClientPtr db, UploadStorage& storage,
                                const std::string& job_id) {
-    std::vector<JobFiles> files;
-    DeleteJobOutcome outcome = DeleteJobOutcome::kDeleted;
-    {
-        auto trans = db->newTransaction();
-        auto committed = std::make_shared<std::promise<bool>>();
-        auto commit_result = committed->get_future();
-        trans->setCommitCallback([committed](bool ok) {
-            try {
-                committed->set_value(ok);
-            } catch (...) {
-            }
-        });
+    // A deadlock or serialization failure aborts one transaction cleanly; the deletion is
+    // idempotent, so it is simply tried again.
+    constexpr int kAttempts = 3;
+    for (int attempt = 1;; ++attempt) {
         try {
-            // The row lock makes the status check and the deletion one decision: a worker's
-            // claim (queued -> running) waits for this transaction, then finds no row.
-            auto rows = trans->execSqlSync(
-                "SELECT status FROM jobs WHERE id = $1::uuid FOR UPDATE", job_id);
-            if (rows.empty()) {
-                outcome = DeleteJobOutcome::kNotFound;
-            } else {
-                const std::string status = rows[0]["status"].as<std::string>();
-                if (status == "queued" || status == "running") {
-                    outcome = DeleteJobOutcome::kBusy;
-                } else {
-                    files = DeleteJobRows(*trans, {job_id});
-                }
-            }
-        } catch (...) {
-            trans->rollback();
-            throw;
-        }
-        if (outcome != DeleteJobOutcome::kDeleted) {
-            trans->rollback();
-            return outcome;
-        }
-        trans.reset();  // the last reference: Drogon sends COMMIT now
-        if (commit_result.wait_for(std::chrono::minutes(1)) != std::future_status::ready ||
-            !commit_result.get()) {
-            throw std::runtime_error("could not commit the deletion of job " + job_id);
+            return DeleteJobDataOnce(db, storage, job_id);
+        } catch (const std::exception& e) {
+            if (attempt >= kAttempts) throw;
+            LogLine("retention: deleting job " + job_id + " failed (" + e.what() +
+                    "), trying again");
+            std::this_thread::sleep_for(std::chrono::milliseconds(100 * attempt));
         }
     }
-    for (const auto& f : files) {
-        if (!RemoveJobFiles(db, storage, f)) {
-            LogLine("retention: job " + f.job_id +
-                    " was deleted but some of its files could not be removed");
-        }
-    }
-    return DeleteJobOutcome::kDeleted;
 }
 
 RetentionSweepResult RunRetentionSweep(
@@ -318,24 +367,35 @@ RetentionSweepResult RunRetentionSweep(
     const std::string now = NowParam(now_override);
     const std::string only = UuidArray(options.only_job_ids);
     const auto limit = static_cast<int64_t>(options.batch_limit);
+    // A sweep shares the reaper thread with the lease and requeue sweeps, so it ends by itself
+    // when its time is up or the worker is stopping; the next sweep carries on.
+    const auto deadline = std::chrono::steady_clock::now() + options.time_budget;
+    const auto out_of_time = [&] {
+        return (options.stop != nullptr && options.stop->load()) ||
+               std::chrono::steady_clock::now() >= deadline;
+    };
 
-    // (1) Files that are due. files_expire_at is written when the job ends. A job finished by a
-    // worker without retention support has none, so it is computed here the same way.
+    // (1) Files that are due, most overdue first. files_expire_at is written when the job ends
+    // (and pushed back an hour when a removal failed). A job finished by a worker without
+    // retention support has none, so it is computed here the same way; a keep job without
+    // retention_days (a legacy row) is never due.
     try {
         auto due = db->execSqlSync(
-            std::string("SELECT id::text AS id FROM jobs "
-                        "WHERE status IN ('done','failed') AND files_deleted_at IS NULL "
-                        "AND (retention_mode = 'delete' OR COALESCE(files_expire_at, "
-                        "     completed_at + retention_days * interval '1 day') < ") +
-                kNowSql +
-                ") AND (cardinality($2::uuid[]) = 0 OR id = ANY($2::uuid[])) "
-                "ORDER BY id LIMIT $3::bigint",
+            std::string("SELECT id::text AS id FROM ("
+                        "  SELECT id, COALESCE(files_expire_at, COALESCE(completed_at, created_at) + "
+                        "    CASE WHEN retention_mode = 'delete' THEN interval '0' "
+                        "         ELSE retention_days * interval '1 day' END) AS due_at "
+                        "  FROM jobs WHERE status IN ('done','failed') AND files_deleted_at IS NULL "
+                        "  AND (cardinality($2::uuid[]) = 0 OR id = ANY($2::uuid[]))) s "
+                        "WHERE due_at < ") +
+                kNowSql + " ORDER BY due_at, id LIMIT $3::bigint",
             now, only, limit);
         for (const auto& r : due) {
-            if (ReleaseJobFiles(db, storage, r["id"].as<std::string>())) {
-                ++result.files_released;
-            } else {
-                ++result.files_failed;
+            if (out_of_time()) break;
+            switch (ReleaseJobFiles(db, storage, r["id"].as<std::string>())) {
+                case ReleaseOutcome::kReleased: ++result.files_released; break;
+                case ReleaseOutcome::kFailed: ++result.files_failed; break;
+                case ReleaseOutcome::kNothingToDo: break;  // another sweep or a user got there
             }
         }
     } catch (const std::exception& e) {
@@ -359,6 +419,7 @@ RetentionSweepResult RunRetentionSweep(
                     "ORDER BY COALESCE(completed_at, created_at), id LIMIT $3::bigint",
                 now, only, limit, settings.results_retention_days);
             for (const auto& r : old) {
+                if (out_of_time()) break;
                 const std::string id = r["id"].as<std::string>();
                 try {
                     if (DeleteJobData(db, storage, id) == DeleteJobOutcome::kDeleted) {

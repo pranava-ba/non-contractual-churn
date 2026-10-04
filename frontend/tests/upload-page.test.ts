@@ -42,7 +42,7 @@ describe('upload page', () => {
     expect(select.value).toBe('auto');
     await fireEvent.change(select, { target: { value: 'mcmc' } });
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
-    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'mcmc', 'auto', { mode: 'keep', days: 30 }));
+    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'mcmc', 'auto', undefined));
   });
 
   it('sends interval_mode none when the file has no amount column', async () => {
@@ -50,7 +50,7 @@ describe('upload page', () => {
     render(Page);
     await pick(new File(['customer_id,transaction_date\n1,2024-01-01\n'], 'log.csv', { type: 'text/csv' }));
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
-    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'none', { mode: 'keep', days: 30 }));
+    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'none', undefined));
   });
 
   it('offers the CLV-range selector only when the file has an amount column', async () => {
@@ -83,11 +83,12 @@ describe('upload page', () => {
     expect(await screen.findByText('transaction log is empty')).toBeInTheDocument();
     expect(goto).not.toHaveBeenCalled();
   });
-  it('defaults data retention to keeping the file 30 days', async () => {
+  it('defaults data retention to the server\'s standard period', async () => {
     render(Page);
     await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'log.csv', { type: 'text/csv' }));
     const select = (await screen.findByLabelText(/data retention/i)) as HTMLSelectElement;
-    expect(select.value).toBe('30');
+    expect(select.value).toBe('default');
+    expect(screen.getByRole('option', { name: /keep my uploaded file for the standard period/i })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: /keep my uploaded file for 7 days/i })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: /keep my uploaded file for 90 days/i })).toBeInTheDocument();
   });

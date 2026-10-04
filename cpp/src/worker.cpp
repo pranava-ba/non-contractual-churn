@@ -800,6 +800,7 @@ void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
             try {
                 RetentionSweepOptions options;
                 options.only_job_ids = cfg.retention_only_job_ids;
+                options.stop = &stop;
                 const RetentionSweepResult r =
                     RunRetentionSweep(db, *cfg.storage, *cfg.retention, std::nullopt, options);
                 if (r.files_released + r.files_failed + r.jobs_purged + r.purge_failed > 0) {

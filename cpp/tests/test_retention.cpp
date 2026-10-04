@@ -1,6 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <drogon/utils/Utilities.h>
 
+#include <atomic>
+#include <filesystem>
+#include <system_error>
 #include <chrono>
 #include <optional>
 #include <sstream>
@@ -463,4 +466,124 @@ TEST_CASE("The results purge honours PARETO_RESULTS_RETENTION_DAYS and spares ot
         REQUIRE(pareto_nbd::RunRetentionSweep(db, storage, s, std::nullopt, Only(ids))
                     .jobs_purged == 0);
     }
+}
+
+// ---- review fixes: stuck files, bounded sweeps, all-or-nothing deletion ----
+
+namespace {
+// An upload key that cannot be removed: a directory (LocalDiskStorage::Remove never removes one).
+struct StuckUpload {
+    pareto_nbd::LocalDiskStorage& storage;
+    std::string key;
+    StuckUpload(pareto_nbd::LocalDiskStorage& st) : storage(st), key("stuck_" + drogon::utils::getUuid()) {
+        storage.Put(key + "/inner.csv", "x");
+    }
+    ~StuckUpload() {
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(kRoot) / key, ec);
+    }
+};
+}  // namespace
+
+TEST_CASE("A job whose files cannot be removed is retried later, not first in every sweep",
+          "[retention][sweep][db]") {
+    auto db = Db();
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRoot);
+    pareto_nbd::LocalDiskStorage storage(kRoot);
+    StuckUpload stuck(storage);
+    const std::string id = InsertJob(db, cleanup, "done", stuck.key, "keep", "1");
+    db->execSqlSync("UPDATE jobs SET files_expire_at = now() - interval '1 minute' WHERE id = $1::uuid", id);
+
+    auto r = pareto_nbd::RunRetentionSweep(db, storage, RetentionSettings{}, std::nullopt, Only({id}));
+    REQUIRE(r.files_released == 0);
+    REQUIRE(r.files_failed == 1);
+    REQUIRE_FALSE(FilesDeleted(db, id));  // un-marked again: the sweep will retry
+    // Pushed back about an hour, so it no longer heads the batch.
+    REQUIRE(Count(db,
+                  "SELECT count(*) FROM jobs WHERE id = $1::uuid AND "
+                  "files_expire_at > now() + interval '50 minutes'",
+                  id) == 1);
+    auto again = pareto_nbd::RunRetentionSweep(db, storage, RetentionSettings{}, std::nullopt, Only({id}));
+    REQUIRE(again.files_failed == 0);
+    REQUIRE(again.files_released == 0);
+    // Once the hour has passed it is tried again.
+    auto later = pareto_nbd::RunRetentionSweep(db, storage, RetentionSettings{}, InDays(1), Only({id}));
+    REQUIRE(later.files_failed == 1);
+}
+
+TEST_CASE("ReleaseJobFiles reports nothing-to-do separately from a failure", "[retention][sweep][db]") {
+    auto db = Db();
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRoot);
+    pareto_nbd::LocalDiskStorage storage(kRoot);
+    const std::string key = NewKey("uploads");
+    storage.Put(key, "x");
+    const std::string id = InsertJob(db, cleanup, "done", key, "keep", "1");
+    REQUIRE(pareto_nbd::ReleaseJobFiles(db, storage, id) == pareto_nbd::ReleaseOutcome::kReleased);
+    REQUIRE(pareto_nbd::ReleaseJobFiles(db, storage, id) == pareto_nbd::ReleaseOutcome::kNothingToDo);
+    REQUIRE(pareto_nbd::ReleaseJobFiles(db, storage, "00000000-0000-0000-0000-0000000000a2") ==
+            pareto_nbd::ReleaseOutcome::kNothingToDo);
+    const std::string running = InsertJob(db, cleanup, "running", NewKey("uploads"), "keep", "1");
+    REQUIRE(pareto_nbd::ReleaseJobFiles(db, storage, running) == pareto_nbd::ReleaseOutcome::kNothingToDo);
+}
+
+TEST_CASE("Two jobs sharing an upload: the shared file goes with the last one released",
+          "[retention][sweep][db]") {
+    auto db = Db();
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRoot);
+    pareto_nbd::LocalDiskStorage storage(kRoot);
+    const std::string key = NewKey("uploads");
+    storage.Put(key, "x");
+    const std::string source = InsertJob(db, cleanup, "done", key, "keep", "1");
+    const std::string refit = InsertJob(db, cleanup, "done", key, "keep", "1");
+    REQUIRE(pareto_nbd::ReleaseJobFiles(db, storage, source) == pareto_nbd::ReleaseOutcome::kReleased);
+    REQUIRE(storage.Exists(key));  // the refit still needs it
+    REQUIRE(pareto_nbd::ReleaseJobFiles(db, storage, refit) == pareto_nbd::ReleaseOutcome::kReleased);
+    REQUIRE_FALSE(storage.Exists(key));
+}
+
+TEST_CASE("RunRetentionSweep stops when asked and when its time budget is spent",
+          "[retention][sweep][db]") {
+    auto db = Db();
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRoot);
+    pareto_nbd::LocalDiskStorage storage(kRoot);
+    const std::string key = NewKey("uploads");
+    storage.Put(key, "x");
+    const std::string id = InsertJob(db, cleanup, "done", key, "keep", "1");
+    db->execSqlSync("UPDATE jobs SET files_expire_at = now() - interval '1 minute' WHERE id = $1::uuid", id);
+
+    std::atomic<bool> stop{true};
+    auto opts = Only({id});
+    opts.stop = &stop;
+    REQUIRE(pareto_nbd::RunRetentionSweep(db, storage, RetentionSettings{}, std::nullopt, opts)
+                .files_released == 0);
+    REQUIRE(storage.Exists(key));
+
+    auto budget = Only({id});
+    budget.time_budget = std::chrono::seconds(0);
+    REQUIRE(pareto_nbd::RunRetentionSweep(db, storage, RetentionSettings{}, std::nullopt, budget)
+                .files_released == 0);
+    REQUIRE(storage.Exists(key));
+
+    // Not stopped, with time: it carries on and does the job.
+    REQUIRE(pareto_nbd::RunRetentionSweep(db, storage, RetentionSettings{}, std::nullopt, Only({id}))
+                .files_released == 1);
+}
+
+TEST_CASE("DeleteJobData deletes nothing when a file cannot be removed", "[retention][delete][db]") {
+    auto db = Db();
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRoot);
+    pareto_nbd::LocalDiskStorage storage(kRoot);
+    StuckUpload stuck(storage);
+    const std::string id = InsertJob(db, cleanup, "done", stuck.key, "keep", "1");
+    AddResult(db, id, "ret-stuck-" + id);
+
+    REQUIRE_THROWS(pareto_nbd::DeleteJobData(db, storage, id));
+    // Rolled back: the job and its results are still there, so the user can try again.
+    REQUIRE(JobExists(db, id));
+    REQUIRE(Count(db, "SELECT count(*) FROM forecast_results WHERE job_id = $1::uuid", id) == 1);
 }

@@ -17,6 +17,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "pareto_nbd/fit_policy.hpp"
@@ -1142,11 +1143,23 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                     "source_job_id, n_customers, retention_mode, retention_days) "
                     "SELECT $1::uuid, 'queued', upload_path, 'mcmc', interval_mode, id, "
                     "n_customers, retention_mode, retention_days FROM jobs WHERE id = $2::uuid "
+                    // Released (retention) between the check above and now: no refit of a file
+                    // that is going or gone.
+                    "AND files_deleted_at IS NULL "
                     "RETURNING id",
                     pareto_nbd::kDefaultBusinessId, id);
                 if (ins.empty()) {
-                    // The source row vanished between the SELECT above and this INSERT.
-                    callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
+                    // Between the SELECT above and this INSERT the source row vanished (404) or
+                    // its files were released (409).
+                    const bool still_there =
+                        !db->execSqlSync("SELECT 1 FROM jobs WHERE id = $1::uuid", id).empty();
+                    if (still_there) {
+                        callback(JsonResponse(
+                            {{"error", "the original upload is no longer available"}},
+                            drogon::k409Conflict));
+                    } else {
+                        callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
+                    }
                     return;
                 }
                 new_id = ins[0]["id"].as<std::string>();
@@ -1184,18 +1197,29 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                     JsonResponse({{"error", "invalid job id format"}}, drogon::k400BadRequest));
                 return;
             }
-            switch (DeleteJobData(db, *storage, id)) {
-                case DeleteJobOutcome::kNotFound:
-                    callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
-                    return;
-                case DeleteJobOutcome::kBusy:
-                    callback(JsonResponse({{"error", "the job is still being processed"}},
-                                          drogon::k409Conflict));
-                    return;
-                case DeleteJobOutcome::kDeleted:
-                    break;
-            }
-            callback(JsonResponse({{"deleted", true}}, drogon::k200OK));
+            // The deletion waits on the database and on file removal, so it runs on its own
+            // thread rather than on the connection's IO thread (which serves other requests).
+            std::thread([db, storage, id, callback = std::move(callback)] {
+                try {
+                    switch (DeleteJobData(db, *storage, id)) {
+                        case DeleteJobOutcome::kNotFound:
+                            callback(JsonResponse({{"error", "job not found"}},
+                                                  drogon::k404NotFound));
+                            return;
+                        case DeleteJobOutcome::kBusy:
+                            callback(JsonResponse({{"error", "the job is still being processed"}},
+                                                  drogon::k409Conflict));
+                            return;
+                        case DeleteJobOutcome::kDeleted:
+                            break;
+                    }
+                    callback(JsonResponse({{"deleted", true}}, drogon::k200OK));
+                } catch (const std::exception&) {
+                    callback(JsonResponse(
+                        {{"error", "could not delete the job's data; nothing was deleted, try again"}},
+                        drogon::k500InternalServerError));
+                }
+            }).detach();
         },
         {drogon::Delete});
 
