@@ -11,7 +11,6 @@
 #include <future>
 #include <sstream>
 #include <stdexcept>
-#include <string_view>
 #include <thread>
 
 namespace pareto_nbd {
@@ -53,13 +52,41 @@ int CurrentSchemaVersion(drogon::orm::DbClientPtr db) {
     return rows.empty() ? 0 : rows[0]["version"].as<int>();
 }
 
+namespace {
+
+// Drogon 1.9's Postgres driver turns every server error into a plain drogon::orm::Failure that
+// carries only PQerrorMessage() -- localized text, no SQLSTATE. So ApplySchema runs each schema
+// statement through this server-side wrapper instead: the PL/pgSQL exception block catches the
+// error and hands its SQLSTATE (and message) back as an ordinary result row. The block runs as a
+// subtransaction, so a failed statement leaves nothing behind, and the caller then aborts the
+// whole transaction. (WHEN OTHERS does not catch query_canceled, e.g. a statement_timeout, which
+// still reaches the client as a plain Failure and is not retried.)
+constexpr const char* kCreateTryExec =
+    "CREATE OR REPLACE FUNCTION pg_temp.pareto_try_exec(stmt text, "
+    "OUT err_state text, OUT err_message text) LANGUAGE plpgsql AS $pareto_try_exec$ "
+    "BEGIN EXECUTE stmt; "
+    "EXCEPTION WHEN OTHERS THEN err_state := SQLSTATE; err_message := SQLERRM; "
+    "END $pareto_try_exec$";
+
+// Runs `stmt` in `trans` via pg_temp.pareto_try_exec; on a server error throws a
+// drogon::orm::SqlError whose sqlState() is the server's SQLSTATE.
+void ExecWithSqlState(const std::shared_ptr<drogon::orm::Transaction>& trans,
+                      const std::string& stmt) {
+    auto r = trans->execSqlSync(
+        "SELECT err_state, err_message FROM pg_temp.pareto_try_exec($1)", stmt);
+    if (r[0]["err_state"].isNull()) return;
+    const std::string state = r[0]["err_state"].as<std::string>();
+    throw drogon::orm::SqlError("ApplySchema: statement failed (SQLSTATE " + state + "): " +
+                                    r[0]["err_message"].as<std::string>(),
+                                stmt, state.c_str());
+}
+
+}  // namespace
+
 bool IsLockTimeoutError(const std::exception& e) {
-    if (const auto* sql = dynamic_cast<const drogon::orm::SqlError*>(&e)) {
-        if (sql->sqlState() == "55P03") return true;
-    }
-    const std::string_view msg = e.what();
-    return msg.find("lock timeout") != std::string_view::npos ||
-           msg.find("55P03") != std::string_view::npos;
+    // The SQLSTATE only, never the message: that is in the server's lc_messages language.
+    const auto* sql = dynamic_cast<const drogon::orm::SqlError*>(&e);
+    return sql != nullptr && sql->sqlState() == "55P03";
 }
 
 std::string SchemaApplyFailureMessage(const std::string& schema_path, const std::exception& e) {
@@ -87,8 +114,13 @@ void ApplySchemaWithRetry(drogon::orm::DbClientPtr db, const std::string& schema
         } catch (const std::exception& e) {
             if (!IsLockTimeoutError(e)) throw;  // a missing file or SQL error: retrying won't help
             if (attempt >= attempts) {
-                throw std::runtime_error("schema could not be applied after " +
-                                         std::to_string(attempt) + " attempt(s): " + e.what());
+                // Still a SqlError carrying 55P03, so callers (SchemaApplyFailureMessage) can
+                // tell it was a lock timeout without reading the text.
+                const auto& sql = dynamic_cast<const drogon::orm::SqlError&>(e);
+                throw drogon::orm::SqlError("schema could not be applied after " +
+                                                std::to_string(attempt) +
+                                                " attempt(s): " + e.what(),
+                                            sql.query(), sql.sqlState().c_str());
             }
             log << "schema apply attempt " << attempt << " of " << attempts
                 << " failed (retrying in " << wait.count() << " ms): " << e.what() << "\n";
@@ -122,6 +154,8 @@ void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path
         // Fail fast on a busy table instead of queueing every later jobs statement behind us.
         trans->execSqlSync("SET LOCAL lock_timeout = '" +
                            std::to_string((std::max)(lock_timeout.count(), int64_t{1})) + "ms'");
+        // Every statement below goes through it, so a lock timeout arrives as SQLSTATE 55P03.
+        trans->execSqlSync(kCreateTryExec);
         size_t start = 0;
         while (start < sql.size()) {
             size_t end = sql.find(';', start);
@@ -129,17 +163,19 @@ void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path
             std::string stmt = sql.substr(start, end - start);
             // skip whitespace-only/comment-only fragments between real statements
             if (stmt.find_first_not_of(" \t\r\n") != std::string::npos) {
-                trans->execSqlSync(stmt);
+                ExecWithSqlState(trans, stmt);
             }
             start = end + 1;
         }
         // Recorded in the same transaction: the version exists exactly when the schema does.
         // GREATEST keeps a newer version a newer api_server already recorded.
-        trans->execSqlSync(
-            "INSERT INTO schema_version (id, version) VALUES (1, $1) "
-            "ON CONFLICT (id) DO UPDATE SET version = GREATEST(schema_version.version, "
-            "EXCLUDED.version)",
-            kSchemaVersion);
+        ExecWithSqlState(trans,
+                         "INSERT INTO schema_version (id, version) VALUES (1, " +
+                             std::to_string(kSchemaVersion) +
+                             ") ON CONFLICT (id) DO UPDATE SET version = "
+                             "GREATEST(schema_version.version, EXCLUDED.version)");
+        // Leave nothing behind on the pooled connection.
+        trans->execSqlSync("DROP FUNCTION pg_temp.pareto_try_exec(text)");
     } catch (...) {
         trans->rollback();
         throw;

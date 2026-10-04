@@ -65,15 +65,19 @@ bool SchemaIsCurrent(drogon::orm::DbClientPtr db);
 // "relation ... already exists, skipping" NOTICEs every idempotent re-apply would print.
 // Returns once the commit is confirmed. Throws std::runtime_error if schema_sql_path can't be
 // opened (previously a missing file silently applied nothing, which would let api_server boot
-// against an empty database) or the commit fails, and rethrows a failing statement's error.
+// against an empty database) or the commit fails. A failing statement throws a
+// drogon::orm::SqlError carrying the server's SQLSTATE: each statement runs through a temporary
+// PL/pgSQL wrapper (pg_temp.pareto_try_exec, dropped again before the commit) that catches the
+// error server-side and returns its SQLSTATE, because Drogon's Postgres driver passes on only
+// the (localized) message text.
 void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path,
                  std::chrono::milliseconds lock_timeout = std::chrono::seconds(5));
 
-// Whether `e` is Postgres' lock_not_available (SQLSTATE 55P03), i.e. ApplySchema gave up waiting
-// for a lock after its lock_timeout. Drogon's Postgres driver reports server errors as a plain
-// Failure carrying only the message (no SQLSTATE), so besides a SqlError's sqlState() the
-// message is matched: "lock timeout" (Postgres' "canceling statement due to lock timeout"; in a
-// non-English lc_messages locale the text differs and the error is then treated as permanent).
+// Whether `e` is Postgres' lock_not_available, i.e. ApplySchema gave up waiting for a lock after
+// its lock_timeout: true iff `e` is a drogon::orm::SqlError whose sqlState() is "55P03". The
+// message text is never read, so the answer is the same in every lc_messages language. Errors
+// that did not come through ApplySchema's SQLSTATE wrapper (a plain Failure, a runtime_error)
+// are never lock timeouts.
 bool IsLockTimeoutError(const std::exception& e);
 
 // api_server's message when ApplySchemaWithRetry gave up: "api_server: failed to apply schema
@@ -85,8 +89,9 @@ std::string SchemaApplyFailureMessage(const std::string& schema_path, const std:
 // ApplySchema with up to `attempts` tries, but ONLY for lock timeouts (IsLockTimeoutError): any
 // other error -- a missing schema file, an SQL error -- is rethrown at once, since retrying
 // cannot fix it. Between tries it waits first_backoff, then twice that, and so on (each failure
-// is written to `log`). When every try timed out it throws std::runtime_error naming how many
-// attempts were made. api_server uses 6 tries from 1 s.
+// is written to `log`). When every try timed out it throws a drogon::orm::SqlError (SQLSTATE
+// 55P03, so still IsLockTimeoutError) naming how many attempts were made. api_server uses 6
+// tries from 1 s.
 void ApplySchemaWithRetry(drogon::orm::DbClientPtr db, const std::string& schema_sql_path,
                           int attempts, std::chrono::milliseconds first_backoff,
                           std::ostream& log = std::cerr,

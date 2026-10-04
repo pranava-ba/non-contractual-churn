@@ -13,6 +13,24 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - pareto_nbd_pg_data:/var/lib/postgresql/data
+  # Test-only: a throwaway Postgres whose server messages are German (lc_messages=de_DE.UTF-8),
+  # used by test_db.cpp to prove lock-timeout detection does not depend on English error text.
+  # The alpine image above is built without NLS, so it always answers in English whatever
+  # lc_messages says. Data lives in tmpfs and is discarded when the container stops.
+  postgres-i18n:
+    image: postgres:16
+    entrypoint:
+      - sh
+      - -c
+      - localedef -i de_DE -f UTF-8 de_DE.UTF-8 && exec docker-entrypoint.sh postgres -c lc_messages=de_DE.UTF-8
+    environment:
+      POSTGRES_USER: pareto_nbd
+      POSTGRES_PASSWORD: pareto_nbd_dev
+      POSTGRES_DB: pareto_nbd
+    ports:
+      - "127.0.0.1:5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
   redis:
     image: redis:7-alpine
     ports:

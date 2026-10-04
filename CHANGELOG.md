@@ -9,6 +9,30 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-04 — C++ SaaS app: locale-independent lock-timeout detection
+- **Problem.** `ApplySchemaWithRetry` decided whether to retry by finding "lock timeout" in the error text.
+  A server with a non-English `lc_messages` writes, for example, "storniere Anfrage wegen Zeitüberschreitung
+  einer Sperre", so a busy table made `api_server` give up at once instead of retrying.
+- **Why not just read the SQLSTATE.** Drogon 1.9.13's Postgres driver (`PgBatchConnection.cc`, which vcpkg
+  builds since `LIBPQ_SUPPORTS_BATCH_MODE=ON`, and `PgConnection.cc` alike) turns every server error into
+  a plain `drogon::orm::Failure(PQerrorMessage(...))`. It never calls `PQresultErrorField(...,
+  PG_DIAG_SQLSTATE)`, and `SqlError::sqlState()` is only filled by the SQLite backend.
+- **Mechanism.** `ApplySchema` now runs each schema statement (and the `schema_version` insert) through a
+  temporary PL/pgSQL wrapper, `pg_temp.pareto_try_exec(stmt)`. Its exception block catches the error on the
+  server and returns `SQLSTATE` and `SQLERRM` as an ordinary result row. The client then throws a
+  `drogon::orm::SqlError` carrying that SQLSTATE. The wrapper is created and dropped inside the schema
+  transaction. `IsLockTimeoutError` is now just "a `SqlError` whose `sqlState()` is `55P03`" and never reads
+  the message. When every attempt timed out, `ApplySchemaWithRetry` throws a `SqlError` that keeps the
+  55P03, so `SchemaApplyFailureMessage` still adds its long-transaction hint.
+- **Tested against a really German server.** The dev `postgres:16-alpine` image is built without NLS and
+  answers in English whatever `lc_messages` says. A new compose service, `postgres-i18n` (Debian
+  `postgres:16`, `de_DE.UTF-8` generated with `localedef` at start, `lc_messages=de_DE.UTF-8`, tmpfs data,
+  `127.0.0.1:5433`, override with `PARETO_TEST_I18N_DB_CONN`), backs two `[i18n]` tests:
+  - a lock timeout is recognised and retried, and the log contains no English text
+  - a missing file or bad SQL fails fast with no retry
+  They skip with a clear message when that server is not running (`docker compose up -d postgres-i18n`).
+  A unit test checks that the detector reads 55P03 and ignores the message, in both directions.
+
 ### 2026-10-04 — C++ SaaS app: PIT calibration card (frontend)
 - New `PitCard` on the dashboard: a 10-bar PIT histogram (`pitHistogramOptions`, dashed "Expected if
   calibrated" line at n/10; `Chart.svelte` now registers ECharts' `MarkLineComponent`) with a verdict (KS vs the
@@ -60,8 +84,10 @@ All notable changes to this project are documented here. The format is based on
 
 ### 2026-10-03 — C++ SaaS app hardening (final-review re-review minors)
 - **Schema retry only on lock timeouts.** `ApplySchemaWithRetry` retries only Postgres lock_not_available
-  (`IsLockTimeoutError`: SQLSTATE 55P03 when Drogon exposes it, else the "lock timeout" message text). A
-  missing schema file or an SQL error is rethrown at once instead of after ~31 s of retries.
+  (`IsLockTimeoutError`, SQLSTATE 55P03). A missing schema file or an SQL error is rethrown at once instead
+  of after ~31 s of retries. (This entry used to say the "lock timeout" message text was matched as a
+  fallback, which only worked with English server messages. Since 2026-10-04 only the SQLSTATE is read:
+  see "Locale-independent lock-timeout detection" below.)
 - **`schema_version` lookup follows `search_path`.** `CurrentSchemaVersion` uses `to_regclass('schema_version')`
   (unqualified, like the table's creation in `schema.sql`) instead of `public.schema_version`, so a
   database whose `search_path` puts another schema first is read consistently (it used to throw).

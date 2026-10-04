@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -10,6 +11,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+
+#include <drogon/orm/Exception.h>
 
 #include "pareto_nbd/db.hpp"
 #include "scoped_env.hpp"
@@ -55,11 +58,13 @@ void SetRecordedVersion(const drogon::orm::DbClientPtr& db, int version) {
 // UPDATE on jobs takes, e.g. a worker's long result transaction) on its own connection until
 // Release() or destruction. On exit it also puts the recorded version back to current, so a
 // failing REQUIRE never leaves the shared dev database looking out of date.
+// `conn_str` must reach the same database as `main_db`.
 class JobsLockHolder {
 public:
-    explicit JobsLockHolder(drogon::orm::DbClientPtr main_db)
+    explicit JobsLockHolder(drogon::orm::DbClientPtr main_db,
+                            const std::string& conn_str = pareto_nbd::kTestConnString)
         : main_db_(std::move(main_db)),
-          holder_db_(pareto_nbd::ConnectDb(pareto_nbd::kTestConnString)) {
+          holder_db_(pareto_nbd::ConnectDb(conn_str)) {
         REQUIRE(holder_db_);
         trans_ = holder_db_->newTransaction();
         trans_->execSqlSync("LOCK TABLE jobs IN ROW EXCLUSIVE MODE");
@@ -227,11 +232,24 @@ TEST_CASE("ApplySchemaWithRetry fails fast on errors a retry cannot fix", "[db][
     REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == 0);  // nothing was applied
 }
 
-TEST_CASE("IsLockTimeoutError recognises only lock timeouts", "[db][schema]") {
+// The decision reads only the SQLSTATE a SqlError carries, never the message text, so it is the
+// same whatever language the server writes its messages in.
+TEST_CASE("IsLockTimeoutError reads SQLSTATE 55P03 and ignores the message text",
+          "[db][schema]") {
+    using drogon::orm::SqlError;
+    REQUIRE(pareto_nbd::IsLockTimeoutError(SqlError("unrelated words", "", "55P03")));
     REQUIRE(pareto_nbd::IsLockTimeoutError(
+        SqlError("FEHLER:  storniere Anfrage wegen Zeitueberschreitung einer Sperre", "ALTER",
+                 "55P03")));
+    // An English lock-timeout message without the code is NOT a lock timeout...
+    REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(
         std::runtime_error("ERROR:  canceling statement due to lock timeout")));
     REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(
-        std::runtime_error("ERROR:  relation \"x\" does not exist")));
+        drogon::orm::Failure("ERROR:  canceling statement due to lock timeout (55P03)")));
+    // ...nor is any other SQLSTATE, whatever its message says.
+    REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(
+        SqlError("canceling statement due to lock timeout", "", "42P01")));
+    REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(SqlError("x", "", "")));
     REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(
         std::runtime_error("ApplySchema: cannot open schema file 'x'")));
 }
@@ -239,17 +257,20 @@ TEST_CASE("IsLockTimeoutError recognises only lock timeouts", "[db][schema]") {
 TEST_CASE("SchemaApplyFailureMessage hints at a long transaction only for lock timeouts",
           "[db][schema]") {
     const std::string hint = "a long-running transaction may be holding the tables";
-    // What ApplySchemaWithRetry throws when every attempt timed out.
+    // What ApplySchemaWithRetry throws when every attempt timed out: the message is whatever the
+    // server said (here German), the SQLSTATE is what counts.
     const std::string lock = pareto_nbd::SchemaApplyFailureMessage(
         "db/schema.sql",
-        std::runtime_error("schema could not be applied after 6 attempt(s): ERROR:  canceling "
-                           "statement due to lock timeout"));
+        drogon::orm::SqlError("schema could not be applied after 6 attempt(s): storniere Anfrage "
+                              "wegen Zeitueberschreitung einer Sperre",
+                              "", "55P03"));
     REQUIRE(lock.rfind("api_server: failed to apply schema from 'db/schema.sql': schema could "
                        "not be applied after 6 attempt(s)", 0) == 0);
     REQUIRE(lock.find(hint) != std::string::npos);
 
     for (const char* other : {"ApplySchema: cannot open schema file 'db/schema.sql'",
-                              "ERROR:  relation \"x\" does not exist"}) {
+                              "ERROR:  relation \"x\" does not exist",
+                              "ERROR:  canceling statement due to lock timeout"}) {
         INFO(other);
         const std::string m =
             pareto_nbd::SchemaApplyFailureMessage("db/schema.sql", std::runtime_error(other));
@@ -257,6 +278,138 @@ TEST_CASE("SchemaApplyFailureMessage hints at a long transaction only for lock t
                          other);
         REQUIRE(m.find(hint) == std::string::npos);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ops hardening 2, Task 1: lock-timeout detection on a server whose messages are NOT English.
+// The dev Postgres (alpine) is built without NLS and always answers in English, so these tests
+// use the compose service postgres-i18n (Debian postgres:16, lc_messages=de_DE.UTF-8) on
+// 127.0.0.1:5433, or PARETO_TEST_I18N_DB_CONN when set.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+std::string I18nConnString() {
+    const char* env = std::getenv("PARETO_TEST_I18N_DB_CONN");
+    return (env != nullptr && *env != '\0')
+               ? std::string(env)
+               : "host=127.0.0.1 port=5433 dbname=pareto_nbd user=pareto_nbd "
+                 "password=pareto_nbd_dev";
+}
+
+// A client on the non-English server with the schema applied, or nullptr with `why_not` set to
+// why the test cannot run (it then SKIPs with that message).
+drogon::orm::DbClientPtr ConnectNonEnglishDb(std::string& why_not) {
+    auto db = pareto_nbd::ConnectDb(I18nConnString());
+    if (!db) {
+        why_not = "non-English Postgres not reachable at '" + I18nConnString() +
+                  "' -- start it with `docker compose up -d postgres-i18n`";
+        return nullptr;
+    }
+    const auto lc = db->execSqlSync("SHOW lc_messages")[0][0].as<std::string>();
+    std::string probe;
+    try {
+        db->execSqlSync("SELECT * FROM pareto_i18n_probe_no_such_table");
+    } catch (const std::exception& e) {
+        probe = e.what();
+    }
+    // English text means the server has no translations (or an English locale): useless here.
+    if (probe.empty() || probe.find("does not exist") != std::string::npos) {
+        why_not = "Postgres at '" + I18nConnString() + "' (lc_messages=" + lc +
+                  ") does not write non-English messages: '" + probe + "'";
+        return nullptr;
+    }
+    pareto_nbd::ApplySchema(db, kSchemaPath);
+    return db;
+}
+
+}  // namespace
+
+TEST_CASE("Non-English server: a lock timeout is still recognised and retried",
+          "[db][schema][i18n]") {
+    std::string why_not;
+    auto db = ConnectNonEnglishDb(why_not);
+    if (!db) { SKIP(why_not); }
+    SetRecordedVersion(db, 0);
+
+    JobsLockHolder lock(db, I18nConnString());  // also restores the version when the test ends
+    std::ostringstream log;
+    try {
+        pareto_nbd::ApplySchemaWithRetry(db, kSchemaPath, 2, std::chrono::milliseconds(50), log,
+                                         std::chrono::milliseconds(300));
+        FAIL("ApplySchemaWithRetry did not throw");
+    } catch (const std::exception& e) {
+        INFO(e.what());
+        REQUIRE(pareto_nbd::IsLockTimeoutError(e));
+        REQUIRE(std::string(e.what()).find("after 2 attempt(s)") != std::string::npos);
+        // The hint is given, from the code alone.
+        REQUIRE(pareto_nbd::SchemaApplyFailureMessage("s.sql", e).find("long-running") !=
+                std::string::npos);
+    }
+    INFO(log.str());
+    REQUIRE(log.str().find("attempt 1 of 2 failed") != std::string::npos);
+    // The server really answered in its own language: no English text was there to match.
+    REQUIRE(log.str().find("lock timeout") == std::string::npos);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == 0);  // nothing was applied
+
+    lock.Release();
+    pareto_nbd::ApplySchemaWithRetry(db, kSchemaPath, 2, std::chrono::milliseconds(50), log);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
+}
+
+TEST_CASE("Non-English server: other failures fail fast and are not retried",
+          "[db][schema][i18n]") {
+    std::string why_not;
+    auto db = ConnectNonEnglishDb(why_not);
+    if (!db) { SKIP(why_not); }
+    struct RestoreVersion {
+        drogon::orm::DbClientPtr db;
+        ~RestoreVersion() {
+            try {
+                pareto_nbd::ApplySchema(db, kSchemaPath);
+            } catch (...) {
+            }
+        }
+    } restore{db};
+    SetRecordedVersion(db, 0);
+
+    // A missing schema file.
+    {
+        std::ostringstream log;
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            pareto_nbd::ApplySchemaWithRetry(db, kSchemaPath + ".does-not-exist", 6,
+                                             std::chrono::seconds(1), log);
+            FAIL("ApplySchemaWithRetry did not throw");
+        } catch (const std::exception& e) {
+            REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(e));
+        }
+        REQUIRE(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        REQUIRE(log.str().empty());
+    }
+    // Invalid SQL, reported by the server in German.
+    {
+        const std::string bad =
+            (std::filesystem::temp_directory_path() / "pareto_test_i18n_bad_schema.sql").string();
+        { std::ofstream(bad) << "SELECT * FROM pareto_no_such_table_i18n;\n"; }
+        std::ostringstream log;
+        std::string what;
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            pareto_nbd::ApplySchemaWithRetry(db, bad, 6, std::chrono::seconds(1), log);
+        } catch (const std::exception& e) {
+            what = e.what();
+            REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(e));
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        std::remove(bad.c_str());
+        INFO(what);
+        REQUIRE_FALSE(what.empty());
+        REQUIRE(what.find("does not exist") == std::string::npos);  // German, not English
+        REQUIRE(elapsed < std::chrono::seconds(2));
+        REQUIRE(log.str().empty());
+    }
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == 0);  // nothing was applied
 }
 
 // The table is created unqualified by schema.sql, so it lives in the first schema of the
