@@ -15,6 +15,7 @@
 
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/queue.hpp"
+#include "pareto_nbd/retention.hpp"
 #include "pareto_nbd/storage.hpp"
 
 namespace pareto_nbd {
@@ -145,14 +146,19 @@ bool IsPendingRefitConflict(drogon::orm::DbClientPtr db, const std::string& sour
 // fixture passes kTestSlowJobQueueKey). upload_limiter caps concurrent upload validations
 // (429 beyond it); nullptr means a limiter of MaxConcurrentUploadsFromEnv() slots.
 //
-// Request guards: POST /uploads requires Content-Type: text/csv (415 otherwise) and
-// POST /jobs/{id}/refit requires X-Pareto-Client: ui (403 otherwise). Neither can be sent by a
-// cross-origin page without a CORS preflight, which this API never answers.
+// `retention` supplies POST /uploads' default and maximum retention_days (api_server passes
+// RetentionSettingsFromEnv).
+//
+// Request guards: POST /uploads requires Content-Type: text/csv (415 otherwise), and
+// POST /jobs/{id}/refit and DELETE /jobs/{id} require X-Pareto-Client: ui (403 otherwise). None
+// of these can be sent by a cross-origin page without a CORS preflight, which this API never
+// answers.
 void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                        drogon::orm::DbClientPtr db,
                        drogon::nosql::RedisClientPtr redis,
                        const std::string& queue_key = kJobQueueKey,
                        const std::string& slow_queue_key = kSlowJobQueueKey,
-                       std::shared_ptr<ConcurrencyLimiter> upload_limiter = nullptr);
+                       std::shared_ptr<ConcurrencyLimiter> upload_limiter = nullptr,
+                       const RetentionSettings& retention = RetentionSettings());
 
 }  // namespace pareto_nbd

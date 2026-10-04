@@ -17,6 +17,7 @@
 #include "pareto_nbd/ingest.hpp"
 #include "pareto_nbd/interval.hpp"
 #include "pareto_nbd/queue.hpp"
+#include "pareto_nbd/retention.hpp"
 #include "pareto_nbd/storage.hpp"
 
 namespace pareto_nbd {
@@ -143,11 +144,18 @@ struct ReaperConfig {
     std::string slow_queue_key = kSlowJobQueueKey;
     // Test seam passed to RequeueOptions::only_job_ids (empty: every queued job).
     std::vector<std::string> requeue_only_job_ids;
+    // The retention sweep (RunRetentionSweep) runs only when both are set: right away, then
+    // every retention->sweep_seconds. `storage` must outlive the loop.
+    UploadStorage* storage = nullptr;
+    std::optional<RetentionSettings> retention;
+    // Test seam passed to RetentionSweepOptions::only_job_ids (empty: every job).
+    std::vector<std::string> retention_only_job_ids;
 };
 
 // Runs ReapStaleJobs and then RequeueLostJobs once immediately, and again every
 // cfg.interval_seconds until `stop` is true (the requeue sweep also checks `stop` between
-// jobs). Errors are logged, never thrown.
+// jobs), plus the retention sweep when configured (see ReaperConfig::retention), each in its own
+// try/catch. Errors are logged, never thrown.
 void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
                    const std::atomic<bool>& stop);
 

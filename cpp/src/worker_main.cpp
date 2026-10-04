@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <exception>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -80,6 +81,18 @@ int main() {
     }
     reaper_cfg.fast_queue_key = pareto_nbd::kJobQueueKey;
     reaper_cfg.slow_queue_key = pareto_nbd::kSlowJobQueueKey;
+    // Retention sweep (expired files, the optional whole-job purge) in the reaper thread, every
+    // PARETO_RETENTION_SWEEP_S, in its own try/catch (RunReaperLoop).
+    std::ostringstream retention_warnings;
+    const pareto_nbd::RetentionSettings retention =
+        pareto_nbd::RetentionSettingsFromEnv(retention_warnings);
+    std::istringstream warning_lines(retention_warnings.str());
+    for (std::string line; std::getline(warning_lines, line);) {
+        pareto_nbd::LogLine("worker: " + line);
+    }
+    pareto_nbd::LogLine("worker: retention: " + pareto_nbd::DescribeRetentionSettings(retention));
+    reaper_cfg.storage = &storage;
+    reaper_cfg.retention = retention;
     const int reaper_interval_s = reaper_cfg.interval_seconds;
     std::thread reaper;
     std::vector<std::thread> threads;

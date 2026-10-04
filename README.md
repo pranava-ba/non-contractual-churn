@@ -104,6 +104,18 @@ The first term (individual stochasticity in $\lambda_i, \mu_i, \tau_i$ compounde
 
 ---
 
+## Forecasting service: data retention settings
+
+The C++ service (`cpp/`) keeps each uploaded file only as long as the user chose. These environment
+variables set the server defaults and caps (worker and API both read them):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PARETO_UPLOAD_RETENTION_DAYS` | 30 | Days an upload is kept when the user does not choose (1-3650) |
+| `PARETO_UPLOAD_RETENTION_MAX_DAYS` | 365 | Largest `retention_days` a user may request |
+| `PARETO_RESULTS_RETENTION_DAYS` | 0 | 0 keeps results until the user deletes the job; N purges whole jobs N days after they finish |
+| `PARETO_RETENTION_SWEEP_S` | 3600 | Seconds between retention sweeps (minimum 60) |
+
 ## License
 
 This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.

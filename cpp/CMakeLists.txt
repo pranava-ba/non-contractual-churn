@@ -52,6 +52,7 @@ add_library(amortized_inference
     src/subprocess.cpp
     src/mcmc_fit.cpp
     src/worker.cpp
+    src/retention.cpp
     src/api_routes.cpp
 )
 target_include_directories(amortized_inference PUBLIC include)
@@ -116,6 +117,7 @@ add_executable(unit_tests
     tests/test_mcmc_fit.cpp
     tests/test_worker.cpp
     tests/test_integration_upload_to_results.cpp
+    tests/test_retention.cpp
 )
 target_link_libraries(unit_tests PRIVATE amortized_inference Catch2::Catch2WithMain Drogon::Drogon)
 target_compile_definitions(unit_tests PRIVATE

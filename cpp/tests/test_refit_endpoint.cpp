@@ -304,3 +304,45 @@ TEST_CASE("POST /jobs/{id}/refit without the X-Pareto-Client header is refused w
                             src)[0]["n"].as<int>() == 0);
     REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestSlowJobQueueKey).has_value());
 }
+
+// ---- Ops hardening 2, Task 3: retention ----
+
+TEST_CASE("POST /jobs/{id}/refit is refused once the job's files were deleted",
+          "[api][refit][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    // The file is even still there (another job may share it): the job's own record decides.
+    StoreUpload("uploads/x.csv");
+    std::string src = InsertJob(db, cleanup, "done");
+    db->execSqlSync("UPDATE jobs SET files_deleted_at = now() WHERE id = $1::uuid", src);
+
+    auto resp = PostRefit(src);
+    REQUIRE(resp->getStatusCode() == drogon::k409Conflict);
+    REQUIRE(nlohmann::json::parse(resp->getBody())["error"] ==
+            "the original upload is no longer available");
+    REQUIRE(db->execSqlSync("SELECT count(*) AS n FROM jobs WHERE source_job_id = $1::uuid",
+                            src)[0]["n"].as<int>() == 0);
+}
+
+TEST_CASE("A refit inherits its source's retention choice", "[api][refit][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    StoreUpload("uploads/x.csv");
+    std::string src = InsertJob(db, cleanup, "done");
+    db->execSqlSync("UPDATE jobs SET retention_days = 12 WHERE id = $1::uuid", src);
+
+    auto resp = PostRefit(src);
+    REQUIRE(resp->getStatusCode() == drogon::k200OK);
+    const std::string refit = nlohmann::json::parse(resp->getBody())["job_id"];
+    REQUIRE(pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestSlowJobQueueKey) == refit);
+    auto row = db->execSqlSync(
+        "SELECT retention_mode, retention_days FROM jobs WHERE id = $1::uuid", refit);
+    REQUIRE(row[0]["retention_mode"].as<std::string>() == "keep");
+    REQUIRE(row[0]["retention_days"].as<int>() == 12);
+}

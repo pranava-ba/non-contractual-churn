@@ -3,9 +3,12 @@
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
 
+#include <drogon/utils/Utilities.h>
+
 #include <string>
 
 #include "pareto_nbd/db.hpp"
+#include "pareto_nbd/storage.hpp"
 #include "job_cleanup.hpp"
 #include "test_server_fixture.hpp"
 
@@ -196,4 +199,146 @@ TEST_CASE("GET /jobs/{id} exposes has_clv: stored value, legacy fallback, null u
     const std::string legacy_none = insert("done", "");
     add_row(legacy_none, "insufficient_history");
     REQUIRE(body_of(legacy_none)["has_clv"] == false);
+}
+
+// ---- Ops hardening 2, Task 3: retention fields and DELETE /jobs/{id} ----
+
+namespace {
+
+drogon::HttpResponsePtr DeleteJob(const std::string& job_id, bool with_client_header = true) {
+    auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Delete);
+    req->setPath("/jobs/" + job_id);
+    if (with_client_header) req->addHeader("X-Pareto-Client", "ui");
+    auto [result, response] = client->sendRequest(req, 10.0);
+    REQUIRE(result == drogon::ReqResult::Ok);
+    return response;
+}
+
+drogon::HttpResponsePtr GetPath(const std::string& path) {
+    auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Get);
+    req->setPath(path);
+    auto [result, response] = client->sendRequest(req, 10.0);
+    REQUIRE(result == drogon::ReqResult::Ok);
+    return response;
+}
+
+const char* const kServerRoot = "./data/test_server_uploads";
+
+std::string InsertPlainJob(const drogon::orm::DbClientPtr& db,
+                           pareto_nbd::test::ScopedJobCleanup& cleanup, const std::string& status,
+                           const std::string& upload_path = "x") {
+    return cleanup.Track(db->execSqlSync("INSERT INTO jobs (business_id, status, upload_path) "
+                                         "VALUES ($1::uuid, $2, $3) RETURNING id",
+                                         pareto_nbd::kDefaultBusinessId, status, upload_path)[0]["id"]
+                             .as<std::string>());
+}
+
+}  // namespace
+
+TEST_CASE("GET /jobs/{id} reports the retention fields", "[api][jobs][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+
+    SECTION("a legacy row: keep, no days, no dates") {
+        auto body = nlohmann::json::parse(GetJob(InsertPlainJob(db, cleanup, "done"))->getBody());
+        REQUIRE(body["retention_mode"] == "keep");
+        REQUIRE(body["retention_days"].is_null());
+        REQUIRE(body["files_expire_at"].is_null());
+        REQUIRE(body["files_deleted_at"].is_null());
+        REQUIRE(body["can_refit"] == true);
+    }
+    SECTION("stored values, as ISO-8601 UTC strings") {
+        auto id = InsertPlainJob(db, cleanup, "done");
+        db->execSqlSync(
+            "UPDATE jobs SET retention_mode = 'keep', retention_days = 7, "
+            "files_expire_at = '2026-01-02 03:04:05+00', "
+            "files_deleted_at = '2026-01-03 00:00:00+00' WHERE id = $1::uuid",
+            id);
+        auto body = nlohmann::json::parse(GetJob(id)->getBody());
+        REQUIRE(body["retention_mode"] == "keep");
+        REQUIRE(body["retention_days"] == 7);
+        REQUIRE(body["files_expire_at"] == "2026-01-02T03:04:05Z");
+        REQUIRE(body["files_deleted_at"] == "2026-01-03T00:00:00Z");
+        // Its upload is gone, so it cannot be refit.
+        REQUIRE(body["can_refit"] == false);
+    }
+    SECTION("delete mode") {
+        auto id = InsertPlainJob(db, cleanup, "queued");
+        db->execSqlSync("UPDATE jobs SET retention_mode = 'delete' WHERE id = $1::uuid", id);
+        auto body = nlohmann::json::parse(GetJob(id)->getBody());
+        REQUIRE(body["retention_mode"] == "delete");
+        REQUIRE(body["retention_days"].is_null());
+    }
+}
+
+TEST_CASE("DELETE /jobs/{id} guards: header, id format, unknown job, unfinished job",
+          "[api][jobs][delete]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    const std::string done = InsertPlainJob(db, cleanup, "done");
+
+    auto no_header = DeleteJob(done, false);
+    REQUIRE(no_header->getStatusCode() == drogon::k403Forbidden);
+    REQUIRE(nlohmann::json::parse(no_header->getBody())["error"] ==
+            "missing or invalid X-Pareto-Client header");
+    REQUIRE(GetJob(done)->getStatusCode() == drogon::k200OK);  // nothing deleted
+
+    REQUIRE(DeleteJob("not-a-uuid")->getStatusCode() == drogon::k400BadRequest);
+    REQUIRE(DeleteJob("00000000-0000-0000-0000-0000000000b2")->getStatusCode() ==
+            drogon::k404NotFound);
+    for (const char* st : {"queued", "running"}) {
+        INFO(st);
+        const std::string id = InsertPlainJob(db, cleanup, st);
+        auto resp = DeleteJob(id);
+        REQUIRE(resp->getStatusCode() == drogon::k409Conflict);
+        REQUIRE(nlohmann::json::parse(resp->getBody())["error"] ==
+                "the job is still being processed");
+        REQUIRE(GetJob(id)->getStatusCode() == drogon::k200OK);
+    }
+}
+
+TEST_CASE("DELETE /jobs/{id} removes a finished job, its results and its upload",
+          "[api][jobs][delete]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kServerRoot);
+    pareto_nbd::LocalDiskStorage storage(kServerRoot);
+    const std::string key = "uploads/" + drogon::utils::getUuid() + ".csv";
+    storage.Put(key, "customer_id,transaction_date\n");
+    const std::string id = InsertPlainJob(db, cleanup, "done", key);
+    db->execSqlSync("UPDATE jobs SET has_clv = false WHERE id = $1::uuid", id);
+    db->execSqlSync(
+        "WITH c AS (INSERT INTO customers (business_id, external_customer_id, first_seen_job_id) "
+        "VALUES ($1::uuid, $2, $3::uuid) RETURNING id, external_customer_id) "
+        "INSERT INTO forecast_results (job_id, customer_id, external_customer_id, "
+        "expected_purchases, p_alive, clv_point, clv_lower, clv_upper, model_params) "
+        "SELECT $3::uuid, c.id, c.external_customer_id, 1, 0.5, 0, 0, 0, '{}'::jsonb FROM c",
+        pareto_nbd::kDefaultBusinessId, "del-" + id, id);
+    // While the job row exists everything is served, whether its upload is deleted or not.
+    db->execSqlSync("UPDATE jobs SET files_deleted_at = now() WHERE id = $1::uuid", id);
+    REQUIRE(GetPath("/jobs/" + id + "/results")->getStatusCode() == drogon::k200OK);
+    REQUIRE(GetPath("/jobs/" + id + "/summary")->getStatusCode() == drogon::k200OK);
+    REQUIRE(GetPath("/jobs/" + id + "/export.csv")->getStatusCode() == drogon::k200OK);
+    db->execSqlSync("UPDATE jobs SET files_deleted_at = NULL WHERE id = $1::uuid", id);
+
+    auto resp = DeleteJob(id);
+    REQUIRE(resp->getStatusCode() == drogon::k200OK);
+    REQUIRE(nlohmann::json::parse(resp->getBody()) == nlohmann::json{{"deleted", true}});
+    REQUIRE(GetJob(id)->getStatusCode() == drogon::k404NotFound);
+    REQUIRE(GetPath("/jobs/" + id + "/results")->getStatusCode() == drogon::k404NotFound);
+    REQUIRE_FALSE(storage.Exists(key));
+    REQUIRE(db->execSqlSync("SELECT count(*) AS n FROM customers WHERE external_customer_id = $1",
+                            "del-" + id)[0]["n"]
+                .as<int64_t>() == 0);
+    // Deleting it again: it is gone.
+    REQUIRE(DeleteJob(id)->getStatusCode() == drogon::k404NotFound);
 }

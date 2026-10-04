@@ -5,7 +5,10 @@
 #include <drogon/drogon.h>
 
 #include <chrono>
+#include <filesystem>
+#include <iostream>
 #include <memory>
+#include <system_error>
 #include <thread>
 
 #include "pareto_nbd/api_routes.hpp"
@@ -84,6 +87,37 @@ private:
     std::thread server_thread_;
 };
 
+// The storage roots tests write their uploads, MCMC files and probes into, relative to the
+// working directory like every LocalDiskStorage root in the tests. Each one belongs to the tests
+// alone (never PARETO_UPLOAD_DIR or ./data/uploads, which a dev api_server/worker uses).
+const char* const kTestStorageRoots[] = {
+    "./data/test_server_uploads",   "./data/test_worker_uploads",
+    "./data/test_worker_uploads2",  "./data/test_worker_uploads_clv",
+    "./data/test_mcmc_uploads",     "./data/test_retention_uploads",
+    "./data/test_put_view_storage",
+};
+
+// Removes the test storage roots once the whole run has finished, so a full run leaves no files
+// behind under ./data. ScopedJobCleanup (with a storage root) already deletes the files of the
+// jobs it deletes. This catches the rest: files written without a job row (MCMC unit tests,
+// fixed-name fixtures shared between test cases) and files of a run that was aborted half-way.
+class TestStorageCleanupListener : public Catch::EventListenerBase {
+public:
+    using Catch::EventListenerBase::EventListenerBase;
+
+    void testRunEnded(Catch::TestRunStats const&) override {
+        for (const char* root : kTestStorageRoots) {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+            if (ec) {
+                std::cerr << "test cleanup: could not remove " << root << ": " << ec.message()
+                          << "\n";
+            }
+        }
+    }
+};
+
 }  // namespace
 
 CATCH_REGISTER_LISTENER(SharedServerListener)
+CATCH_REGISTER_LISTENER(TestStorageCleanupListener)

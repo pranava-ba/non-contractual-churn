@@ -12,6 +12,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
+#include <algorithm>
 
 #include <drogon/orm/Exception.h>
 
@@ -54,6 +57,33 @@ const std::string kSchemaPath = std::string(PROJECT_ROOT_DIR) + "/db/schema.sql"
 
 void SetRecordedVersion(const drogon::orm::DbClientPtr& db, int version) {
     db->execSqlSync("UPDATE schema_version SET version = $1 WHERE id = 1", version);
+}
+
+// kTestConnString with some key=value settings replaced (or added): a DSN for a throwaway
+// database or role on the same server, so the host and port always follow the dev DSN.
+std::string TestDsnWith(const std::vector<std::pair<std::string, std::string>>& overrides) {
+    std::istringstream in(pareto_nbd::kTestConnString);
+    std::vector<std::pair<std::string, std::string>> parts;
+    std::string token;
+    while (in >> token) {
+        const auto eq = token.find('=');
+        parts.emplace_back(token.substr(0, eq), eq == std::string::npos ? "" : token.substr(eq + 1));
+    }
+    for (const auto& [key, value] : overrides) {
+        auto it = std::find_if(parts.begin(), parts.end(),
+                               [&](const auto& p) { return p.first == key; });
+        if (it != parts.end()) {
+            it->second = value;
+        } else {
+            parts.emplace_back(key, value);
+        }
+    }
+    std::string out;
+    for (const auto& [key, value] : parts) {
+        if (!out.empty()) out += ' ';
+        out += key + "=" + value;
+    }
+    return out;
 }
 
 // Holds a lock on `jobs` that conflicts with ALTER TABLE (ROW EXCLUSIVE, what any INSERT or
@@ -111,8 +141,8 @@ uint64_t SchemaFileHash() {
 TEST_CASE("db/schema.sql is pinned to kSchemaVersion", "[db][schema]") {
     // When this fails you changed db/schema.sql: bump kSchemaVersion in db.hpp (so existing
     // databases get the change applied) and then update both numbers below.
-    constexpr int kPinnedVersion = 4;
-    constexpr uint64_t kPinnedHash = 13343342022624959783ULL;
+    constexpr int kPinnedVersion = 5;
+    constexpr uint64_t kPinnedHash = 6873167288320903650ULL;
     INFO("schema.sql FNV-1a (CR-stripped): " << SchemaFileHash() << "ULL");
     REQUIRE(pareto_nbd::kSchemaVersion == kPinnedVersion);
     REQUIRE(SchemaFileHash() == kPinnedHash);
@@ -309,8 +339,9 @@ TEST_CASE("ApplySchema names the missing TEMPORARY privilege", "[db][schema]") {
     admin->execSqlSync("CREATE DATABASE " + kDb);
     admin->execSqlSync("REVOKE TEMPORARY ON DATABASE " + kDb + " FROM PUBLIC");
 
-    auto notemp = pareto_nbd::ConnectDb("host=127.0.0.1 port=5432 dbname=" + kDb + " user=" +
-                                        kRole + " password=notemp");
+    // Same host and port as the dev DSN (kTestConnString), only the database and role differ.
+    auto notemp = pareto_nbd::ConnectDb(
+        TestDsnWith({{"dbname", kDb}, {"user", kRole}, {"password", "notemp"}}));
     REQUIRE(notemp);
     std::ostringstream log;
     std::string what;
@@ -545,18 +576,19 @@ TEST_CASE("ApplySchema records min_worker_version and never lowers it", "[db][sc
                                                pareto_nbd::kSchemaVersion));
 }
 
-TEST_CASE("A database recorded at version 3 is re-applied to version 4 and gets the page function",
+TEST_CASE("A database recorded at version 3 is re-applied to the current version and gets the "
+          "page function",
           "[db][schema][export-key]") {
     auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
     if (!db) { SKIP("Postgres not reachable"); }
     pareto_nbd::ApplySchema(db, kSchemaPath);
-    REQUIRE(pareto_nbd::kSchemaVersion == 4);
+    REQUIRE(pareto_nbd::kSchemaVersion >= 4);
     // As left by the interim v3 (commit 2ca0415): no page function, no partial index.
     db->execSqlSync("DROP FUNCTION IF EXISTS pareto_export_page(uuid, text, uuid, integer)");
     db->execSqlSync("DROP INDEX IF EXISTS forecast_results_missing_export_key_idx");
     SetRecordedVersion(db, 3);
     pareto_nbd::ApplySchema(db, kSchemaPath);
-    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == 4);
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
     REQUIRE(db->execSqlSync("SELECT count(*) AS n FROM pg_proc WHERE proname = "
                             "'pareto_export_page'")[0]["n"]
                 .as<int64_t>() == 1);
@@ -642,4 +674,59 @@ TEST_CASE("Applying schema v3 to a v2 database rewrites no existing result row",
         "'forecast_results' AND column_name = 'external_customer_id' "
         "AND table_schema = current_schema()");
     REQUIRE(nullable[0]["is_nullable"].as<std::string>() == "YES");
+}
+
+// Ops hardening 2, Task 3 (schema version 5): a version-4 database gains the retention columns
+// and existing rows read as legacy 'keep' rows with no expiry. Runs in a throwaway database on
+// the dev server, so dropping the columns never touches the shared one's retention choices.
+TEST_CASE("A version-4 database is migrated to the retention columns, legacy rows keep",
+          "[db][schema][retention]") {
+    auto admin = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!admin) { SKIP("Postgres not reachable"); }
+    const std::string kDb = "pareto_v4_migration_test";
+    auto drop = [&] { admin->execSqlSync("DROP DATABASE IF EXISTS " + kDb + " WITH (FORCE)"); };
+    drop();
+    struct Cleanup {
+        std::function<void()> fn;
+        ~Cleanup() {
+            try {
+                fn();
+            } catch (...) {
+            }
+        }
+    } on_exit{drop};
+    admin->execSqlSync("CREATE DATABASE " + kDb);
+    {
+        auto db = pareto_nbd::ConnectDb(TestDsnWith({{"dbname", kDb}}));
+        REQUIRE(db);
+        pareto_nbd::ApplySchema(db, kSchemaPath);
+        // Back to version 4: no retention columns or indexes.
+        db->execSqlSync("ALTER TABLE jobs DROP COLUMN retention_mode, DROP COLUMN retention_days, "
+                        "DROP COLUMN files_expire_at, DROP COLUMN files_deleted_at");
+        db->execSqlSync("DROP INDEX IF EXISTS jobs_upload_path_idx");
+        db->execSqlSync("DROP INDEX IF EXISTS customers_first_seen_job_id_idx");
+        SetRecordedVersion(db, 4);
+        const std::string id = db->execSqlSync(
+            "INSERT INTO jobs (business_id, status, upload_path, completed_at) "
+            "VALUES ($1::uuid, 'done', 'uploads/legacy.csv', now()) RETURNING id",
+            pareto_nbd::kDefaultBusinessId)[0]["id"].as<std::string>();
+
+        pareto_nbd::ApplySchema(db, kSchemaPath);
+        REQUIRE(pareto_nbd::CurrentSchemaVersion(db) == pareto_nbd::kSchemaVersion);
+        auto row = db->execSqlSync(
+            "SELECT retention_mode, retention_days, files_expire_at, files_deleted_at "
+            "FROM jobs WHERE id = $1::uuid",
+            id);
+        REQUIRE(row[0]["retention_mode"].as<std::string>() == "keep");
+        REQUIRE(row[0]["retention_days"].isNull());
+        REQUIRE(row[0]["files_expire_at"].isNull());
+        REQUIRE(row[0]["files_deleted_at"].isNull());
+        REQUIRE_THROWS(db->execSqlSync(
+            "UPDATE jobs SET retention_mode = 'archive' WHERE id = $1::uuid", id));
+        REQUIRE(db->execSqlSync("SELECT to_regclass('customers_first_seen_job_id_idx') IS NOT NULL "
+                                "AND to_regclass('jobs_upload_path_idx') IS NOT NULL AS ok")[0]["ok"]
+                    .as<bool>());
+        // A v4 worker stays allowed (it writes the rows v5 expects, see kMinWorkerSchemaVersion).
+        REQUIRE(pareto_nbd::WorkerSchemaCompatible(pareto_nbd::ReadSchemaVersions(db), 4));
+    }
 }

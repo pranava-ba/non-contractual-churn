@@ -13,6 +13,7 @@
 #include "pareto_nbd/api_routes.hpp"
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/queue.hpp"
+#include "pareto_nbd/retention.hpp"
 #include "pareto_nbd/storage.hpp"
 
 namespace {
@@ -110,8 +111,15 @@ int main() {
     auto upload_limiter = std::make_shared<pareto_nbd::ConcurrencyLimiter>(
         pareto_nbd::MaxConcurrentUploadsFromEnv(pareto_nbd::DefaultMaxConcurrentUploads(threads),
                                                 std::cerr));
+    // Retention settings (PARETO_UPLOAD_RETENTION_DAYS and friends, see retention.hpp): the API
+    // uses the default and maximum retention_days to validate uploads. The worker reads the same
+    // variables for its sweep. Printed once so the operator sees what is in force.
+    const pareto_nbd::RetentionSettings retention =
+        pareto_nbd::RetentionSettingsFromEnv(std::cerr);
+    std::cout << "api_server: retention: " << pareto_nbd::DescribeRetentionSettings(retention)
+              << std::endl;
     pareto_nbd::RegisterApiRoutes(storage, db, redis, pareto_nbd::kJobQueueKey,
-                                   pareto_nbd::kSlowJobQueueKey, upload_limiter);
+                                   pareto_nbd::kSlowJobQueueKey, upload_limiter, retention);
 
     drogon::app().setClientMaxBodySize(kMaxUploadBytes);
     drogon::app().setThreadNum(threads);

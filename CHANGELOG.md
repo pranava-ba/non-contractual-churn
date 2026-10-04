@@ -9,6 +9,24 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-04 — C++ SaaS app: data retention and deletion (backend)
+
+- **Per-job choice at upload.** `POST /uploads?retention=keep|delete&retention_days=N`. `keep` (default)
+  stores the file for N days (default `PARETO_UPLOAD_RETENTION_DAYS`, capped by
+  `PARETO_UPLOAD_RETENTION_MAX_DAYS`); `delete` removes the upload, MCMC intermediates and draws as soon as
+  the forecast is done (no refit afterwards). Bad values answer 400.
+- **Enforcement.** The worker sets `files_expire_at` in the same statement that flips the job to done, or
+  deletes the files at once in `delete` mode. A sweep in the reaper loop (`PARETO_RETENTION_SWEEP_S`)
+  deletes expired files and, only if `PARETO_RESULTS_RETENTION_DAYS` > 0, purges whole old jobs. Batches
+  of 500, idempotent, never throws; a failed file removal is retried by the next sweep.
+- **`DELETE /jobs/{id}`** (needs `X-Pareto-Client: ui`): 403 / 400 / 404 / 409 while queued or running /
+  200. One transaction under a row lock, so a worker cannot claim the job mid-delete. Customers another
+  job's results still reference are handed over, never deleted; refits of the deleted job keep their rows
+  with `source_job_id` cleared.
+- **`GET /jobs/{id}`** gains `retention_mode`, `retention_days`, `files_expire_at`, `files_deleted_at`;
+  `can_refit` is false once the files are gone. Legacy rows behave as `keep` with no expiry.
+- Schema bumped (see `kSchemaVersion`); full suite 290 cases / 18,776 assertions pass.
+
 ### 2026-10-04 — C++ SaaS app: stable export for any job size (revised after review)
 
 **Schema version 4 (second review).**

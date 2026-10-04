@@ -16,7 +16,9 @@
 #include <thread>
 #include <vector>
 
+#include <drogon/utils/Utilities.h>
 #include <nlohmann/json.hpp>
+#include <string_view>
 
 #include "pareto_nbd/clv.hpp"
 #include "pareto_nbd/db.hpp"
@@ -1971,4 +1973,227 @@ TEST_CASE("RunWorkerLoop claims nothing while the schema gate refuses", "[worker
     auto popped = pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestJobQueueKey);
     REQUIRE(popped.has_value());
     REQUIRE(*popped == job_id);
+}
+
+// ---- Ops hardening 2, Task 3: retention in the worker ----
+
+namespace {
+
+const char* const kRetentionRoot = "./data/test_worker_uploads";
+
+// A queued job with a fresh upload key, the given fit mode and retention choice.
+std::string InsertRetentionJob(drogon::orm::DbClientPtr db, pareto_nbd::test::ScopedJobCleanup& c,
+                               pareto_nbd::UploadStorage& storage, const std::string& csv,
+                               const std::string& fit_mode, const std::string& mode,
+                               const std::string& days, std::string* key_out) {
+    const std::string key = "uploads/ret-" + drogon::utils::getUuid() + ".csv";
+    storage.Put(key, csv);
+    if (key_out) *key_out = key;
+    return c.Track(db->execSqlSync(
+                         "INSERT INTO jobs (business_id, status, upload_path, fit_mode, "
+                         "retention_mode, retention_days) "
+                         "VALUES ($1::uuid, 'queued', $2, $3, $4, NULLIF($5, '')::int) RETURNING id",
+                         pareto_nbd::kDefaultBusinessId, key, fit_mode, mode, days)[0]["id"]
+                       .as<std::string>());
+}
+
+struct RetentionRow {
+    std::string status;
+    bool expire_null = true;
+    bool deleted_null = true;
+    bool draws_null = true;
+    double expire_minus_completed_days = -1;  // files_expire_at - completed_at, in days
+    int64_t results = 0;
+};
+
+RetentionRow ReadRetention(drogon::orm::DbClientPtr db, const std::string& id) {
+    auto r = db->execSqlSync(
+        "SELECT status, files_expire_at IS NULL AS en, files_deleted_at IS NULL AS dn, "
+        "mcmc_draws_path IS NULL AS drn, "
+        "COALESCE(EXTRACT(EPOCH FROM files_expire_at - completed_at) / 86400.0, -1)::float8 AS d, "
+        "(SELECT count(*) FROM forecast_results WHERE job_id = j.id) AS n "
+        "FROM jobs j WHERE id = $1::uuid",
+        id);
+    RetentionRow row;
+    row.status = r[0]["status"].as<std::string>();
+    row.expire_null = r[0]["en"].as<bool>();
+    row.deleted_null = r[0]["dn"].as<bool>();
+    row.draws_null = r[0]["drn"].as<bool>();
+    row.expire_minus_completed_days = r[0]["d"].as<double>();
+    row.results = r[0]["n"].as<int64_t>();
+    return row;
+}
+
+// Wraps LocalDiskStorage but never removes anything (a file locked by another process).
+class UndeletableStorage : public pareto_nbd::UploadStorage {
+public:
+    explicit UndeletableStorage(std::string root) : inner_(std::move(root)) {}
+    void Put(const std::string& k, std::string_view b) override { inner_.Put(k, b); }
+    bool Exists(const std::string& k) override { return inner_.Exists(k); }
+    void Remove(const std::string&) override {}
+    std::string GetPath(const std::string& k) override { return inner_.GetPath(k); }
+
+private:
+    pareto_nbd::LocalDiskStorage inner_;
+};
+
+}  // namespace
+
+TEST_CASE("retention=delete: the worker deletes the upload and the draws once the job is done",
+          "[worker][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRetentionRoot);
+    pareto_nbd::LocalDiskStorage storage(kRetentionRoot);
+    SetEnvW("PARETO_MCMC_CLI",
+            std::string(PROJECT_ROOT_DIR) + "/cpp/tests/fixtures/fake_mcmc_cli.py");
+    std::string key;
+    const std::string id =
+        InsertRetentionJob(db, cleanup, storage, kSmallCsv, "mcmc", "delete", "", &key);
+
+    pareto_nbd::ProcessOneJob(id, db, storage);
+
+    const RetentionRow row = ReadRetention(db, id);
+    REQUIRE(row.status == "done");
+    REQUIRE(row.results == 3);  // the results stay
+    REQUIRE_FALSE(storage.Exists(key));
+    REQUIRE_FALSE(row.deleted_null);
+    REQUIRE(row.draws_null);
+    REQUIRE_FALSE(storage.Exists("mcmc/" + id + "_draws.npz"));
+    REQUIRE_FALSE(storage.Exists("mcmc/" + id + "_cohort.csv"));
+    REQUIRE_FALSE(storage.Exists("mcmc/" + id + "_fit.json"));
+    REQUIRE_FALSE(row.expire_null);
+    REQUIRE(row.expire_minus_completed_days == 0.0);
+}
+
+TEST_CASE("retention=keep: the done flip sets files_expire_at = completed_at + retention_days",
+          "[worker][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRetentionRoot);
+    pareto_nbd::LocalDiskStorage storage(kRetentionRoot);
+    std::string key;
+    const std::string id =
+        InsertRetentionJob(db, cleanup, storage, kSmallCsv, "fast", "keep", "5", &key);
+
+    pareto_nbd::ProcessOneJob(id, db, storage);
+
+    const RetentionRow row = ReadRetention(db, id);
+    REQUIRE(row.status == "done");
+    REQUIRE(row.expire_minus_completed_days == 5.0);
+    REQUIRE(row.deleted_null);
+    REQUIRE(storage.Exists(key));
+}
+
+TEST_CASE("a failed job: deleted at once with retention=delete, else expires after its days",
+          "[worker][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRetentionRoot);
+    pareto_nbd::LocalDiskStorage storage(kRetentionRoot);
+    const std::string bad = "customer_id,amount\nA,10.0\n";  // no transaction_date
+    std::string k_del, k_keep;
+    const std::string del = InsertRetentionJob(db, cleanup, storage, bad, "fast", "delete", "", &k_del);
+    const std::string keep =
+        InsertRetentionJob(db, cleanup, storage, bad, "fast", "keep", "3", &k_keep);
+
+    pareto_nbd::ProcessOneJob(del, db, storage);
+    pareto_nbd::ProcessOneJob(keep, db, storage);
+
+    const RetentionRow d = ReadRetention(db, del);
+    REQUIRE(d.status == "failed");
+    REQUIRE_FALSE(storage.Exists(k_del));
+    REQUIRE_FALSE(d.deleted_null);
+    const RetentionRow k = ReadRetention(db, keep);
+    REQUIRE(k.status == "failed");
+    REQUIRE(storage.Exists(k_keep));
+    REQUIRE(k.deleted_null);
+    REQUIRE(k.expire_minus_completed_days == 3.0);
+}
+
+TEST_CASE("a file that cannot be deleted never fails the job, and the sweep retries it",
+          "[worker][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRetentionRoot);
+    UndeletableStorage stuck(kRetentionRoot);
+    std::string key;
+    const std::string id =
+        InsertRetentionJob(db, cleanup, stuck, kSmallCsv, "fast", "delete", "", &key);
+
+    pareto_nbd::ProcessOneJob(id, db, stuck);
+
+    RetentionRow row = ReadRetention(db, id);
+    REQUIRE(row.status == "done");
+    REQUIRE(row.results == 3);
+    REQUIRE(stuck.Exists(key));
+    REQUIRE(row.deleted_null);    // not recorded as deleted...
+    REQUIRE_FALSE(row.expire_null);  // ...but due, so the sweep picks it up
+
+    pareto_nbd::LocalDiskStorage storage(kRetentionRoot);
+    pareto_nbd::RetentionSweepOptions only;
+    only.only_job_ids = {id};
+    auto r = pareto_nbd::RunRetentionSweep(db, storage, pareto_nbd::RetentionSettings(),
+                                           std::nullopt, only);
+    REQUIRE(r.files_released == 1);
+    REQUIRE_FALSE(storage.Exists(key));
+    REQUIRE_FALSE(ReadRetention(db, id).deleted_null);
+}
+
+TEST_CASE("ReapStaleJobs makes a retention=delete job's files due at once", "[worker][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    auto insert = [&](const std::string& mode, const std::string& days) {
+        return cleanup.Track(db->execSqlSync(
+            "INSERT INTO jobs (business_id, status, upload_path, started_at, heartbeat_at, "
+            "retention_mode, retention_days) VALUES ($1::uuid, 'running', 'uploads/unused.csv', "
+            "now() - interval '2 hours', now() - interval '2 hours', $2, NULLIF($3, '')::int) "
+            "RETURNING id",
+            pareto_nbd::kDefaultBusinessId, mode, days)[0]["id"].as<std::string>());
+    };
+    const std::string del = insert("delete", "");
+    const std::string keep = insert("keep", "4");
+    REQUIRE(pareto_nbd::ReapStaleJobs(db, 3600) >= 2);
+    REQUIRE(ReadRetention(db, del).expire_minus_completed_days == 0.0);
+    REQUIRE(ReadRetention(db, keep).expire_minus_completed_days == 4.0);
+}
+
+TEST_CASE("RunReaperLoop runs the retention sweep", "[worker][retention][reaper]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, kRetentionRoot);
+    pareto_nbd::LocalDiskStorage storage(kRetentionRoot);
+    const std::string key = "uploads/ret-" + drogon::utils::getUuid() + ".csv";
+    storage.Put(key, "x");
+    const std::string id = cleanup.Track(db->execSqlSync(
+        "INSERT INTO jobs (business_id, status, upload_path, completed_at, retention_days, "
+        "files_expire_at) VALUES ($1::uuid, 'done', $2, now(), 1, now() - interval '1 minute') "
+        "RETURNING id",
+        pareto_nbd::kDefaultBusinessId, key)[0]["id"].as<std::string>());
+
+    std::atomic<bool> stop{false};
+    pareto_nbd::ReaperConfig cfg;
+    cfg.lease_seconds = 3600;  // reap nothing that belongs to other tests
+    cfg.interval_seconds = 1;
+    cfg.storage = &storage;
+    cfg.retention = pareto_nbd::RetentionSettings();
+    cfg.retention_only_job_ids = {id};
+    std::thread loop([&] { pareto_nbd::RunReaperLoop(db, cfg, stop); });
+    bool gone = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!gone && std::chrono::steady_clock::now() < deadline) {
+        gone = !storage.Exists(key);
+        if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    stop = true;
+    loop.join();
+    REQUIRE(gone);
+    REQUIRE_FALSE(ReadRetention(db, id).deleted_null);
 }

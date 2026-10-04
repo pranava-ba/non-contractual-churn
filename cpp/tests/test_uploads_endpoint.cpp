@@ -469,3 +469,75 @@ TEST_CASE("POST /uploads returns 503 and marks the job failed when the slow lane
     // Nothing reached the fast lane either.
     REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestJobQueueKey).has_value());
 }
+
+// ---- Ops hardening 2, Task 3: the retention choice ----
+
+TEST_CASE("POST /uploads stores the retention choice, defaulting to the server's keep days",
+          "[api][uploads][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, "./data/test_server_uploads");
+    const std::string csv =
+        "customer_id,transaction_date,amount\nA,2024-01-01,10.0\nA,2024-01-08,5.0\n";
+    auto stored = [&](const std::string& query) {
+        auto resp = PostUpload(csv, query);
+        REQUIRE(resp->getStatusCode() == drogon::k200OK);
+        const std::string id =
+            cleanup.Track(nlohmann::json::parse(resp->getBody())["job_id"].get<std::string>());
+        REQUIRE(pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey) == id);
+        auto row = db->execSqlSync(
+            "SELECT retention_mode, retention_days, files_expire_at, files_deleted_at "
+            "FROM jobs WHERE id = $1::uuid",
+            id);
+        REQUIRE(row[0]["files_expire_at"].isNull());  // set when the job finishes
+        REQUIRE(row[0]["files_deleted_at"].isNull());
+        return std::make_pair(row[0]["retention_mode"].as<std::string>(),
+                              row[0]["retention_days"].isNull()
+                                  ? -1
+                                  : row[0]["retention_days"].as<int>());
+    };
+    // The shared test server runs with the default settings (30 days, at most 365).
+    REQUIRE(stored("") == std::make_pair(std::string("keep"), 30));
+    REQUIRE(stored("?retention=keep") == std::make_pair(std::string("keep"), 30));
+    REQUIRE(stored("?retention=keep&retention_days=7") == std::make_pair(std::string("keep"), 7));
+    REQUIRE(stored("?retention_days=365") == std::make_pair(std::string("keep"), 365));
+    REQUIRE(stored("?retention=delete") == std::make_pair(std::string("delete"), -1));
+}
+
+TEST_CASE("POST /uploads rejects an invalid retention choice before storing anything",
+          "[api][uploads][retention]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db, "./data/test_server_uploads");
+    const std::string csv =
+        "customer_id,transaction_date,amount\nA,2024-01-01,10.0\nA,2024-01-08,5.0\n";
+    const size_t before = UploadFileCount();
+    struct Case {
+        const char* query;
+        const char* error;
+    };
+    for (const Case c : {
+             Case{"?retention=forever", "retention must be keep or delete"},
+             Case{"?retention=keep&retention_days=0",
+                  "retention_days must be an integer between 1 and 365"},
+             Case{"?retention_days=366", "retention_days must be an integer between 1 and 365"},
+             Case{"?retention_days=abc", "retention_days must be an integer between 1 and 365"},
+             Case{"?retention=delete&retention_days=5",
+                  "retention_days is only allowed with retention=keep"},
+         }) {
+        INFO(c.query);
+        auto resp = PostUpload(csv, c.query);
+        if (resp->getStatusCode() == drogon::k200OK) {  // wrongly accepted: still clean up
+            cleanup.Track(nlohmann::json::parse(resp->getBody())["job_id"].get<std::string>());
+            (void)pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestJobQueueKey);
+        }
+        REQUIRE(resp->getStatusCode() == drogon::k400BadRequest);
+        REQUIRE(nlohmann::json::parse(resp->getBody())["error"] == c.error);
+    }
+    REQUIRE(UploadFileCount() == before);
+    REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestJobQueueKey).has_value());
+}

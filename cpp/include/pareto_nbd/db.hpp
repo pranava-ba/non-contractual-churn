@@ -42,14 +42,23 @@ drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size
 // schema_version.min_worker_version. 4: the export key's final shape -- nullable column,
 // pareto_export_page, forecast_results_missing_export_key_idx (an interim, never released v3
 // had a NOT NULL column and no page function, and a database that applied it would never have
-// re-applied a changed v3 file).
-inline constexpr int kSchemaVersion = 4;
+// re-applied a changed v3 file). 5: retention -- jobs.retention_mode, retention_days,
+// files_expire_at, files_deleted_at, and the indexes jobs_upload_path_idx and
+// customers_first_seen_job_id_idx.
+inline constexpr int kSchemaVersion = 5;
 
 // The oldest worker schema version that may run against a database this binary has migrated.
 // ApplySchema raises schema_version.min_worker_version to it (never lowers it). 3: a worker built
 // for version 2 writes result rows without forecast_results.external_customer_id. It stays 3 for
 // schema version 4: v4 only adds a function and an index that workers never use, and a v3-built
 // worker writes exactly the rows v4 expects, so v3 workers remain compatible with a v4 database.
+// It also stays 3 for schema version 5: an older worker never reads or writes the retention
+// columns, so the job and result rows it writes are exactly what v5 expects. It does not enforce
+// retention (no immediate deletion, no files_expire_at), but nothing is lost: the retention sweep
+// of any v5 worker also picks up finished jobs without files_expire_at (a 'delete' job at once, a
+// 'keep' job at completed_at + retention_days), so the user's choice is applied as soon as one
+// v5 worker runs. Raising the minimum would instead stop every older worker from processing any
+// job during a rolling upgrade.
 inline constexpr int kMinWorkerSchemaVersion = 3;
 
 // schema_version's row: version and min_worker_version (both 0 when the table, the row or the

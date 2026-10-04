@@ -120,6 +120,26 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS has_clv BOOLEAN;
 -- too few customers), for jobs not done, and for jobs finished before this column existed.
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS pit_summary JSONB;
 
+-- Retention (schema version 5, see retention.hpp). retention_mode is the user's choice at upload:
+-- keep (the upload and the job's MCMC files stay for retention_days days after the job finished)
+-- or delete (they are deleted as soon as it finished). files_expire_at is when they are due,
+-- written by the statement that ends the job (done or failed), and files_deleted_at is when they
+-- were deleted (the job row and its results stay). Rows from before this version read as keep
+-- with no retention_days and no expiry: nothing of theirs is deleted unless the operator sets
+-- PARETO_RESULTS_RETENTION_DAYS. Adding a column with a constant default rewrites no row.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS retention_mode TEXT NOT NULL DEFAULT 'keep' CHECK (retention_mode IN ('keep','delete'));
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS retention_days INTEGER CHECK (retention_days > 0);
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS files_expire_at TIMESTAMPTZ;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS files_deleted_at TIMESTAMPTZ;
+-- Deleting a job's upload first checks that no other job (a refit) still reads the same file.
+CREATE INDEX IF NOT EXISTS jobs_upload_path_idx ON jobs (upload_path);
+
+-- Deleting a job (DELETE /jobs/{id} or the retention purge) deletes the customers it first saw.
+-- Without this index that lookup scans the whole customers table. customers is locked after jobs
+-- and before forecast_results, the order the worker's result transaction takes them in (see
+-- LOCK ORDER above).
+CREATE INDEX IF NOT EXISTS customers_first_seen_job_id_idx ON customers (first_seen_job_id);
+
 -- Idempotent for databases where forecast_results already existed before this column was
 -- added (CREATE TABLE IF NOT EXISTS above is a no-op against an existing table, so new
 -- columns must also be added here). Values: ok (normal forecast), insufficient_history

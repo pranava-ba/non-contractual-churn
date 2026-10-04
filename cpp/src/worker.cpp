@@ -280,8 +280,9 @@ void WriteCohortForecast(const std::string& job_id, drogon::orm::DbClientPtr db,
     }
 }
 
+// `retention_mode` receives the claimed job's retention_mode ("" when nothing was claimed).
 void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr db,
-                            UploadStorage& storage);
+                            UploadStorage& storage, std::string& retention_mode);
 
 }  // namespace
 
@@ -304,8 +305,10 @@ bool MarkJobFailed(drogon::orm::DbClientPtr db, const std::string& job_id,
         // does not cancel the UPDATE: it keeps its pooled DB connection until the row lock clears.
         auto done = std::make_shared<std::promise<std::string>>();  // "" = success
         auto result = done->get_future();
+        // files_expire_at in the same statement: a 'delete' job's upload is due at once.
         db->execSqlAsync(
-            "UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now() "
+            "UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now(), "
+            "files_expire_at = " + FilesExpireAtSql("now()") + " "
             "WHERE id = $1::uuid AND status = 'running'",
             [done](const drogon::orm::Result&) {
                 try {
@@ -525,9 +528,10 @@ void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, Uploa
     // unexpected exception marks the job failed with a reason (best-effort -- see
     // MarkFailedBestEffort), never crashes the worker. The heartbeat (a local of
     // ProcessOneJobUnguarded) is already stopped and joined when a handler below runs.
+    std::string retention_mode;
     try {
     try {
-        ProcessOneJobUnguarded(job_id, db, storage);
+        ProcessOneJobUnguarded(job_id, db, storage, retention_mode);
     } catch (const CommitResultUnknown& e) {
         LogLine("worker: job '" + job_id + "': " + e.what() +
                 "; marking it failed only if it is still running");
@@ -540,6 +544,12 @@ void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, Uploa
         LogLine("worker: job '" + job_id + "' failed with a non-standard exception");
         MarkFailedBestEffort(db, job_id, "internal error");
     }
+    // retention=delete: the files go as soon as the job has ended, done or failed. Only after
+    // the done flip (or the failure) committed: ReleaseJobFiles touches only a done/failed job,
+    // so a job still 'running' here (its failure could not be recorded) keeps its files until
+    // the reaper ends it and the retention sweep deletes them. A deletion that fails is logged
+    // and never fails the job: files_deleted_at stays NULL and the sweep retries.
+    if (retention_mode == "delete") (void)ReleaseJobFiles(db, storage, job_id);
     } catch (...) {
         // Only reachable if a handler above could not even build its log message (out of
         // memory): the never-throws contract still holds.
@@ -549,20 +559,21 @@ void ProcessOneJob(const std::string& job_id, drogon::orm::DbClientPtr db, Uploa
 namespace {
 
 void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr db,
-                            UploadStorage& storage) {
+                            UploadStorage& storage, std::string& retention_mode) {
     // Atomic claim: only a 'queued' job flips to 'running'. A duplicate delivery of the same id,
     // a job the API already marked failed (e.g. a late RPUSH after an enqueue timeout), a job
     // another lane is running, or a finished one all come back empty and are left untouched.
     auto job_rows = db->execSqlSync(
         "UPDATE jobs SET status = 'running', started_at = now(), heartbeat_at = now() "
         "WHERE id = $1::uuid AND status = 'queued' "
-        "RETURNING upload_path, fit_mode, interval_mode",
+        "RETURNING upload_path, fit_mode, interval_mode, retention_mode",
         job_id);
     if (job_rows.empty()) {
         LogLine("worker: job '" + job_id +
                 "' is not queued (unknown, already claimed, finished or failed), skipping");
         return;
     }
+    retention_mode = job_rows[0]["retention_mode"].as<std::string>();
     JobHeartbeat heartbeat(db, job_id, HeartbeatIntervalSeconds());
 
     std::string csv_path = storage.GetPath(job_rows[0]["upload_path"].as<std::string>());
@@ -653,11 +664,15 @@ void ProcessOneJobUnguarded(const std::string& job_id, drogon::orm::DbClientPtr 
         heartbeat.Stop();
         auto updated = tx.execSqlSync(
             // clock_timestamp(), not now(): now() is the transaction's start, before the chunks
-            // were written, while a heartbeat during the write would carry a later time.
-            "UPDATE jobs SET status = 'done', completed_at = clock_timestamp(), fit_method = $2, "
+            // were written, while a heartbeat during the write would carry a later time. Read
+            // once (t.ts), so files_expire_at is computed from exactly the stored completed_at.
+            "UPDATE jobs SET status = 'done', completed_at = t.ts, fit_method = $2, "
             "fit_note = NULLIF($3, ''), mcmc_draws_path = NULLIF($4, ''), "
             "interval_method = NULLIF($5, ''), interval_note = NULLIF($6, ''), has_clv = $7, "
-            "pit_summary = NULLIF($8, '')::jsonb "
+            "pit_summary = NULLIF($8, '')::jsonb, "
+            // When the files are due (retention), in the same statement as the done flip.
+            "files_expire_at = " + FilesExpireAtSql("t.ts") + " "
+            "FROM (SELECT clock_timestamp() AS ts) t "
             "WHERE id = $1::uuid AND status = 'running'",
             job_id, fit_method, fit_note, draws_key, ToString(intervals.method), intervals.note,
             forecast.has_clv, pit_json);
@@ -685,7 +700,8 @@ int ReapStaleJobs(drogon::orm::DbClientPtr db, int lease_seconds) {
     // job is never reaped before it is at least a lease old.
     auto r = db->execSqlSync(
         "WITH reaped AS ("
-        " UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now()"
+        " UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now(),"
+        " files_expire_at = " + FilesExpireAtSql("now()") +
         " WHERE status = 'running'"
         " AND COALESCE(GREATEST(heartbeat_at, started_at), created_at)"
         "     < now() - $1::int * interval '1 second'"
@@ -761,6 +777,8 @@ int RequeueLostJobs(drogon::orm::DbClientPtr db, drogon::nosql::RedisClientPtr r
 
 void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
                    const std::atomic<bool>& stop) {
+    // The first retention sweep runs right away, then every retention->sweep_seconds.
+    auto next_retention_sweep = std::chrono::steady_clock::now();
     while (!stop.load()) {
         try {
             const int n = ReapStaleJobs(db, cfg.lease_seconds);
@@ -772,6 +790,28 @@ void RunReaperLoop(drogon::orm::DbClientPtr db, const ReaperConfig& cfg,
             LogLine(std::string("worker: reaper sweep failed (continuing): ") + e.what());
         } catch (...) {
             LogLine("worker: reaper sweep failed with a non-standard error (continuing)");
+        }
+        if (cfg.storage != nullptr && cfg.retention &&
+            std::chrono::steady_clock::now() >= next_retention_sweep) {
+            next_retention_sweep = std::chrono::steady_clock::now() +
+                                   std::chrono::seconds(cfg.retention->sweep_seconds);
+            try {
+                RetentionSweepOptions options;
+                options.only_job_ids = cfg.retention_only_job_ids;
+                const RetentionSweepResult r =
+                    RunRetentionSweep(db, *cfg.storage, *cfg.retention, std::nullopt, options);
+                if (r.files_released + r.files_failed + r.jobs_purged + r.purge_failed > 0) {
+                    LogLine("worker: retention sweep deleted the files of " +
+                            std::to_string(r.files_released) + " job(s) (" +
+                            std::to_string(r.files_failed) + " to retry) and purged " +
+                            std::to_string(r.jobs_purged) + " job(s) (" +
+                            std::to_string(r.purge_failed) + " failed)");
+                }
+            } catch (const std::exception& e) {
+                LogLine(std::string("worker: retention sweep failed (continuing): ") + e.what());
+            } catch (...) {
+                LogLine("worker: retention sweep failed with a non-standard error (continuing)");
+            }
         }
         if (cfg.redis) {
             try {

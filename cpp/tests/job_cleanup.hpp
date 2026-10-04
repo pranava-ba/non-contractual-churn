@@ -7,19 +7,32 @@
 #include <utility>
 #include <vector>
 
+#include "pareto_nbd/retention.hpp"
+#include "pareto_nbd/storage.hpp"
+
 namespace pareto_nbd::test {
 
 // Deletes every job row a test registered with Track() when it goes out of scope -- also when a
 // REQUIRE fails, since Catch2 unwinds the stack -- together with what hangs off those jobs:
 // refit jobs created from them (source_job_id, recursively), their forecast_results, and the
-// customers they first created. A customer first seen in a tracked job that another (untracked)
-// job's results still reference is kept and re-pointed at that job, so cleanup never breaks a
-// foreign key of a row it does not own. Without this the shared dev database accumulates junk
-// rows, and old 'queued' ones would be re-pushed by a live worker's requeue sweep.
-// Cleanup errors are logged to stderr and swallowed (a destructor must not throw).
+// customers they first created. The rows go through the production delete routine
+// (pareto_nbd::DeleteJobRows, which DELETE /jobs/{id} and the retention purge use), so the test
+// helper and the product share one definition of "delete a job": a customer first seen in a
+// tracked job that another (untracked) job's results still reference is kept and re-pointed at
+// that job, so cleanup never breaks a foreign key of a row it does not own. Unlike the product,
+// the helper does not look at the status (a test's queued or running rows go too) and deletes
+// the refit descendants instead of unlinking them.
+//
+// With a storage_root (the LocalDiskStorage root the test's jobs live in), the jobs' files go
+// too, the same way the product removes them (pareto_nbd::RemoveJobFiles: the upload, the saved
+// draws and the mcmc/<id>_* intermediates; an upload another job still references is kept).
+// Without this the shared dev database accumulates junk rows, and old 'queued' ones would be
+// re-pushed by a live worker's requeue sweep. Cleanup errors are logged to stderr and swallowed
+// (a destructor must not throw).
 class ScopedJobCleanup {
 public:
-    explicit ScopedJobCleanup(drogon::orm::DbClientPtr db) : db_(std::move(db)) {}
+    explicit ScopedJobCleanup(drogon::orm::DbClientPtr db, std::string storage_root = "")
+        : db_(std::move(db)), storage_root_(std::move(storage_root)) {}
     ScopedJobCleanup(const ScopedJobCleanup&) = delete;
     ScopedJobCleanup& operator=(const ScopedJobCleanup&) = delete;
     ~ScopedJobCleanup() { Run(); }
@@ -41,29 +54,20 @@ public:
             }
             arr += '}';
             // Every tracked job plus its refit descendants.
-            const std::string all =
-                db_->execSqlSync(
-                       "WITH RECURSIVE t(id) AS ("
-                       " SELECT unnest($1::uuid[])"
-                       " UNION SELECT j.id FROM jobs j JOIN t ON j.source_job_id = t.id) "
-                       "SELECT COALESCE(array_agg(id), '{}')::text AS ids FROM t",
-                       arr)[0]["ids"]
-                    .as<std::string>();
-            db_->execSqlSync("DELETE FROM forecast_results WHERE job_id = ANY($1::uuid[])", all);
-            // Only the tracked jobs' own customers are looked up (through the
-            // forecast_results(customer_id) index), so the cost follows the test's rows, not the
-            // size of the shared database.
-            db_->execSqlSync(
-                "UPDATE customers c SET first_seen_job_id = o.job_id "
-                "FROM (SELECT DISTINCT ON (customer_id) customer_id, job_id FROM forecast_results "
-                "      WHERE customer_id IN (SELECT id FROM customers "
-                "                            WHERE first_seen_job_id = ANY($1::uuid[])) "
-                "      ORDER BY customer_id, created_at) o "
-                "WHERE c.id = o.customer_id AND c.first_seen_job_id = ANY($1::uuid[])",
-                all);
-            db_->execSqlSync("DELETE FROM customers WHERE first_seen_job_id = ANY($1::uuid[])",
-                             all);
-            db_->execSqlSync("DELETE FROM jobs WHERE id = ANY($1::uuid[])", all);
+            std::vector<std::string> all;
+            for (const auto& r : db_->execSqlSync(
+                     "WITH RECURSIVE t(id) AS ("
+                     " SELECT unnest($1::uuid[])"
+                     " UNION SELECT j.id FROM jobs j JOIN t ON j.source_job_id = t.id) "
+                     "SELECT id::text AS id FROM t",
+                     arr)) {
+                all.push_back(r["id"].as<std::string>());
+            }
+            const std::vector<pareto_nbd::JobFiles> files = pareto_nbd::DeleteJobRows(*db_, all);
+            if (!storage_root_.empty()) {
+                pareto_nbd::LocalDiskStorage storage(storage_root_);
+                for (const auto& f : files) (void)pareto_nbd::RemoveJobFiles(db_, storage, f);
+            }
             ids_.clear();
         } catch (const std::exception& e) {
             try {
@@ -76,6 +80,7 @@ public:
 
 private:
     drogon::orm::DbClientPtr db_;
+    std::string storage_root_;
     std::vector<std::string> ids_;
 };
 

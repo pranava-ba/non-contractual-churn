@@ -214,8 +214,8 @@ drogon::HttpResponsePtr EnqueueOrFailResponse(drogon::orm::DbClientPtr db,
                                                const std::string& job_id) {
     if (EnqueueJob(redis, job_id, queue_key)) return nullptr;
     db->execSqlSync(
-        "UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now() "
-        "WHERE id = $1::uuid",
+        "UPDATE jobs SET status = 'failed', error_reason = $2, completed_at = now(), "
+        "files_expire_at = " + FilesExpireAtSql("now()") + " WHERE id = $1::uuid",
         job_id, std::string("could not enqueue job for processing (queue unavailable)"));
     return JsonResponse({{"error", "job queue unavailable, please retry"}, {"job_id", job_id}},
                         drogon::k503ServiceUnavailable);
@@ -291,6 +291,12 @@ constexpr const char* kHasClvSql =
     "CASE WHEN j.status <> 'done' THEN NULL ELSE COALESCE(j.has_clv, "
     "EXISTS (SELECT 1 FROM forecast_results lr WHERE lr.job_id = j.id "
     "AND lr.data_quality = 'ok')) END";
+
+// SQL rendering the timestamptz expression in column as an ISO-8601 UTC string
+// ("2026-01-02T03:04:05Z"), NULL stays NULL. column is a trusted literal of this file.
+std::string IsoUtcSql(const std::string& column) {
+    return "to_char(" + column + " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')";
+}
 
 // Builds {"edges": [...], "counts": [...]} for one forecast_results column of one job.
 // `column` and `quality_clause` are TRUSTED string literals supplied by this file's own call
@@ -826,7 +832,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                        drogon::nosql::RedisClientPtr redis,
                        const std::string& queue_key,
                        const std::string& slow_queue_key,
-                       std::shared_ptr<ConcurrencyLimiter> upload_limiter) {
+                       std::shared_ptr<ConcurrencyLimiter> upload_limiter,
+                       const RetentionSettings& retention) {
     if (!upload_limiter) {
         upload_limiter = std::make_shared<ConcurrencyLimiter>(MaxConcurrentUploadsFromEnv());
     }
@@ -863,7 +870,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
     // The body is written straight from Drogon's view of it, never copied into a std::string.
     drogon::app().registerHandler(
         "/uploads",
-        [storage, db, redis, queue_key, slow_queue_key, upload_limiter](
+        [storage, db, redis, queue_key, slow_queue_key, upload_limiter, retention](
             const drogon::HttpRequestPtr& req,
             std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
             if (!IsCsvContentType(req->getHeader("content-type"))) {
@@ -895,6 +902,16 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 callback(JsonResponse(
                     {{"error", "interval_mode must be one of: auto, conformal, parametric, none"}},
                     drogon::k400BadRequest));
+                return;
+            }
+
+            // What happens to the upload once the job has finished (retention.hpp): keep it for
+            // retention_days days (default and maximum from the server's settings), or delete it
+            // right away. Validated before anything is stored.
+            const UploadRetention retention_choice = ParseUploadRetention(
+                req->getParameter("retention"), req->getParameter("retention_days"), retention);
+            if (!retention_choice.ok()) {
+                callback(JsonResponse({{"error", retention_choice.error}}, drogon::k400BadRequest));
                 return;
             }
 
@@ -949,9 +966,12 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             // refuse an MCMC refit that could never run (above kMcmcMaxCustomers).
             auto rows = db->execSqlSync(
                 "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode, "
-                "n_customers) VALUES ($1::uuid, 'queued', $2, $3, $4, $5::bigint) RETURNING id",
+                "n_customers, retention_mode, retention_days) VALUES ($1::uuid, 'queued', $2, $3, "
+                "$4, $5::bigint, $6, NULLIF($7, '')::int) RETURNING id",
                 pareto_nbd::kDefaultBusinessId, key, pareto_nbd::ToString(*mode),
-                pareto_nbd::ToString(*imode), static_cast<int64_t>(n_customers));
+                pareto_nbd::ToString(*imode), static_cast<int64_t>(n_customers),
+                retention_choice.mode,
+                retention_choice.days ? std::to_string(*retention_choice.days) : std::string());
             file_guard.armed = false;
             std::string job_id = rows[0]["id"].as<std::string>();
 
@@ -986,7 +1006,10 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             auto rows = db->execSqlSync(
                 "SELECT j.status, j.error_reason, j.fit_mode, j.fit_method, j.fit_note, "
                 "j.interval_mode, j.interval_method, j.interval_note, "
-                "j.source_job_id::text AS source_job_id, j.n_customers, " +
+                "j.source_job_id::text AS source_job_id, j.n_customers, "
+                "j.retention_mode, j.retention_days, " +
+                IsoUtcSql("j.files_expire_at") + " AS files_expire_at, " +
+                IsoUtcSql("j.files_deleted_at") + " AS files_deleted_at, " +
                 std::string(kHasClvSql) + " AS has_clv, "
                 "EXISTS (SELECT 1 FROM jobs r WHERE r.source_job_id = j.id "
                 "        AND r.status IN ('queued','running')) AS refit_pending "
@@ -1020,10 +1043,19 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             const bool has_size = !rows[0]["n_customers"].isNull();
             const int64_t n_customers = has_size ? rows[0]["n_customers"].as<int64_t>() : 0;
             body["n_customers"] = has_size ? nlohmann::json(n_customers) : nlohmann::json(nullptr);
+            // Retention (additive): the user's choice, and when the upload and MCMC files are
+            // due for deletion / were deleted (ISO-8601 UTC, null when not set).
+            body["retention_mode"] = rows[0]["retention_mode"].as<std::string>();
+            body["retention_days"] = rows[0]["retention_days"].isNull()
+                                         ? nlohmann::json(nullptr)
+                                         : nlohmann::json(rows[0]["retention_days"].as<int>());
+            body["files_expire_at"] = nullable("files_expire_at");
+            body["files_deleted_at"] = nullable("files_deleted_at");
             // Mirrors the refit handler's checks (except the upload-still-exists one, which the
-            // handler still reports as a 409).
+            // handler still reports as a 409): a job whose files were deleted has no upload left.
             body["can_refit"] =
                 rows[0]["status"].as<std::string>() == "done" &&
+                rows[0]["files_deleted_at"].isNull() &&
                 (rows[0]["fit_method"].isNull() ||
                  rows[0]["fit_method"].as<std::string>() != "mcmc") &&
                 (!has_size || n_customers <= static_cast<int64_t>(pareto_nbd::kMcmcMaxCustomers)) &&
@@ -1057,8 +1089,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
             auto rows = db->execSqlSync(
-                "SELECT status, upload_path, fit_method, interval_mode, n_customers "
-                "FROM jobs WHERE id = $1::uuid",
+                "SELECT status, upload_path, fit_method, interval_mode, n_customers, "
+                "files_deleted_at IS NOT NULL AS files_deleted FROM jobs WHERE id = $1::uuid",
                 id);
             if (rows.empty()) {
                 callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
@@ -1089,7 +1121,10 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             }
             // The refit re-reads the original upload, so fail fast (before inserting a job that
             // is certain to fail in the worker) if that file is gone.
-            if (!storage->Exists(rows[0]["upload_path"].as<std::string>())) {
+            // The job's own record first: once its files were deleted (retention) the upload is
+            // gone for this job, even if another job still shares the file.
+            if (rows[0]["files_deleted"].as<bool>() ||
+                !storage->Exists(rows[0]["upload_path"].as<std::string>())) {
                 callback(JsonResponse({{"error", "the original upload is no longer available"}},
                                        drogon::k409Conflict));
                 return;
@@ -1101,10 +1136,12 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             std::string new_id;
             try {
                 auto ins = db->execSqlSync(
+                    // The refit reads the same upload, so it inherits the source's retention.
                     "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode, "
-                    "source_job_id, n_customers) "
+                    "source_job_id, n_customers, retention_mode, retention_days) "
                     "SELECT $1::uuid, 'queued', upload_path, 'mcmc', interval_mode, id, "
-                    "n_customers FROM jobs WHERE id = $2::uuid RETURNING id",
+                    "n_customers, retention_mode, retention_days FROM jobs WHERE id = $2::uuid "
+                    "RETURNING id",
                     pareto_nbd::kDefaultBusinessId, id);
                 if (ins.empty()) {
                     // The source row vanished between the SELECT above and this INSERT.
@@ -1125,6 +1162,41 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             callback(JsonResponse({{"job_id", new_id}}, drogon::k200OK));
         },
         {drogon::Post});
+
+    // DELETE /jobs/{id}: deletes a finished job entirely -- its results, the customers only it
+    // referenced, the job row, its upload and MCMC files (DeleteJobData). Afterwards every
+    // /jobs/{id} route answers 404. A queued or running job cannot be deleted (409: the worker
+    // would otherwise write results for a job that no longer exists). Same X-Pareto-Client: ui
+    // guard as the refit route (403 without it), checked before anything else.
+    drogon::app().registerHandler(
+        "/jobs/{id}",
+        [db, storage](const drogon::HttpRequestPtr& req,
+                      std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                      const std::string& id) {
+            if (req->getHeader("x-pareto-client") != "ui") {
+                callback(JsonResponse({{"error", "missing or invalid X-Pareto-Client header"}},
+                                      drogon::k403Forbidden));
+                return;
+            }
+            if (!IsValidUuidFormat(id)) {
+                callback(
+                    JsonResponse({{"error", "invalid job id format"}}, drogon::k400BadRequest));
+                return;
+            }
+            switch (DeleteJobData(db, *storage, id)) {
+                case DeleteJobOutcome::kNotFound:
+                    callback(JsonResponse({{"error", "job not found"}}, drogon::k404NotFound));
+                    return;
+                case DeleteJobOutcome::kBusy:
+                    callback(JsonResponse({{"error", "the job is still being processed"}},
+                                          drogon::k409Conflict));
+                    return;
+                case DeleteJobOutcome::kDeleted:
+                    break;
+            }
+            callback(JsonResponse({{"deleted", true}}, drogon::k200OK));
+        },
+        {drogon::Delete});
 
     // GET /jobs/{id}/results: paginated per-customer forecasts for a completed job. Same
     // id-into-::uuid-cast pattern as /jobs/{id} above, so the same format check runs first.
