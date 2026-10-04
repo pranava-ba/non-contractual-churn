@@ -74,6 +74,8 @@ async function main() {
   const summary = await (await get(`/api/jobs/${job_id}/summary`)).json();
   if (!(summary.n_customers > 0)) fail('summary has no customers');
   if (summary.histograms.p_alive.counts.length !== 10) fail('p_alive histogram should have 10 bins');
+  if (!('pit' in summary)) fail('summary has no pit field');
+  if (summary.pit !== null) fail('3-customer sample should have pit: null');
   ok(`summary: ${summary.n_customers} customers, mean P(alive) ${summary.mean_p_alive.toFixed(3)}`);
 
   const results = await (await get(`/api/jobs/${job_id}/results?page=1&page_size=5&sort=p_alive&order=desc`)).json();

@@ -9,6 +9,16 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-04 — C++ SaaS app: PIT calibration card (frontend)
+- New `PitCard` on the dashboard: a 10-bar PIT histogram (`pitHistogramOptions`, dashed "Expected if
+  calibrated" line at n/10; `Chart.svelte` now registers ECharts' `MarkLineComponent`) with a verdict (KS vs the
+  5% critical value) shown only when n >= 100. The miscalibrated sentence adds "the CLV range is corrected for
+  this" only for conformal jobs (`Dashboard` takes `intervalMethod` from `JobView`). `pit` null or absent
+  (older API) shows a one-line explanation instead. Types: `JobSummary.pit`; smoke script asserts the field
+  (`null` for the 3-customer sample).
+- Limitation: the PITs describe the fast estimator fitted on the earlier window; for MCMC jobs they indicate
+  model-family calibration on the user's data, not the exact MCMC fit.
+
 ### 2026-10-03 — C++ SaaS app: PIT calibration diagnostic (backend)
 - **What it is.** The conformal CLV-interval mode already backtests the upload (re-ingest as of
   `max_date − 26 weeks`, fit with the fast estimator, simulate each customer's purchase count over the next

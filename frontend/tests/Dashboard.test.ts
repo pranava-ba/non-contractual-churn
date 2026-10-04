@@ -98,6 +98,27 @@ describe('Dashboard', () => {
     expect(screen.getByRole('columnheader', { name: /clv range/i })).toBeInTheDocument();
   });
 
+  it('renders the PIT card with a chart when the summary has pit', async () => {
+    getSummary.mockResolvedValue({
+      ...summary,
+      pit: { bins: Array(10).fill(15), n: 150, ks: 0.02, ks_critical_5pct: 0.11, calibrated: true }
+    });
+    render(Dashboard, { props: { jobId: 'j', intervalMethod: 'conformal' } });
+    expect(await screen.findByLabelText('Calibration check (PIT histogram)')).toBeInTheDocument();
+    expect(screen.getByText('Forecasts look well calibrated on your earlier history.')).toBeInTheDocument();
+  });
+
+  it.each([['null', { pit: null }], ['absent (legacy API)', {}]])(
+    'shows the explanation and no PIT chart when pit is %s',
+    async (_n, extra) => {
+      getSummary.mockResolvedValue({ ...summary, ...extra });
+      render(Dashboard, { props: { jobId: 'j' } });
+      await screen.findByLabelText('Distribution of P(alive)');
+      expect(screen.getByText(/Calibration check needs at least 26 weeks/)).toBeInTheDocument();
+      expect(screen.queryByLabelText('Calibration check (PIT histogram)')).not.toBeInTheDocument();
+    }
+  );
+
   it('shows an error when the summary cannot be loaded', async () => {
     getSummary.mockRejectedValue(new ApiError(500, 'Request failed (HTTP 500)'));
     render(Dashboard, { props: { jobId: 'j' } });

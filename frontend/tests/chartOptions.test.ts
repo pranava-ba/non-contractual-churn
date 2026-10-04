@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { histogramOption } from '../src/lib/chartOptions';
+import { histogramOption, pitHistogramOptions } from '../src/lib/chartOptions';
 
 const fmt = (n: number) => n.toFixed(1);
 
@@ -30,5 +30,27 @@ describe('histogramOption', () => {
     expect(() => histogramOption({ edges: [0, 1], counts: [1, 2] }, { title: 't', seriesName: 's', xLabel: 'x', fmt })).toThrow(
       'edges must have counts.length + 1 entries'
     );
+  });
+});
+
+describe('pitHistogramOptions', () => {
+  const pit = { bins: [30, 12, 8, 10, 9, 11, 10, 7, 13, 40], n: 150, ks: 0.12, ks_critical_5pct: 0.11, calibrated: false };
+
+  it('has ten labelled bins carrying the PIT counts', () => {
+    const o: any = pitHistogramOptions(pit);
+    expect(o.xAxis.data).toHaveLength(10);
+    expect(o.xAxis.data[0]).toBe('0–0.1');
+    expect(o.xAxis.data[9]).toBe('0.9–1');
+    expect(o.series[0].type).toBe('bar');
+    expect(o.series[0].data).toEqual(pit.bins);
+    expect(o.yAxis.name).toBe('Customers');
+  });
+
+  it('marks the expected count n/10 with a labelled horizontal line', () => {
+    const o: any = pitHistogramOptions(pit);
+    const line = o.series[0].markLine.data[0];
+    expect(line.yAxis).toBe(15);
+    expect(line.label.formatter).toBe('Expected if calibrated');
+    expect(o.aria.enabled).toBe(true);
   });
 });

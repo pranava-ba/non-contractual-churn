@@ -3,13 +3,14 @@
   import { api, ApiError } from '$lib/api';
   import { histogramOption } from '$lib/chartOptions';
   import { formatMoney, formatNum, formatPct } from '$lib/format';
-  import type { DataQuality, JobSummary } from '$lib/types';
+  import type { DataQuality, IntervalMethod, JobSummary } from '$lib/types';
   import Chart from './Chart.svelte';
   import CustomerTable from './CustomerTable.svelte';
   import ExportBar from './ExportBar.svelte';
+  import PitCard from './PitCard.svelte';
   import SummaryTiles from './SummaryTiles.svelte';
 
-  let { jobId }: { jobId: string } = $props();
+  let { jobId, intervalMethod = null }: { jobId: string; intervalMethod?: IntervalMethod | null } = $props();
   let summary = $state<JobSummary | null>(null);
   let error = $state('');
 
@@ -74,6 +75,8 @@
         />
       </section>
     {/if}
+    <!-- A legacy API reply without the field renders the same as null. -->
+    <PitCard pit={summary.pit ?? null} {intervalMethod} />
   </div>
   <CustomerTable
     {jobId}

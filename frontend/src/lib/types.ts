@@ -63,6 +63,17 @@ export interface Histogram {
   counts: number[];
 }
 
+/** Backtest PIT summary (Uniform(0,1) under a calibrated model). */
+export interface PitSummary {
+  /** Ten equal-width bins on [0,1]. */
+  bins: number[];
+  n: number;
+  /** One-sample Kolmogorov-Smirnov statistic against Uniform(0,1). */
+  ks: number;
+  ks_critical_5pct: number;
+  calibrated: boolean;
+}
+
 export interface JobSummary {
   job_id: string;
   n_customers: number;
@@ -75,4 +86,6 @@ export interface JobSummary {
   total_clv: number | null;
   has_clv_interval: boolean;
   histograms: { p_alive: Histogram; expected_purchases: Histogram; clv_point: Histogram | null };
+  /** null when no backtest ran (too little history, too few customers, or CLV range off); absent on an older API. */
+  pit?: PitSummary | null;
 }

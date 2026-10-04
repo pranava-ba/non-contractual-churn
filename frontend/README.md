@@ -132,7 +132,7 @@ Environment variables:
 
 - `src/lib/api.ts` — typed client for the Drogon endpoints · `src/lib/types.ts` — API types
 - `src/lib/csvHeader.ts` — client-side header validation · `src/lib/poller.ts` — job polling
-- `src/lib/chartOptions.ts` + `components/Chart.svelte` — ECharts histograms
+- `src/lib/chartOptions.ts` + `components/Chart.svelte` — ECharts histograms · `components/PitCard.svelte` — PIT calibration card (histogram + KS verdict)
 - `src/lib/server/proxy.ts` + `src/hooks.server.ts` — the `/api` proxy
 - `src/routes/+page.svelte` — upload · `src/routes/jobs/[id]/+page.svelte` — status → dashboard
 

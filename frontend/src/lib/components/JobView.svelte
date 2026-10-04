@@ -92,7 +92,7 @@
     {#if job.interval_note}<p class="note">{job.interval_note}</p>{/if}
     {#if refitError}<p class="errors" role="alert">{refitError}</p>{/if}
     {#key id}
-      <Dashboard jobId={id} />
+      <Dashboard jobId={id} intervalMethod={job.interval_method} />
     {/key}
   </div>
 {/if}

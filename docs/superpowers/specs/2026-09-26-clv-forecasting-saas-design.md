@@ -51,8 +51,9 @@ job queue and job-status cache between the API and workers.
   diagnostic, P(active) histogram) via **ECharts** (through a Svelte
   wrapper), plus a sortable/filterable per-customer table (expected
   purchases, P(alive), CLV point + interval). *(The PIT/calibration
-  diagnostic is deferred: it needs a held-out future that production uploads
-  do not have. CLV intervals follow the upload's
+  diagnostic is no longer deferred: it uses the PITs of the conformal backtest and is shown
+  when that backtest ran, as a 10-bin histogram with a KS verdict.
+  CLV intervals follow the upload's
   `interval_mode`: `auto` (calibrated when the history allows, else model-based),
   `conformal` (calibrated by a temporal backtest of the upload itself),
   `parametric` (model-based predictive quantiles, uncalibrated) or `none`
@@ -107,7 +108,7 @@ Picks jobs off the Redis queue and runs the estimation pipeline:
    (order-statistic based, not iterative).
    The conformal warp is calibrated by a temporal backtest of the upload
    itself (fit on an early window, score the later one); the PITs that
-   backtest produces could later feed the deferred PIT diagnostic.
+   backtest produces feed the dashboard's PIT calibration card.
 5. Results are written to Postgres; the export CSV is generated on demand
    or cached in MinIO.
 
