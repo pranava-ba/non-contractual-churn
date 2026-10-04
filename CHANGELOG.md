@@ -9,6 +9,25 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-10-04 — C++ SaaS app: overlay triplet removes the ONNX "Schema error" noise
+
+- **Cause.** The vcpkg `onnxruntime` port requires the `onnx` port to be built with
+  `ONNX_DISABLE_STATIC_REGISTRATION=ON` (its portfile warns about it), but the stock `onnx` port does not
+  set it. onnx therefore registered its operator schemas at load time and onnxruntime registered them again
+  when a model loaded: about 611 `Schema error: Trying to register schema ... already registered` lines on
+  stderr per full test run, and a Debug-only assertion.
+- **Fix.** Overlay triplets `cpp/triplets/x64-windows.cmake` and `x64-linux.cmake` are copies of the stock
+  triplets plus `-DONNX_DISABLE_STATIC_REGISTRATION=ON` for the `onnx` port. `cpp/CMakePresets.json` sets
+  `VCPKG_OVERLAY_TRIPLETS`, so the `default` preset picks them up from a fresh clone.
+- **Cost.** A triplet file is part of every port's ABI hash, so the first configure rebuilt all 98 ports
+  (about 1.5 hours here, and it needs roughly 30 GB of scratch space in `vcpkg/buildtrees` unless
+  `-DVCPKG_INSTALL_OPTIONS=--clean-buildtrees-after-build` is passed). Later configures reuse the install.
+- **Verified.** `[amortized_model]` prints 0 Schema error lines (was 611 in a full run); the full suite is
+  identical (290 cases, 18,776 assertions, 0 skipped, jobs-row delta 0); api_server and worker start and the
+  live smoke script passes.
+- **Debug builds.** The Release-by-default workaround in `cpp/CMakeLists.txt` is kept: a Debug build and run
+  of `[amortized_model]` was not tried, so it is not shown to be unnecessary.
+
 ### 2026-10-04 — C++ SaaS app: data retention and deletion (backend)
 
 - **Per-job choice at upload.** `POST /uploads?retention=keep|delete&retention_days=N`. `keep` (default)

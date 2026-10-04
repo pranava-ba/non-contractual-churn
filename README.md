@@ -104,6 +104,22 @@ The first term (individual stochasticity in $\lambda_i, \mu_i, \tau_i$ compounde
 
 ---
 
+## Forecasting service: build
+
+Windows, from a Developer prompt (or after `vcvars64.bat`), with `VCPKG_ROOT` set to a vcpkg checkout:
+
+```
+cd cpp
+cmake --preset default -DCMAKE_BUILD_TYPE=Release -DVCPKG_INSTALL_OPTIONS=--clean-buildtrees-after-build
+cmake --build build --target unit_tests api_server worker
+```
+
+The preset points vcpkg at the overlay triplets in `cpp/triplets/`, which build the `onnx` port with
+`ONNX_DISABLE_STATIC_REGISTRATION=ON` (required by `onnxruntime`; without it every model load prints
+hundreds of "Schema error ... already registered" lines). The first configure builds all dependencies
+(about 1.5 hours); start the stack with `docker compose up -d`, then `api_server`, then `worker`, and
+`npm run dev` in `frontend/`.
+
 ## Forecasting service: data retention settings
 
 The C++ service (`cpp/`) keeps each uploaded file only as long as the user chose. These environment
