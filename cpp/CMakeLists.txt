@@ -1,18 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 project(pareto_nbd_inference CXX)
 
-# Default to a Release build. This vcpkg build of onnxruntime 1.23.2 (which
-# statically embeds onnx 1.19.0) has a debug-only assertion in onnx's
-# operator-schema registry (schema.cc's SchemasRegisterer, guarded by
-# #ifndef NDEBUG) that spuriously fires the moment any ONNX model is loaded
-# in a Debug build, aborting the process. The underlying duplicate-schema
-# condition it's asserting on is otherwise harmless (onnx's registry already
-# deduplicates and just logs "Schema error: Trying to register..." to
-# stderr) — the crash is purely a Debug-build artifact of this
-# onnxruntime/onnx/compiler combination. Release (NDEBUG defined) compiles
-# the assertion out entirely, so default to it here; pass
-# -DCMAKE_BUILD_TYPE=Debug explicitly if you need a debug build and can
-# accept AmortizedModel's tests failing.
+# Default to a Release build: with a single-config generator (Ninja) an unset build type means no
+# optimisation at all. Pass -DCMAKE_BUILD_TYPE=Debug for a debug build; with the overlay triplet in
+# triplets/ (onnx built with ONNX_DISABLE_STATIC_REGISTRATION=ON) the full suite passes in Debug too.
+# Before that overlay, a Debug build aborted when any ONNX model loaded (a debug-only assertion in
+# onnx's schema registry, fired by the duplicate registration the overlay now removes).
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
 endif()

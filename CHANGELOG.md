@@ -25,8 +25,10 @@ All notable changes to this project are documented here. The format is based on
 - **Verified.** `[amortized_model]` prints 0 Schema error lines (was 611 in a full run); the full suite is
   identical (290 cases, 18,776 assertions, 0 skipped, jobs-row delta 0); api_server and worker start and the
   live smoke script passes.
-- **Debug builds.** The Release-by-default workaround in `cpp/CMakeLists.txt` is kept: a Debug build and run
-  of `[amortized_model]` was not tried, so it is not shown to be unnecessary.
+- **Debug builds.** A Debug build with the overlay (configured through `cmake --preset default`, so that
+  command is verified) passes the full suite: 290 cases, 18,776 assertions, 0 Schema errors. The Debug-only
+  abort the old comment in `cpp/CMakeLists.txt` described is gone; Release stays the default build type
+  because an unset type under Ninja means no optimisation.
 
 ### 2026-10-04 — C++ SaaS app: data retention and deletion (backend)
 
