@@ -16,7 +16,8 @@ All notable changes to this project are documented here. The format is based on
 - **Why not just read the SQLSTATE.** Drogon 1.9.13's Postgres driver (`PgBatchConnection.cc`, which vcpkg
   builds since `LIBPQ_SUPPORTS_BATCH_MODE=ON`, and `PgConnection.cc` alike) turns every server error into
   a plain `drogon::orm::Failure(PQerrorMessage(...))`. It never calls `PQresultErrorField(...,
-  PG_DIAG_SQLSTATE)`, and `SqlError::sqlState()` is only filled by the SQLite backend.
+  PG_DIAG_SQLSTATE)`. Only the MySQL and SQLite backends construct a `SqlError`, so for Postgres
+  `sqlState()` was never available.
 - **Mechanism.** `ApplySchema` now runs each schema statement (and the `schema_version` insert) through a
   temporary PL/pgSQL wrapper, `pg_temp.pareto_try_exec(stmt)`. Its exception block catches the error on the
   server and returns `SQLSTATE` and `SQLERRM` as an ordinary result row. The client then throws a
@@ -30,8 +31,16 @@ All notable changes to this project are documented here. The format is based on
   `127.0.0.1:5433`, override with `PARETO_TEST_I18N_DB_CONN`), backs two `[i18n]` tests:
   - a lock timeout is recognised and retried, and the log contains no English text
   - a missing file or bad SQL fails fast with no retry
-  They skip with a clear message when that server is not running (`docker compose up -d postgres-i18n`).
-  A unit test checks that the detector reads 55P03 and ignores the message, in both directions.
+  The service is opt-in through the compose profile `i18n`, so a plain `docker compose up -d` neither
+  starts nor pulls it. Start it with `docker compose --profile i18n up -d postgres-i18n`. Without it, the
+  `[i18n]` tests skip with a clear message. A unit test checks that the detector reads 55P03 and ignores
+  the message, in both directions.
+- **TEMPORARY privilege.** The wrapper lives in `pg_temp`, so applying the schema needs the `TEMPORARY`
+  privilege on the database (PUBLIC has it by default). `ApplySchema` checks it first with
+  `has_database_privilege`. If it is missing, `ApplySchema` stops before any DDL with "schema apply needs
+  the TEMPORARY privilege on the database '<db>' (GRANT TEMPORARY ON DATABASE <db> TO <role>)" and does
+  not retry. The test for this uses a throwaway role and database. The requirement is documented in
+  `frontend/README.md` under "Schema and upgrades".
 
 ### 2026-10-04 — C++ SaaS app: PIT calibration card (frontend)
 - New `PitCard` on the dashboard: a 10-bar PIT histogram (`pitHistogramOptions`, dashed "Expected if

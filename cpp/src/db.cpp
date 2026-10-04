@@ -155,6 +155,18 @@ void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path
         trans->execSqlSync("SET LOCAL lock_timeout = '" +
                            std::to_string((std::max)(lock_timeout.count(), int64_t{1})) + "ms'");
         // Every statement below goes through it, so a lock timeout arrives as SQLSTATE 55P03.
+        // Creating it needs TEMPORARY on the database (PUBLIC has it by default): checked first
+        // so a hardened database gets an actionable message, not a localized generic one.
+        auto temp_ok = trans->execSqlSync(
+            "SELECT has_database_privilege(current_database(), 'TEMPORARY') AS ok, "
+            "current_database() AS db, current_user AS usr");
+        if (!temp_ok[0]["ok"].as<bool>()) {
+            throw std::runtime_error(
+                "ApplySchema: schema apply needs the TEMPORARY privilege on the database '" +
+                temp_ok[0]["db"].as<std::string>() + "' (GRANT TEMPORARY ON DATABASE " +
+                temp_ok[0]["db"].as<std::string>() + " TO " + temp_ok[0]["usr"].as<std::string>() +
+                ")");
+        }
         trans->execSqlSync(kCreateTryExec);
         size_t start = 0;
         while (start < sql.size()) {

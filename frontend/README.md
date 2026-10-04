@@ -34,6 +34,14 @@ refuses to start ("schema is out of date ... start api_server first") until the 
 version. **Upgrade order:** stop all old workers, start the new `api_server`, then start the new
 workers.
 
+**Database privilege.** To apply the schema, `api_server`'s role needs the `TEMPORARY` privilege
+on the database. PUBLIC has it by default, so this only matters if you revoked it. Each schema
+statement runs through a temporary PL/pgSQL function, `pg_temp.pareto_try_exec`, which reports
+the server's SQLSTATE. That is how a lock timeout (55P03) is recognised in any `lc_messages`
+language. Without the privilege, `api_server` exits with "schema apply needs the TEMPORARY
+privilege on the database". If revoking it is your policy, grant it to that role only:
+`GRANT TEMPORARY ON DATABASE <db> TO <role>`.
+
 ### Settings shared by both binaries
 
 - `PARETO_DB_CONN`: libpq connection string (default: the dev compose DSN). Its host may be a
@@ -100,6 +108,22 @@ libc++ >= 17 (MSVC 2022 works).
     npm test                                   # unit + component tests (no backend needed)
     npm run check                              # svelte-check / TypeScript
     node scripts/smoke.mjs                     # live end-to-end check (needs the stack above)
+
+The C++ tests (`cpp/build/unit_tests`) need the compose Postgres and Redis. The tests tagged
+`[i18n]` also need a second, opt-in Postgres. They prove that schema-apply lock timeouts are
+recognised when the server writes its messages in German:
+
+    docker compose --profile i18n up -d postgres-i18n
+
+- **Image:** Debian `postgres:16`, because the alpine dev image has no translations.
+- **Locale:** `lc_messages=de_DE.UTF-8`.
+- **Data:** kept in tmpfs and discarded when the container stops.
+- **Port:** `127.0.0.1:5433`.
+- **Connection:** the tests use `PARETO_TEST_I18N_DB_CONN`, which defaults to the dev credentials on
+  port 5433.
+
+A plain `docker compose up -d` neither starts nor pulls it. Without it, the two `[i18n]` tests skip
+with a message saying how to start it. They also skip if the server answers in English.
 
 ## Production build
 

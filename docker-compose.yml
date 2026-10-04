@@ -17,7 +17,10 @@ services:
   # used by test_db.cpp to prove lock-timeout detection does not depend on English error text.
   # The alpine image above is built without NLS, so it always answers in English whatever
   # lc_messages says. Data lives in tmpfs and is discarded when the container stops.
+  # Opt-in (profile "i18n"): a plain `docker compose up -d` does not start or pull it. Start it
+  # with `docker compose --profile i18n up -d postgres-i18n`. Without it the [i18n] tests skip.
   postgres-i18n:
+    profiles: ["i18n"]
     image: postgres:16
     entrypoint:
       - sh

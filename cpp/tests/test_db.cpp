@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <sstream>
@@ -280,6 +281,52 @@ TEST_CASE("SchemaApplyFailureMessage hints at a long transaction only for lock t
     }
 }
 
+// ApplySchema runs every statement through a pg_temp function, so a role without the TEMPORARY
+// privilege must get an explicit, actionable error (decided from has_database_privilege, not
+// from a localized server message), and nothing is retried. Runs in a throwaway database on the
+// dev server (revoking TEMP from PUBLIC there touches nothing else) with a throwaway role.
+TEST_CASE("ApplySchema names the missing TEMPORARY privilege", "[db][schema]") {
+    auto admin = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!admin) { SKIP("Postgres not reachable"); }
+    const std::string kDb = "pareto_notemp_test";
+    const std::string kRole = "pareto_notemp_test";
+    auto cleanup = [&] {
+        admin->execSqlSync("DROP DATABASE IF EXISTS " + kDb + " WITH (FORCE)");
+        admin->execSqlSync("DROP ROLE IF EXISTS " + kRole);
+    };
+    cleanup();  // leftovers of an aborted earlier run
+    struct Cleanup {
+        std::function<void()> fn;
+        ~Cleanup() {
+            try {
+                fn();
+            } catch (...) {
+            }
+        }
+    } on_exit{cleanup};
+    admin->execSqlSync("CREATE ROLE " + kRole + " LOGIN PASSWORD 'notemp'");
+    admin->execSqlSync("CREATE DATABASE " + kDb);
+    admin->execSqlSync("REVOKE TEMPORARY ON DATABASE " + kDb + " FROM PUBLIC");
+
+    auto notemp = pareto_nbd::ConnectDb("host=127.0.0.1 port=5432 dbname=" + kDb + " user=" +
+                                        kRole + " password=notemp");
+    REQUIRE(notemp);
+    std::ostringstream log;
+    std::string what;
+    try {
+        pareto_nbd::ApplySchemaWithRetry(notemp, kSchemaPath, 6, std::chrono::seconds(1), log);
+    } catch (const std::exception& e) {
+        what = e.what();
+        REQUIRE_FALSE(pareto_nbd::IsLockTimeoutError(e));
+    }
+    INFO(what);
+    REQUIRE(what.find("schema apply needs the TEMPORARY privilege on the database") !=
+            std::string::npos);
+    REQUIRE(log.str().empty());  // not retried
+    REQUIRE(pareto_nbd::CurrentSchemaVersion(notemp) == 0);  // nothing was applied
+    notemp.reset();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Ops hardening 2, Task 1: lock-timeout detection on a server whose messages are NOT English.
 // The dev Postgres (alpine) is built without NLS and always answers in English, so these tests
@@ -303,7 +350,7 @@ drogon::orm::DbClientPtr ConnectNonEnglishDb(std::string& why_not) {
     auto db = pareto_nbd::ConnectDb(I18nConnString());
     if (!db) {
         why_not = "non-English Postgres not reachable at '" + I18nConnString() +
-                  "' -- start it with `docker compose up -d postgres-i18n`";
+                  "' -- start it with `docker compose --profile i18n up -d postgres-i18n`";
         return nullptr;
     }
     const auto lc = db->execSqlSync("SHOW lc_messages")[0][0].as<std::string>();
@@ -314,6 +361,8 @@ drogon::orm::DbClientPtr ConnectNonEnglishDb(std::string& why_not) {
         probe = e.what();
     }
     // English text means the server has no translations (or an English locale): useless here.
+    // This text match is TEST-ONLY: it decides whether the test can run, never what the code
+    // under test does (IsLockTimeoutError reads only the SQLSTATE).
     if (probe.empty() || probe.find("does not exist") != std::string::npos) {
         why_not = "Postgres at '" + I18nConnString() + "' (lc_messages=" + lc +
                   ") does not write non-English messages: '" + probe + "'";

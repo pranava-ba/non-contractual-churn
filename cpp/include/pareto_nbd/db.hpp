@@ -69,7 +69,9 @@ bool SchemaIsCurrent(drogon::orm::DbClientPtr db);
 // drogon::orm::SqlError carrying the server's SQLSTATE: each statement runs through a temporary
 // PL/pgSQL wrapper (pg_temp.pareto_try_exec, dropped again before the commit) that catches the
 // error server-side and returns its SQLSTATE, because Drogon's Postgres driver passes on only
-// the (localized) message text.
+// the (localized) message text. Creating that function needs the TEMPORARY privilege on the
+// database (PUBLIC has it by default). Without it ApplySchema throws std::runtime_error "...
+// schema apply needs the TEMPORARY privilege on the database ..." before running any DDL.
 void ApplySchema(drogon::orm::DbClientPtr db, const std::string& schema_sql_path,
                  std::chrono::milliseconds lock_timeout = std::chrono::seconds(5));
 
