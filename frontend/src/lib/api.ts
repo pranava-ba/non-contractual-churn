@@ -80,6 +80,7 @@ export function createApi(fetchFn: typeof fetch = (...a) => fetch(...a)) {
       });
       if (q.quality) p.set('quality', q.quality);
       if (q.q) p.set('q', q.q);
+      if (q.segment) p.set('segment', q.segment);
       return call<ResultsPage>(`/api/jobs/${encodeURIComponent(id)}/results?${p}`);
     },
     getSummary: (id: string) => call<JobSummary>(`/api/jobs/${encodeURIComponent(id)}/summary`)

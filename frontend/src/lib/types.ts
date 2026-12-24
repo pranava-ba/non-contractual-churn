@@ -73,6 +73,7 @@ export interface ResultsQuery {
   order: 'asc' | 'desc';
   quality: DataQuality | '';
   q: string;
+  segment?: 'slipping';
 }
 
 export interface ResultsPage {
@@ -131,4 +132,6 @@ export interface JobSummary {
   pit?: PitSummary | null;
   /** null for an amortized fit (no posterior); absent on an older API. */
   params?: ParamSummary | null;
+  /** Valuable customers who may be leaving: null without value figures; absent on an older API. */
+  slipping?: { count: number; total_clv: number } | null;
 }

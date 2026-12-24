@@ -56,7 +56,7 @@ describe('CustomerTable', () => {
   it('clicking a header sorts by it, then toggles direction', async () => {
     render(CustomerTable, { props });
     await screen.findByText('C1');
-    const header = screen.getByRole('columnheader', { name: /clv/i });
+    const header = screen.getByRole('columnheader', { name: /^value$/i });
     await fireEvent.click(within(header).getByRole('button'));
     await waitFor(() =>
       expect(getResults).toHaveBeenLastCalledWith(
@@ -151,8 +151,28 @@ describe('CustomerTable', () => {
   it('hides the CLV and CLV-range columns when the job has no CLV', async () => {
     render(CustomerTable, { props: { ...props, hasClvInterval: true, hasClv: false } });
     await screen.findByText('C1');
-    expect(screen.queryByRole('columnheader', { name: /clv/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: /^value$/i })).not.toBeInTheDocument();
     expect(screen.queryByText('120.50')).not.toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: /p\(alive\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: /still active/i })).toBeInTheDocument();
+  });
+});
+
+describe('CustomerTable wording and segment', () => {
+  it('uses plain names and keeps the technical terms as tooltips', async () => {
+    getResults.mockReset();
+    getResults.mockResolvedValue(page([row()]));
+    render(CustomerTable, { props: { ...props, hasClvInterval: true } });
+    await screen.findByText('C1');
+    expect(screen.getByRole('columnheader', { name: /still active/i })).toHaveAttribute('title', 'P(alive)');
+    expect(screen.getByRole('columnheader', { name: /value range/i })).toBeInTheDocument();
+    expect(getResults.mock.lastCall?.[1]).not.toHaveProperty('segment');
+  });
+
+  it('shows no value range for a job without value figures', async () => {
+    getResults.mockReset();
+    getResults.mockResolvedValue(page([row()]));
+    render(CustomerTable, { props: { ...props, hasClv: false, hasClvInterval: true } });
+    await screen.findByText('C1');
+    expect(screen.queryByRole('columnheader', { name: /value/i })).toBeNull();
   });
 });

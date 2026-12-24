@@ -6,7 +6,7 @@ const refitJob = vi.fn();
 const goto = vi.fn();
 vi.mock('$app/navigation', () => ({ goto: (...a: unknown[]) => goto(...a) }));
 const getSummary = vi.fn((..._args: unknown[]) => new Promise(() => {})); // keep the dashboard in its loading state
-vi.mock('$app/state', () => ({ page: { params: { id: 'job-1' } } }));
+vi.mock('$app/state', () => ({ page: { params: { id: 'job-1' }, url: new URL('http://x/jobs/job-1?tab=health') } }));
 vi.mock('$lib/api', async (orig) => {
   const actual = await orig<typeof import('../src/lib/api')>();
   return {

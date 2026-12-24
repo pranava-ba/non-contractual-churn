@@ -27,7 +27,7 @@
   <h3>Calibration check</h3>
   {#if pit === null}
     <p class="muted">
-      Calibration check needs at least 26 weeks of earlier history and 100 customers, and the CLV range set to
+      Calibration check needs at least 26 weeks of earlier history and 100 customers, and the value range set to
       Automatic or Calibrated. It is also skipped for very large uploads or if the backtest could not run (see any
       note above).
     </p>
@@ -40,7 +40,7 @@
         <p class="verdict bad">
           Forecasts are miscalibrated on your earlier history ({ksText}).{intervalMethod ===
           'conformal'
-            ? ' The CLV range is corrected for this when set to Calibrated.'
+            ? ' The value range is corrected for this when set to Calibrated.'
             : ''}
         </p>
       {/if}
@@ -63,7 +63,7 @@
   section {
     background: var(--card);
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: var(--radius);
     padding: 1rem;
   }
   h3 {

@@ -165,3 +165,16 @@ describe('uploadCsv name', () => {
     expect(urls[1]).toBe('/api/uploads?fit_mode=auto&interval_mode=auto');
   });
 });
+
+describe('getResults segment', () => {
+  it('adds the segment only when asked for', async () => {
+    const fetchFn = vi.fn(async () => new Response('{}'));
+    const api = createApi(fetchFn as unknown as typeof fetch);
+    const q = { page: 1, pageSize: 50, sort: 'customer_id', order: 'asc', quality: '', q: '' } as const;
+    await api.getResults('j', q);
+    await api.getResults('j', { ...q, segment: 'slipping' });
+    const urls = (fetchFn.mock.calls as unknown as [string][]).map((c) => c[0]);
+    expect(urls[0]).not.toContain('segment');
+    expect(urls[1]).toContain('&segment=slipping');
+  });
+});

@@ -11,7 +11,7 @@
 </script>
 
 <div class="bar">
-  <a class="dl" href={exportUrl(jobId)} download={`forecasts-${jobId}.csv`}>Download CSV</a>
+  <a class="primary" href={exportUrl(jobId)} download={`forecasts-${jobId}.csv`}>Download CSV</a>
   {#if flagged.length}
     <details>
       <summary>About data-quality flags</summary>
@@ -31,14 +31,6 @@
     align-items: flex-start;
     flex-wrap: wrap;
     margin: 1rem 0;
-  }
-  .dl {
-    background: var(--accent);
-    color: #fff;
-    padding: 0.5rem 1rem;
-    border-radius: 8px;
-    text-decoration: none;
-    font-weight: 600;
   }
   details {
     color: var(--muted);

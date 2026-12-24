@@ -2,11 +2,45 @@
   import { goto } from '$app/navigation';
   import { api, ApiError } from '$lib/api';
   import { pollJob, PollTimeoutError, type PollOptions } from '$lib/poller';
+  import CustomerTable from '$lib/components/CustomerTable.svelte';
   import Dashboard from '$lib/components/Dashboard.svelte';
+  import ExportBar from '$lib/components/ExportBar.svelte';
+  import ModelHealth from '$lib/components/ModelHealth.svelte';
   import RetentionPanel from '$lib/components/RetentionPanel.svelte';
-  import type { JobInfo } from '$lib/types';
+  import Tabs from '$lib/components/Tabs.svelte';
+  import WhatToDo from '$lib/components/WhatToDo.svelte';
+  import { toTab, type TabId } from '$lib/tabs';
+  import type { DataQuality, JobInfo, JobSummary } from '$lib/types';
 
-  let { id, pollOptions = {} }: { id: string; pollOptions?: Partial<PollOptions> } = $props();
+  let {
+    id,
+    tab = null,
+    segment = null,
+    pollOptions = {}
+  }: { id: string; tab?: string | null; segment?: string | null; pollOptions?: Partial<PollOptions> } = $props();
+
+  // The address is the source (a reload or a card's link must land on the same view), but a click
+  // shows the tab at once and then updates the address.
+  let current = $state<TabId>('todo');
+  let slipping = $state(false);
+  $effect.pre(() => {
+    current = toTab(tab);
+    slipping = segment === 'slipping';
+  });
+  const show = (query: string) => goto(query, { keepFocus: true, noScroll: true });
+  function selectTab(next: TabId) {
+    current = next;
+    slipping = false;
+    show(`?tab=${next}`);
+  }
+  function clearSegment() {
+    slipping = false;
+    show('?tab=customers');
+  }
+
+  let summary = $state<JobSummary | null>(null);
+  let summaryError = $state('');
+  const qualities = $derived(Object.keys(summary?.quality_counts ?? {}) as DataQuality[]);
 
   let job = $state<JobInfo | null>(null);
   let notFound = $state(false);
@@ -40,6 +74,8 @@
     netError = '';
     timedOut = false;
     refitError = '';
+    summary = null;
+    summaryError = '';
     const ctl = new AbortController();
     pollJob(jobId, { ...pollOptions, getJob: api.getJob, onUpdate: (j) => (job = j), signal: ctl.signal }).catch((e) => {
       if (e?.name === 'AbortError') return;
@@ -48,6 +84,21 @@
       else netError = e instanceof ApiError ? e.message : 'Lost contact with the server';
     });
     return () => ctl.abort();
+  });
+
+  // One summary per finished job, shared by the tabs.
+  const doneId = $derived(job?.status === 'done' ? id : null);
+  $effect(() => {
+    const wanted = doneId;
+    if (!wanted) return;
+    api.getSummary(wanted).then(
+      (s) => {
+        if (wanted === id) summary = s;
+      },
+      (e) => {
+        if (wanted === id) summaryError = e instanceof ApiError ? e.message : 'Could not load the results';
+      }
+    );
   });
 </script>
 
@@ -73,52 +124,48 @@
   <p><a href="/">Upload another file</a></p>
 {:else}
   <div data-testid="job-done">
-    <h1>Your forecast</h1>
-    <p class="fit" data-testid="fit-info">
-      Fitted with: <strong>{job.fit_method === 'mcmc' ? 'High-precision (MCMC)' : 'Fast estimator'}</strong>
-      <!-- can_refit === true only: an API too old to send it gets no button (conservative). -->
-      {#if job.fit_method !== 'mcmc' && job.can_refit === true}
-        <button onclick={refit} disabled={refitting}>
-          {refitting ? 'Starting…' : 'Refit with high-precision MCMC'}
-        </button>
+    <h1>{job.name ?? 'Your forecast'}</h1>
+    <Tabs {current} onselect={selectTab} />
+    <div id="tabpanel" role="tabpanel" aria-labelledby={`tab-${current}`}>
+      {#if current === 'health'}
+        <ModelHealth {job} {summary} {refitting} {refitError} onrefit={refit} />
       {/if}
-    </p>
-    {#if job.fit_note}<p class="note">{job.fit_note}</p>{/if}
-    {#if job.interval_method}
-      <p class="fit" data-testid="interval-info">
-        CLV range: <strong>{job.interval_method === 'conformal'
-          ? 'Calibrated (90%, backtested on your history)'
-          : 'Model-based (90%, uncalibrated)'}</strong>
-      </p>
-    {/if}
-    {#if job.interval_note}<p class="note">{job.interval_note}</p>{/if}
-    {#if refitError}<p class="errors" role="alert">{refitError}</p>{/if}
-    <RetentionPanel {job} />
-    {#key id}
-      <Dashboard jobId={id} intervalMethod={job.interval_method} />
-    {/key}
+      {#if summaryError}
+        <p role="alert" class="errors">{summaryError}</p>
+      {:else if !summary}
+        <p>Loading results…</p>
+      {:else if current === 'todo'}
+        <WhatToDo {summary} />
+      {:else if current === 'overview'}
+        <Dashboard {summary} />
+      {:else if current === 'customers'}
+        <ExportBar jobId={id} qualityCounts={summary.quality_counts} />
+        {#if slipping}
+          <p>
+            <button type="button" onclick={clearSegment} aria-label="Remove the slipping away filter">
+              Slipping away ✕
+            </button>
+          </p>
+        {/if}
+        {#key `${id}/${slipping}`}
+          <CustomerTable
+            jobId={id}
+            hasClv={summary.has_clv}
+            hasClvInterval={summary.has_clv_interval}
+            {qualities}
+            segment={slipping ? 'slipping' : null}
+          />
+        {/key}
+      {/if}
+    </div>
   </div>
 {/if}
 
 <style>
-  .note {
-    color: var(--warn);
-  }
   .errors {
     color: var(--bad);
   }
-  p button,
-  .fit button {
+  p button {
     margin-left: 0.75rem;
-    background: var(--accent);
-    color: #fff;
-    border: 0;
-    border-radius: 8px;
-    padding: 0.35rem 0.8rem;
-    cursor: pointer;
-  }
-  .fit button:disabled {
-    opacity: 0.6;
-    cursor: wait;
   }
 </style>

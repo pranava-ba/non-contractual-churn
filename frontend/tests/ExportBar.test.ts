@@ -22,6 +22,6 @@ describe('ExportBar', () => {
     expect(screen.getByText(/about data-quality flags/i)).toBeInTheDocument();
     expect(screen.getByText(/Low history — 1,200 customers/)).toBeInTheDocument();
     expect(screen.getByText(/No forecast — 2 customers/)).toBeInTheDocument();
-    expect(screen.queryByText(/No CLV —/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No value —/)).not.toBeInTheDocument();
   });
 });

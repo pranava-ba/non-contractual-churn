@@ -56,7 +56,7 @@
   td {
     text-align: left;
     padding: 0.3rem 0.6rem;
-    border-bottom: 1px solid var(--border, #ddd);
+    border-bottom: 1px solid var(--line);
   }
   .muted {
     color: var(--muted);

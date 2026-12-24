@@ -26,7 +26,7 @@ describe('SummaryTiles', () => {
 
   it('labels the CLV tile as covering repeat customers only', () => {
     render(SummaryTiles, { props: { summary: base } });
-    expect(screen.getByText('Total CLV (repeat customers)')).toBeInTheDocument();
+    expect(screen.getByText('Total value (repeat customers)')).toBeInTheDocument();
   });
 
   it('states what each statistic leaves out, per statistic', () => {
@@ -41,10 +41,10 @@ describe('SummaryTiles', () => {
     });
     // Forecast statistics drop only customers whose forecast could not be computed.
     expect(
-      screen.getByText(/Mean P\(alive\) and expected purchases exclude 4 customers whose forecast could not be computed/i)
+      screen.getByText(/Still-active and expected-purchase figures exclude 4 customers whose forecast could not be computed/i)
     ).toBeInTheDocument();
     // The CLV total covers only the 60 repeat customers with a usable spend estimate.
-    const clv = screen.getByText(/Total CLV covers 60 of 100 customers/i);
+    const clv = screen.getByText(/Total value covers 60 of 100 customers/i);
     expect(clv).toHaveTextContent(/30 one-time buyers/i);
     expect(clv).toHaveTextContent(/6 repeat customers without a usable spend estimate/i);
     expect(clv).toHaveTextContent(/4 without a forecast/i);
@@ -55,7 +55,7 @@ describe('SummaryTiles', () => {
       props: { summary: { ...base, n_customers: 5, quality_counts: { ok: 5 } } }
     });
     expect(screen.queryByText(/exclude/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Total CLV covers/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Total value covers/i)).not.toBeInTheDocument();
   });
 
   // Gamma-Gamma was fitted (has_clv) but every repeat customer is clv_unavailable: no tile
@@ -71,7 +71,7 @@ describe('SummaryTiles', () => {
         }
       }
     });
-    expect(screen.queryByText(/total clv/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/total value/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/covers 0 of/i)).not.toBeInTheDocument();
     expect(
       screen.getByText('No customer has a usable spend estimate, so no lifetime-value figures.')
@@ -90,7 +90,7 @@ describe('SummaryTiles', () => {
         }
       }
     });
-    expect(screen.queryByText(/total clv/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/total value/i)).not.toBeInTheDocument();
     expect(
       screen.getByText('No spend data in this upload, so no lifetime-value figures.')
     ).toBeInTheDocument();

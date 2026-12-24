@@ -21,7 +21,7 @@ describe('PitCard', () => {
     render(PitCard, { props: { pit: null, intervalMethod: null } });
     expect(
       screen.getByText(
-        /^Calibration check needs at least 26 weeks of earlier history and 100 customers, and the CLV range set to Automatic or Calibrated\. It is also skipped for very large uploads or if the backtest could not run/
+        /^Calibration check needs at least 26 weeks of earlier history and 100 customers, and the value range set to Automatic or Calibrated\. It is also skipped for very large uploads or if the backtest could not run/
       )
     ).toBeInTheDocument();
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
@@ -47,7 +47,7 @@ describe('PitCard', () => {
     });
     expect(
       screen.getByText(
-        'Forecasts are miscalibrated on your earlier history (KS 0.12 vs 0.04 allowed). The CLV range is corrected for this when set to Calibrated.'
+        'Forecasts are miscalibrated on your earlier history (KS 0.12 vs 0.04 allowed). The value range is corrected for this when set to Calibrated.'
       )
     ).toBeInTheDocument();
   });

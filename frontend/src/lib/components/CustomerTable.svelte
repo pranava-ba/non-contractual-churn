@@ -9,8 +9,16 @@
     jobId,
     hasClvInterval,
     qualities,
-    hasClv: jobHasClv = true
-  }: { jobId: string; hasClvInterval: boolean; qualities: readonly DataQuality[]; hasClv?: boolean } = $props();
+    hasClv: jobHasClv = true,
+    segment = null
+  }: {
+    jobId: string;
+    hasClvInterval: boolean;
+    qualities: readonly DataQuality[];
+    hasClv?: boolean;
+    /** Set once per mount: the parent re-creates the table when it changes. */
+    segment?: 'slipping' | null;
+  } = $props();
 
   const PAGE_SIZE = 50;
   let sort = $state<SortKey>('customer_id');
@@ -31,7 +39,7 @@
     const mine = ++seq;
     loading = true;
     error = '';
-    const query: ResultsQuery = { page: pageNo, pageSize: PAGE_SIZE, sort, order, quality, q: search };
+    const query: ResultsQuery = { page: pageNo, pageSize: PAGE_SIZE, sort, order, quality, q: search, ...(segment ? { segment } : {}) };
     try {
       const res = await api.getResults(jobId, query);
       if (mine !== seq) return;
@@ -83,11 +91,11 @@
     r.data_quality !== 'clv_unavailable' &&
     (r.data_quality !== 'insufficient_history' || r.clv_point > 0);
 
-  const ALL_COLS: { key: SortKey; label: string }[] = [
+  const ALL_COLS: { key: SortKey; label: string; hint?: string }[] = [
     { key: 'customer_id', label: 'Customer' },
     { key: 'expected_purchases', label: 'Expected purchases' },
-    { key: 'p_alive', label: 'P(alive)' },
-    { key: 'clv_point', label: 'CLV' }
+    { key: 'p_alive', label: 'Still active', hint: 'P(alive)' },
+    { key: 'clv_point', label: 'Value', hint: 'Customer lifetime value (CLV)' }
   ];
   // A job without spend data has no CLV figures at all: no CLV column, no CLV range column.
   const COLS = $derived(jobHasClv ? ALL_COLS : ALL_COLS.filter((c) => c.key !== 'clv_point'));
@@ -119,11 +127,11 @@
         <thead>
           <tr>
             {#each COLS as c}
-              <th scope="col" aria-sort={ariaSort(c.key)}>
+              <th scope="col" aria-sort={ariaSort(c.key)} title={c.hint}>
                 <button onclick={() => sortBy(c.key)}>{c.label}{arrow(c.key)}</button>
               </th>
             {/each}
-            {#if showRange}<th scope="col">CLV range</th>{/if}
+            {#if showRange}<th scope="col">Value range</th>{/if}
             <th scope="col" aria-sort={ariaSort('data_quality')}>
               <button onclick={() => sortBy('data_quality')}>Data quality{arrow('data_quality')}</button>
             </th>
@@ -178,7 +186,7 @@
     overflow-x: auto;
     background: var(--card);
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: var(--radius);
   }
   table {
     width: 100%;
