@@ -76,7 +76,7 @@
   }
   .danger {
     background: var(--bad);
-    color: #fff;
+    color: var(--on-accent);
     border: 0;
   }
   button:disabled {

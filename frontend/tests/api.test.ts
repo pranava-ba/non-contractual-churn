@@ -144,3 +144,11 @@ describe('api client X-Pareto-Client header', () => {
     expect(new Headers(uploadInit.headers).get('content-type')).toBe('text/csv');
   });
 });
+
+describe('listJobs', () => {
+  it('asks for a page of 50 forecasts', async () => {
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ total: 0, jobs: [] })));
+    await createApi(fetchFn as unknown as typeof fetch).listJobs();
+    expect((fetchFn.mock.calls[0] as unknown as [string])[0]).toBe('/api/jobs?page=1&page_size=50');
+  });
+});

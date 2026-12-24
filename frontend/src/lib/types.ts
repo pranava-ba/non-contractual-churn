@@ -10,8 +10,23 @@ export type IntervalMethod = 'conformal' | 'parametric';
 /** What happens to the uploaded file: kept for `days`, or deleted as soon as the forecast is ready. */
 export type Retention = { mode: 'keep'; days: number } | { mode: 'delete' };
 
+export interface JobListItem {
+  id: string;
+  name: string;
+  status: JobStatus;
+  created_at: string;
+  n_customers: number | null;
+}
+
+export interface JobList {
+  total: number;
+  jobs: JobListItem[];
+}
+
 export interface JobInfo {
   id: string;
+  /** An older API omits it. */
+  name?: string;
   status: JobStatus;
   error_reason: string | null;
   fit_mode: FitMode;

@@ -2,6 +2,7 @@ import type {
   FitMode,
   IntervalMode,
   JobInfo,
+  JobList,
   JobSummary,
   ResultsPage,
   ResultsQuery,
@@ -66,6 +67,7 @@ export function createApi(fetchFn: typeof fetch = (...a) => fetch(...a)) {
       call<{ deleted: boolean }>(`/api/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     refitJob: (id: string) =>
       call<{ job_id: string }>(`/api/jobs/${encodeURIComponent(id)}/refit`, { method: 'POST' }),
+    listJobs: (page = 1) => call<JobList>(`/api/jobs?page=${page}&page_size=50`),
     getJob: (id: string) => call<JobInfo>(`/api/jobs/${encodeURIComponent(id)}`),
     getResults: (id: string, q: ResultsQuery) => {
       const p = new URLSearchParams({
