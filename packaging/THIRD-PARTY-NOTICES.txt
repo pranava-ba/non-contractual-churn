@@ -17,10 +17,24 @@ Boost, OpenSSL, libpq, zlib, ...      their respective licences (see vcpkg port 
 SvelteKit, Svelte, ECharts, undici    MIT / Apache-2.0          see frontend\node_modules\*\LICENSE
 Microsoft Visual C++ runtime (bin\)   Microsoft redistributable terms
 
-Sample data (sample\cdnow_sample.csv)
-  The CDNOW sample: purchases of a 1/10th systematic sample of the CDNOW cohort of 23,570
-  customers who made their first purchase in Q1 1997, as used in
-  Fader, P. S. and Hardie, B. G. S. (2001), "Forecasting Repeat Sales at CDNOW: A Case Study",
-  Interfaces 31(3), S94-S107. Obtained from the authors' data page; the file states no
-  redistribution terms, so confirm them with the authors before distributing this package
-  beyond evaluation. Customer ids are the sample's own numbering.
+Sample data (folder sample\)
+Each real dataset is reduced to customer number, purchase date and amount; customers are renumbered.
+
+cdnow_sample.csv, cdnow_full.csv
+  CDNOW: purchases of the cohort of 23,570 customers who first bought in Q1 1997 (and a 1/10th
+  sample of it), as used in Fader, P. S. and Hardie, B. G. S. (2001), "Forecasting Repeat Sales at
+  CDNOW: A Case Study", Interfaces 31(3), S94-S107. Obtained from the authors' data page; the files
+  state no redistribution terms, so confirm them with the authors before distributing beyond
+  evaluation.
+grocery.csv
+  groceryElog from the BTYDplus R package by Michael Platzer. GPL-3.
+  https://github.com/mplatzer/BTYDplus
+online_retail.csv
+  Online Retail II, Daqing Chen, UCI Machine Learning Repository. CC BY 4.0. Changed: one row per
+  invoice, cancellations and returns removed. https://doi.org/10.24432/C5CG6D
+marketplace.csv
+  Brazilian E-Commerce Public Dataset by Olist. CC BY-NC-SA 4.0: NOT for commercial use, and copies
+  must keep this licence. Changed: one row per paid order.
+  https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce
+coffee_shop.csv, subscription_box.csv, wholesale.csv, online_boutique.csv
+  Made up with scripts/make_samples.py. They describe no real business or person.

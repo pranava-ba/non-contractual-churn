@@ -14,10 +14,12 @@ How to start
      takes about 20 seconds because it creates its own private database.
   3. On the first visit a short tutorial explains the file format and the results. Tick
      "Don't show this again" to hide it; the Help button (bottom of the left-hand list) brings it back.
-  4. No data yet? Click "Try the sample data" (the well-known CDNOW CD-store purchases).
+  4. No data yet? Click "Try the sample data", or open "More sample datasets" under it.
+
+  The "Quit app" button (bottom of the left-hand list) stops the app.
 
 How to stop
-  Close the black window (or press Ctrl+C in it). The app stops completely.
+  Click "Quit app", or close the black window (or press Ctrl+C in it). The app stops completely.
 
 Your data
   Everything stays on this computer. The app listens on 127.0.0.1 only, so other machines cannot

@@ -55,6 +55,7 @@ New-Item -ItemType Directory -Force (Join-Path $Out 'src') | Out-Null
 Copy-Item (Join-Path $repo 'src\mcmc_cli.py'), (Join-Path $repo 'src\estimate.py') (Join-Path $Out 'src')
 New-Item -ItemType Directory -Force (Join-Path $Out 'sample') | Out-Null
 Copy-Item (Join-Path $repo 'frontend\static\cdnow_sample.csv') (Join-Path $Out 'sample')
+Copy-Item (Join-Path $repo 'frontend\static\samples\*.csv') (Join-Path $Out 'sample')
 
 Step 'Web interface (npm run build, production dependencies)'
 Push-Location (Join-Path $repo 'frontend')

@@ -8,12 +8,16 @@ value (CLV), with a check of how well the forecasts hold up on your own history.
 
 ## Using it
 
-Unzip `ParetoNBD-win64.zip` and double-click `ParetoNBD.exe`. The zip contains its own database,
-job queue, web server and Python, so nothing else needs installing. Closing the black window stops
-the app. Data is stored in `%LOCALAPPDATA%\ParetoNBD`.
+[Download ParetoNBD-win64.zip](https://github.com/pranava-ba/non-contractual-churn/releases/download/app-v0.1.0/ParetoNBD-win64.zip), unzip it and double-click `ParetoNBD.exe`. The zip contains its own database,
+job queue, web server and Python, so nothing else needs installing. **Quit app** (bottom of the
+left-hand list), or closing the black window, stops the app. Data is stored in `%LOCALAPPDATA%\ParetoNBD`.
 
 The CSV needs a header row with `customer_id`, `transaction_date` and, optionally, `amount`. Without
 `amount` there are no value figures.
+
+Nine sample datasets are built in, under "Try the sample data": five real public logs and four
+made-up shops. Their sources and licences are listed in
+`frontend/static/samples/SOURCES.txt`; the Brazilian marketplace data is not for commercial use.
 
 Past forecasts are listed on the left. Each has four tabs:
 

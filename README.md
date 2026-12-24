@@ -40,8 +40,8 @@ a C++ service with a web interface, runs entirely on your own computer and needs
 </tr>
 </table>
 
-**Use it:** unzip `ParetoNBD-win64.zip` and double-click `ParetoNBD.exe`. Nothing else needs
-installing. The zip is built from source (below); it is not stored in this repository.
+**Use it:** [download ParetoNBD-win64.zip](https://github.com/pranava-ba/non-contractual-churn/releases/download/app-v0.1.0/ParetoNBD-win64.zip), unzip it and double-click `ParetoNBD.exe`. Nothing else needs
+installing. Nine sample datasets and a Quit button are built in.
 More in [the app's documentation](docs/forecasting_service.md).
 
 ---

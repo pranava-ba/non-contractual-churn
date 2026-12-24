@@ -446,6 +446,11 @@ int main(int argc, char** argv) {
     webenv[L"HOST"] = L"127.0.0.1";
     webenv[L"ORIGIN"] = W("http://127.0.0.1:" + std::to_string(web_port));
     webenv[L"API_BASE_URL"] = W("http://127.0.0.1:" + std::to_string(api_port));
+    // "Quit app" in the web page: the UI creates this file and the loop below stops everything.
+    const fs::path quit_file = g_data_dir / "quit.request";
+    std::error_code ignored;
+    fs::remove(quit_file, ignored);
+    webenv[L"PARETO_QUIT_FILE"] = quit_file.wstring();
     webenv[L"BODY_SIZE_LIMIT"] = L"Infinity";  // the API enforces its own 100 MB upload limit
     if (!Spawn(web, "web", Quote(home / "node" / "node.exe") + L" build", home / "frontend", webenv, false) ||
         !WaitReady(web, web_port, "/", 60)) {
@@ -465,6 +470,11 @@ int main(int argc, char** argv) {
 
     // Run until asked to quit or a service dies.
     while (WaitForSingleObject(g_quit, 1000) == WAIT_TIMEOUT) {
+        if (fs::exists(quit_file, ignored)) {
+            Log("Quit was chosen in the app. Stopping...");
+            fs::remove(quit_file, ignored);
+            break;
+        }
         for (Child* c : {&pg, &redis, &api, &worker, &web}) {
             if (!c->Alive()) {
                 Log("The " + c->name + " process stopped unexpectedly. See " + U8((g_data_dir / "logs" / (c->name + ".log")).wstring()));

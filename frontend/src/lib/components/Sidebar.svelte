@@ -4,6 +4,7 @@
   import { onMount } from 'svelte';
   import { api } from '$lib/api';
   import type { JobListItem } from '$lib/types';
+  import QuitButton from './QuitButton.svelte';
   import HelpTour from './HelpTour.svelte';
 
   let jobs = $state<JobListItem[]>([]);
@@ -72,7 +73,7 @@
       {/if}
     </nav>
   </div>
-  <div class="foot"><HelpTour /></div>
+  <div class="foot"><HelpTour /><QuitButton /></div>
 </aside>
 
 <style>
@@ -149,6 +150,9 @@
     margin: 0 0.4rem;
   }
   .foot {
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
     margin-top: auto;
   }
   @media (max-width: 800px) {

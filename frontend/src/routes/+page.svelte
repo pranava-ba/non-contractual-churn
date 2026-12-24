@@ -1,7 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { onMount } from 'svelte';
-  import { LOAD_SAMPLE_EVENT, SAMPLE_URL } from '$lib/sample';
+  import { LOAD_SAMPLE_EVENT, SAMPLES, type Sample } from '$lib/sample';
   import { api, ApiError } from '$lib/api';
   import { validateFile } from '$lib/csvHeader';
   import Dropzone from '$lib/components/Dropzone.svelte';
@@ -46,14 +46,16 @@
 
   let sampleError = $state('');
 
-  // Loads the bundled CDNOW sample as if the user had picked the file.
-  async function loadSample() {
+  // Loads a bundled sample as if the user had picked the file.
+  async function loadSample(sample: Sample = SAMPLES[0]) {
     sampleError = '';
     try {
-      const res = await fetch(SAMPLE_URL);
+      const res = await fetch(sample.url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
-      await onselect(new File([blob], 'cdnow_sample.csv', { type: 'text/csv' }));
+      const filename = sample.url.split('/').pop() as string;
+      await onselect(new File([blob], filename, { type: 'text/csv' }));
+      if (file) name = sample.title;
     } catch {
       sampleError = 'Could not load the sample data.';
     }
@@ -92,9 +94,20 @@
 
 <p class="sample">
   No file handy?
-  <button type="button" class="link" onclick={loadSample} disabled={busy}>Try the sample data</button>
+  <button type="button" class="link" onclick={() => loadSample()} disabled={busy}>Try the sample data</button>
   (6,919 purchases, 2,357 customers: the CDNOW CD-store data).
 </p>
+<details class="samples">
+  <summary>More sample datasets ({SAMPLES.length - 1})</summary>
+  <ul>
+    {#each SAMPLES.slice(1) as sample (sample.url)}
+      <li>
+        <button type="button" class="link" onclick={() => loadSample(sample)} disabled={busy}>{sample.title}</button>
+        <span>{sample.about}. {sample.source}.</span>
+      </li>
+    {/each}
+  </ul>
+</details>
 {#if sampleError}<p class="errors" role="alert">{sampleError}</p>{/if}
 
 {#if problems.length}
@@ -172,6 +185,15 @@
   }
   .sample {
     color: var(--muted);
+  }
+  .samples {
+    color: var(--muted);
+  }
+  .samples summary {
+    color: var(--fg);
+  }
+  .samples li {
+    margin: 0.35rem 0;
   }
   .link {
     background: none;

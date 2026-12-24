@@ -21,7 +21,7 @@ export const CLIENT_HEADER_VALUE = 'ui';
 //   from the one the browser used, and that must not lock the UI out of its own API.
 // - Sec-Fetch-Site absent (older browsers, curl, the smoke script): a request whose Origin header
 //   names another origin is cross-site; one with no Origin, or a matching one, is the UI.
-function isSameOrigin(request: Request): boolean {
+export function isSameOrigin(request: Request): boolean {
   const site = request.headers.get('sec-fetch-site');
   if (site !== null) return site === 'same-origin' || site === 'none';
   const origin = request.headers.get('origin');

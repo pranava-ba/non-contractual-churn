@@ -194,3 +194,16 @@ describe('upload page', () => {
     fetchSpy.mockRestore();
   });
 });
+
+describe('other sample datasets', () => {
+  it('loads the one picked and names the forecast after it', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('customer_id,transaction_date\n1,2024-01-01\n'));
+    render(Page);
+    await fireEvent.click(screen.getByRole('button', { name: /grocery shop/i }));
+    expect(fetchSpy).toHaveBeenCalledWith('/samples/grocery.csv');
+    expect(await screen.findByLabelText('Name')).toHaveValue('Grocery shop');
+    fetchSpy.mockRestore();
+  });
+});
