@@ -1,6 +1,12 @@
 import type { EChartsCoreOption } from 'echarts/core';
 import type { Histogram, PitSummary } from './types';
 
+// The theme tokens, repeated here because a canvas chart cannot read CSS variables.
+const BAR = '#e8b34b';
+const TEXT = '#8d95a3';
+const LINE = '#2a2e36';
+const TOOLTIP = { trigger: 'axis', axisPointer: { type: 'shadow' }, backgroundColor: '#1c1f25', borderColor: LINE, textStyle: { color: '#eceef2' } } as const;
+
 export interface HistogramOptions {
   /** Names the chart for screen readers: ECharts builds its aria description from the title. */
   title: string;
@@ -17,8 +23,9 @@ export function histogramOption(h: Histogram, o: HistogramOptions): EChartsCoreO
   return {
     title: { text: o.title, show: false },
     aria: { enabled: true },
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    grid: { left: 56, right: 16, top: 24, bottom: 56 },
+    tooltip: TOOLTIP,
+    textStyle: { color: TEXT },
+    grid: { left: 56, right: 40, top: 40, bottom: 56 },
     xAxis: {
       type: 'category',
       data: labels,
@@ -27,9 +34,9 @@ export function histogramOption(h: Histogram, o: HistogramOptions): EChartsCoreO
       nameGap: 38,
       axisLabel: { hideOverlap: true }
     },
-    yAxis: { type: 'value', name: 'Customers', minInterval: 1 },
+    yAxis: { type: 'value', name: 'Customers', minInterval: 1, splitLine: { lineStyle: { color: LINE } } },
     series: [
-      { name: o.seriesName, type: 'bar', data: h.counts, barCategoryGap: '8%', itemStyle: { color: '#2563eb' } }
+      { name: o.seriesName, type: 'bar', data: h.counts, barCategoryGap: '8%', itemStyle: { color: BAR } }
     ]
   };
 }
@@ -42,8 +49,9 @@ export function pitHistogramOptions(pit: PitSummary): EChartsCoreOption {
   return {
     title: { text: 'Calibration check (PIT histogram)', show: false },
     aria: { enabled: true },
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    grid: { left: 56, right: 16, top: 24, bottom: 56 },
+    tooltip: TOOLTIP,
+    textStyle: { color: TEXT },
+    grid: { left: 56, right: 40, top: 40, bottom: 56 },
     xAxis: {
       type: 'category',
       data: labels,
@@ -52,19 +60,19 @@ export function pitHistogramOptions(pit: PitSummary): EChartsCoreOption {
       nameGap: 38,
       axisLabel: { hideOverlap: true }
     },
-    yAxis: { type: 'value', name: 'Customers', minInterval: 1 },
+    yAxis: { type: 'value', name: 'Customers', minInterval: 1, splitLine: { lineStyle: { color: LINE } } },
     series: [
       {
         name: 'Customers',
         type: 'bar',
         data: pit.bins,
         barCategoryGap: '8%',
-        itemStyle: { color: '#2563eb' },
+        itemStyle: { color: BAR },
         markLine: {
           silent: true,
           symbol: 'none',
-          lineStyle: { color: '#64748b', type: 'dashed' },
-          label: { position: 'insideEndTop' },
+          lineStyle: { color: TEXT, type: 'dashed' },
+          label: { position: 'insideEndTop', color: TEXT },
           data: [{ yAxis: pit.n / 10, label: { formatter: 'Expected if calibrated' } }]
         }
       }

@@ -1,7 +1,8 @@
 # CLV Forecasts — frontend
 
 SvelteKit app for the CLV/churn forecasting service: upload a transaction-log CSV, watch the job,
-explore the cohort dashboard and per-customer table, export the forecasts.
+and read the results in four tabs (What to do, Overview, Customers, Model health). Past
+forecasts are listed in the sidebar (`GET /jobs`).
 
 ## Run it (development)
 

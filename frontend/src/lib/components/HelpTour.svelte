@@ -55,7 +55,7 @@
     background: transparent;
     border: 1px solid var(--line);
     color: var(--fg);
-    border-radius: 8px;
+    border-radius: var(--radius);
     padding: 0.25rem 0.8rem;
     cursor: pointer;
   }

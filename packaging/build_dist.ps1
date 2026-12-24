@@ -5,7 +5,7 @@
   the ONNX model and the CDNOW sample data. Nothing needs to be installed on the customer's PC.
 
 .DESCRIPTION
-  Prerequisites on the build machine: a Release build of cpp\build (targets ParetoNBD, api_server,
+  Prerequisites on the build machine: a Release build in cpp\build (or -Build <dir>) (targets ParetoNBD, api_server,
   worker), Node + npm, and the downloads in -Sources:
     pg.zip       https://get.enterprisedb.com/postgresql/postgresql-16.9-1-windows-x64-binaries.zip
     redis.zip    https://github.com/tporadowski/redis/releases/download/v5.0.14.1/Redis-x64-5.0.14.1.zip
@@ -18,12 +18,13 @@
 param(
   [string]$Out = 'C:\pnbd-dist\ParetoNBD',
   [string]$Sources = 'C:\pnbd-dist-src',
+  [string]$Build,
   [switch]$SkipPython,
   [switch]$NoZip
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$build = Join-Path $repo 'cpp\build'
+if (-not $Build) { $Build = Join-Path $repo 'cpp\build' }
 if (Test-Path $Out) { throw "$Out already exists: remove it (or pick another -Out) and run again." }
 foreach ($f in 'ParetoNBD.exe', 'api_server.exe', 'worker.exe') {
   if (-not (Test-Path (Join-Path $build $f))) { throw "$f not found in ${build}: build the Release targets first." }

@@ -165,7 +165,7 @@
   .errors {
     color: var(--bad);
   }
-  p button {
+  p[role] button {
     margin-left: 0.75rem;
   }
 </style>

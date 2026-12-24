@@ -64,7 +64,7 @@
     color: var(--bad);
   }
   button {
-    border-radius: 8px;
+    border-radius: var(--radius);
     padding: 0.35rem 0.8rem;
     cursor: pointer;
     margin-right: 0.5rem;

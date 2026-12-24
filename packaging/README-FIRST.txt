@@ -13,7 +13,7 @@ How to start
      A black window opens and your browser opens the app after a few seconds. The first start
      takes about 20 seconds because it creates its own private database.
   3. On the first visit a short tutorial explains the file format and the results. Tick
-     "Don't show this again" to hide it; the Help button (top right) brings it back.
+     "Don't show this again" to hide it; the Help button (bottom of the left-hand list) brings it back.
   4. No data yet? Click "Try the sample data" (the well-known CDNOW CD-store purchases).
 
 How to stop
@@ -23,8 +23,8 @@ Your data
   Everything stays on this computer. The app listens on 127.0.0.1 only, so other machines cannot
   reach it. Your database, uploads and logs live in  %LOCALAPPDATA%\ParetoNBD  (paste that in
   the File Explorer address bar). Deleting that folder removes everything the app stored.
-  In the upload screen you choose how long your uploaded file is kept, and you can delete any
-  forecast and its data from its results page.
+  When you upload, "Advanced options" sets how long your file is kept, and you can delete any
+  forecast and its data from its "Model health" tab.
 
 Your file
   A CSV with a header row and these columns (names must match exactly):

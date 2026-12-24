@@ -34,18 +34,19 @@
     {
       title: 'Choose your options',
       body: [
-        'Precision: “Automatic” picks the fast estimator, or the slower high-precision one for small customer lists. You can ask for a high-precision refit from the results page later.',
-        'CLV range: “Automatic” gives a calibrated range when your history is long enough to test the forecasts against what really happened.',
-        'Data retention: keep your uploaded file for a number of days, or delete it as soon as the forecast is ready. Your results stay either way until you delete the job.'
+        'Give the forecast a name. The defaults are fine for everything else; “Advanced options” holds the rest.',
+        'Precision: “Automatic” picks the fast estimator, or the slower high-precision one for small customer lists. You can ask for a high-precision refit later, under Model health.',
+        'Value range: “Automatic” gives a calibrated range when your history is long enough to test the forecasts against what really happened.',
+        'Keep my file: how long your uploaded file is kept. Your results stay either way until you delete the job.'
       ]
     },
     {
       title: 'Read your results',
       body: [
-        'P(alive) is the chance a customer is still active. Close to 1 means almost certainly yes; low means they have probably gone.',
-        'Expected purchases and CLV are forecasts for the next 52 weeks. The CLV range shows how uncertain each one is.',
-        'The calibration check tells you whether the forecasts matched reality on your earlier history. Flat bars are good.',
-        'The customer table below the charts can be sorted, searched and exported to CSV.'
+        'What to do sums up the forecast and points out valuable customers who may be slipping away.',
+        'Still active is the chance a customer has not left. Value is what they are expected to spend (customer lifetime value, CLV). Both cover the next 52 weeks.',
+        'Customers lists everyone, with search, sorting and CSV export. Model health says whether the forecast matched your earlier history.',
+        'Your past forecasts stay in the list on the left.'
       ]
     },
     {
@@ -126,7 +127,7 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(15, 23, 42, 0.55);
+    background: rgba(0, 0, 0, 0.7);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -136,7 +137,7 @@
   .dialog {
     background: var(--card);
     color: var(--fg);
-    border-radius: 12px;
+    border-radius: var(--radius);
     max-width: 34rem;
     width: 100%;
     padding: 1.5rem;
@@ -165,14 +166,14 @@
     flex: 1;
   }
   button {
-    border-radius: 8px;
+    border-radius: var(--radius);
     padding: 0.45rem 1rem;
     font-size: 0.95rem;
     cursor: pointer;
   }
   .primary {
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
     border: 0;
   }
   .plain {

@@ -9,6 +9,16 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-12-24 — UI redesign
+
+- **Workspace.** Dark theme; past forecasts in a sidebar; each forecast has the tabs What to do,
+  Overview, Customers and Model health. The upload form's technical settings moved into "Advanced
+  options". "P(alive)" reads "Still active" and "CLV" reads "Value".
+- **API.** Forecast names (`jobs.name`, schema version 7), `GET /jobs`, and a "slipping away"
+  segment (`summary.slipping`, `results?segment=slipping`): repeat customers in the top quarter by
+  value with P(alive) below 0.5.
+- **Packaging.** `build_dist.ps1 -Build <dir>` packages from any build folder.
+
 ### 2026-10-04 — Customer-ready Windows package, first-run tutorial, sample dataset
 
 - **One-click package.** `packaging/build_dist.ps1` assembles `ParetoNBD/` (and a zip, 206 MB, 616 MB

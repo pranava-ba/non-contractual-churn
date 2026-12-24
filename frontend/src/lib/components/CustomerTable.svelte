@@ -210,6 +210,7 @@
     outline: 2px solid var(--accent);
   }
   .num {
+    white-space: nowrap;
     text-align: right;
     font-variant-numeric: tabular-nums;
   }

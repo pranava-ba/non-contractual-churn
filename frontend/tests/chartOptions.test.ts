@@ -54,3 +54,15 @@ describe('pitHistogramOptions', () => {
     expect(o.aria.enabled).toBe(true);
   });
 });
+
+describe('dark theme', () => {
+  it('draws both charts in the accent colour with muted text', () => {
+    const h = histogramOption({ edges: [0, 1], counts: [1] }, { title: 't', seriesName: 's', xLabel: 'x', fmt });
+    const p = pitHistogramOptions({ bins: Array(10).fill(1), n: 10, ks: 0, ks_critical_5pct: 1, calibrated: true });
+    for (const o of [h, p] as any[]) {
+      expect(o.series[0].itemStyle.color).toBe('#e8b34b');
+      expect(o.textStyle.color).toBe('#8d95a3');
+      expect(o.yAxis.splitLine.lineStyle.color).toBe('#2a2e36');
+    }
+  });
+});

@@ -1,5 +1,5 @@
 // End-to-end check through the frontend proxy against a LIVE stack (not a unit test: it needs
-// docker compose, api_server and worker running). Usage: node scripts/smoke.mjs [baseUrl] [csv] [apiBaseUrl]
+// Postgres, Redis, api_server, worker and the frontend running). Usage: node scripts/smoke.mjs [baseUrl] [csv] [apiBaseUrl]
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -42,7 +42,7 @@ async function upload(csv, mode, intervalMode, extra = {}) {
 
 async function main() {
   const csv = await readFile(csvPath);
-  const job_id = await upload(csv, 'fast');
+  const job_id = await upload(csv, 'fast', undefined, { name: 'smoke' });
   ok(`uploaded (fit_mode=fast), job ${job_id}`);
   const fast = await waitDone(job_id);
   if (fast.fit_method !== 'amortized') fail(`fast job used '${fast.fit_method}', expected amortized`);
@@ -86,6 +86,14 @@ async function main() {
   if (!('pit' in summary)) fail('summary has no pit field');
   if (summary.pit !== null) fail('3-customer sample should have pit: null');
   ok(`summary: ${summary.n_customers} customers, mean P(alive) ${summary.mean_p_alive.toFixed(3)}`);
+
+  const list = await (await get('/api/jobs')).json();
+  if (list.jobs.find((j) => j.id === job_id)?.name !== 'smoke') fail('GET /jobs does not list the upload by name');
+  ok(`list: ${list.total} forecasts, this one named 'smoke'`);
+  if (!summary.slipping) fail('summary has no slipping field');
+  const slip = await (await get(`/api/jobs/${job_id}/results?segment=slipping`)).json();
+  if (slip.total !== summary.slipping.count) fail(`slipping: card says ${summary.slipping.count}, list has ${slip.total}`);
+  ok(`slipping away: ${slip.total}, card and list agree`);
 
   const results = await (await get(`/api/jobs/${job_id}/results?page=1&page_size=5&sort=p_alive&order=desc`)).json();
   if (results.customers.length === 0) fail('results page is empty');

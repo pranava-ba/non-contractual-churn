@@ -124,3 +124,20 @@ describe('Tutorial', () => {
     expect(screen.getByText(/amount \(optional\)/)).toBeInTheDocument();
   });
 });
+
+describe('tutorial wording', () => {
+  it('uses the names on screen', async () => {
+    render(Tutorial, { props: { open: true } });
+    const text: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      text.push(screen.getByRole('dialog').textContent ?? '');
+      const next = screen.queryByRole('button', { name: 'Next' });
+      if (next) await fireEvent.click(next);
+    }
+    const all = text.join(' ');
+    expect(all).toMatch(/Advanced options/);
+    expect(all).toMatch(/What to do/);
+    expect(all).toMatch(/Still active/);
+    expect(all).not.toMatch(/P\(alive\)|CLV range/);
+  });
+});
