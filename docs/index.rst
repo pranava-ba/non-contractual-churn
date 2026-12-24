@@ -42,6 +42,12 @@ how to repair it. If you only read one page, read the :doc:`selection` guide.
 
 .. toctree::
    :maxdepth: 2
+   :caption: Forecasting App
+
+   forecasting_service
+
+.. toctree::
+   :maxdepth: 2
    :caption: Reference
 
    DEVELOPMENT

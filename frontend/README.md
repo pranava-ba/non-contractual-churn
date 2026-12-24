@@ -4,11 +4,21 @@ SvelteKit app for the CLV/churn forecasting service: upload a transaction-log CS
 and read the results in four tabs (What to do, Overview, Customers, Model health). Past
 forecasts are listed in the sidebar (`GET /jobs`).
 
+## Endpoints the UI uses for names, the list and the slipping filter
+
+- `POST /uploads?name=<text>` names the forecast (cleaned and cut to 120 bytes of UTF-8). Without
+  a name it is listed as `Forecast <date>`.
+- `GET /jobs?page=&page_size=` lists forecasts, newest first (`page_size` default 50, at most 200).
+- `GET /jobs/{id}/summary` has `slipping: {count, total_clv}` (or `null` when there are no value
+  figures): customers in the top quarter by value who are under 50% likely to still be active.
+- `GET /jobs/{id}/results?segment=slipping` returns just those customers.
+
 ## Run it (development)
 
 From the repo root, start the backing services and API:
 
-    docker compose up -d                       # Postgres + Redis
+    docker compose up -d                       # Postgres + Redis (no Docker? see
+                                               #  ../docs/forecasting_service.md)
     cpp/build/api_server                       # Drogon API on :8080 (start it first: it applies the schema)
     cpp/build/worker                           # job worker (run from the same directory as api_server —
                                                #  both read uploads from ./data/uploads)

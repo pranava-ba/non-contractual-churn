@@ -23,6 +23,29 @@ It then runs a second, larger study — **statistical vs. machine-learned** — 
 
 ---
 
+## The forecasting app
+
+Besides the research code, this repository holds a Windows app that turns a CSV of purchases into a
+forecast for every customer: who is still active, what they will buy and what they are worth. It is
+a C++ service with a web interface, runs entirely on your own computer and needs no login.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/app-what-to-do.png" alt="What to do tab: share of customers still active and who may be slipping away"><br><em>What to do</em></td>
+<td width="50%"><img src="docs/images/app-overview.png" alt="Overview tab: totals and histograms"><br><em>Overview</em></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/app-customers.png" alt="Customers tab filtered to customers slipping away"><br><em>Customers who may be slipping away</em></td>
+<td width="50%"><img src="docs/images/app-model-health.png" alt="Model health tab: calibration check"><br><em>Model health</em></td>
+</tr>
+</table>
+
+**Use it:** unzip `ParetoNBD-win64.zip` and double-click `ParetoNBD.exe`. Nothing else needs
+installing. The zip is built from source (below); it is not stored in this repository.
+More in [the app's documentation](docs/forecasting_service.md).
+
+---
+
 ## Key Features
 
 | Area | Module(s) | What it does |
@@ -131,8 +154,9 @@ cmake --build build --target unit_tests api_server worker
 The preset points vcpkg at the overlay triplets in `cpp/triplets/`, which build the `onnx` port with
 `ONNX_DISABLE_STATIC_REGISTRATION=ON` (required by `onnxruntime`; without it every model load prints
 hundreds of "Schema error ... already registered" lines). The first configure builds all dependencies
-(about 1.5 hours); start the stack with `docker compose up -d`, then `api_server`, then `worker`, and
-`npm run dev` in `frontend/`.
+(about 1.5 hours); start the stack with `docker compose up -d` (or
+[without Docker](docs/forecasting_service.md#running-without-docker)), then `api_server`, then
+`worker`, and `npm run dev` in `frontend/`.
 
 ## Forecasting service: data retention settings
 

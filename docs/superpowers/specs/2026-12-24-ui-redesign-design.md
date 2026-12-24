@@ -1,7 +1,7 @@
 # Design: UI redesign
 
 **Date:** 2026-12-24
-**Status:** Awaiting approval
+**Status:** Approved and implemented (2026-12-24)
 
 ## Intent
 

@@ -1,7 +1,9 @@
 import { Agent, fetch as undiciFetch } from 'undici';
 
 // Headers that describe the browser<->frontend hop, not the frontend<->API hop.
-const DROP_REQUEST = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'content-length']);
+const DROP_REQUEST = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'content-length',
+  // Node's server has already answered "100 Continue"; fetch() throws on this header.
+  'expect']);
 // fetch() has already decoded the upstream body, so these would now be wrong.
 const DROP_RESPONSE = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection']);
 

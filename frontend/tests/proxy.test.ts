@@ -316,3 +316,17 @@ describe('proxyRequest X-Pareto-Client marking', () => {
     expect(foreign.has('x-pareto-client')).toBe(false);
   });
 });
+
+describe('proxyRequest and Expect: 100-continue', () => {
+  it('does not pass it on: fetch refuses the header, so curl uploads would get a 502', async () => {
+    const fetchFn = vi.fn(async () => new Response('{}', { status: 200 }));
+    const req = new Request('http://app.test/api/uploads', {
+      method: 'POST',
+      headers: { 'content-type': 'text/csv', expect: '100-continue' },
+      body: 'a'
+    });
+    await proxyRequest(req, '/uploads', '', 'http://api.test:8080', fetchFn);
+    const [, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(new Headers(init.headers).has('expect')).toBe(false);
+  });
+});
