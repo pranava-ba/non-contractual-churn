@@ -23,6 +23,29 @@ It then runs a second, larger study — **statistical vs. machine-learned** — 
 
 ---
 
+## The forecasting app
+
+Besides the research code, this repository holds a Windows app that turns a CSV of purchases into a
+forecast for every customer: who is still active, what they will buy and what they are worth. It is
+a C++ service with a web interface, runs entirely on your own computer and needs no login.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/app-what-to-do.png" alt="What to do tab: share of customers still active and who may be slipping away"><br><em>What to do</em></td>
+<td width="50%"><img src="docs/images/app-overview.png" alt="Overview tab: totals and histograms"><br><em>Overview</em></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/app-customers.png" alt="Customers tab filtered to customers slipping away"><br><em>Customers who may be slipping away</em></td>
+<td width="50%"><img src="docs/images/app-model-health.png" alt="Model health tab: calibration check"><br><em>Model health</em></td>
+</tr>
+</table>
+
+**Use it:** [download ParetoNBD-win64.zip](https://github.com/pranava-ba/non-contractual-churn/releases/download/app-v0.1.0/ParetoNBD-win64.zip), unzip it and double-click `ParetoNBD.exe`. Nothing else needs
+installing. Nine sample datasets and a Quit button are built in.
+More in [the app's documentation](docs/forecasting_service.md).
+
+---
+
 ## Key Features
 
 | Area | Module(s) | What it does |
@@ -103,6 +126,49 @@ $$
 The first term (individual stochasticity in $\lambda_i, \mu_i, \tau_i$ compounded with Poisson count noise) is $\mathcal{O}(1)$ and dominates. The second term (population parameter uncertainty) shrinks as $\mathcal{O}(1/N)$ with cohort size $N \ge 100$.
 
 ---
+
+## Forecasting service: customer package (Windows)
+
+`packaging/build_dist.ps1` builds a self-contained folder and zip with a one-click `ParetoNBD.exe`
+(portable PostgreSQL and Redis, the service, the UI, an embedded Python for the high-precision fit, and
+the CDNOW sample). After a Release build of `cpp\build` and downloading the four files listed at the top of
+the script into `C:\pnbd-dist-src`, run:
+
+```
+powershell -File packaging\build_dist.ps1 -Out C:\pnbd-dist\ParetoNBD
+```
+
+The customer unzips it and double-clicks `ParetoNBD.exe`; see `packaging/README-FIRST.txt`. The script
+refuses to overwrite an existing `-Out`.
+
+## Forecasting service: build
+
+Windows, from a Developer prompt (or after `vcvars64.bat`), with `VCPKG_ROOT` set to a vcpkg checkout:
+
+```
+cd cpp
+cmake --preset default -DCMAKE_BUILD_TYPE=Release -DVCPKG_INSTALL_OPTIONS=--clean-buildtrees-after-build
+cmake --build build --target unit_tests api_server worker
+```
+
+The preset points vcpkg at the overlay triplets in `cpp/triplets/`, which build the `onnx` port with
+`ONNX_DISABLE_STATIC_REGISTRATION=ON` (required by `onnxruntime`; without it every model load prints
+hundreds of "Schema error ... already registered" lines). The first configure builds all dependencies
+(about 1.5 hours); start the stack with `docker compose up -d` (or
+[without Docker](docs/forecasting_service.md#running-without-docker)), then `api_server`, then
+`worker`, and `npm run dev` in `frontend/`.
+
+## Forecasting service: data retention settings
+
+The C++ service (`cpp/`) keeps each uploaded file only as long as the user chose. These environment
+variables set the server defaults and caps (worker and API both read them):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PARETO_UPLOAD_RETENTION_DAYS` | 30 | Days an upload is kept when the user does not choose (1-3650) |
+| `PARETO_UPLOAD_RETENTION_MAX_DAYS` | 365 | Largest `retention_days` a user may request |
+| `PARETO_RESULTS_RETENTION_DAYS` | 0 | 0 keeps results until the user deletes the job; N purges whole jobs N days after they finish |
+| `PARETO_RETENTION_SWEEP_S` | 3600 | Seconds between retention sweeps (minimum 60) |
 
 ## License
 

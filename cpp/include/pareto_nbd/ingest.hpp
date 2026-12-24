@@ -26,6 +26,7 @@ struct CustomerFeatures {
     std::vector<double> T_cal;
     std::vector<double> m_bar;
     bool has_monetary = false;
+    std::string as_of_date;  // "YYYY-MM-DD", the as-of day used
 };
 
 // Reads a transaction-log CSV (required columns: "customer_id",
@@ -36,5 +37,8 @@ struct CustomerFeatures {
 // Throws IngestError on a missing required column or an empty file.
 CustomerFeatures ingest_csv(const std::string& path,
                              std::optional<std::string> as_of_iso_date = std::nullopt);
+
+// Shifts an ISO date (YYYY-MM-DD) by whole days. Throws IngestError if malformed.
+std::string ShiftIsoDate(const std::string& iso, int days);
 
 }  // namespace pareto_nbd

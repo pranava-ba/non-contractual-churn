@@ -9,6 +9,685 @@ All notable changes to this project are documented here. The format is based on
 <!-- Dated development log: a running record of what was done each session (newest first),
      alongside the usual Keep-a-Changelog release notes grouped within each day. -->
 
+### 2026-12-24 — UI redesign
+
+- **Workspace.** Dark theme; past forecasts in a sidebar; each forecast has the tabs What to do,
+  Overview, Customers and Model health. The upload form's technical settings moved into "Advanced
+  options". "P(alive)" reads "Still active" and "CLV" reads "Value".
+- **API.** Forecast names (`jobs.name`, schema version 7), `GET /jobs`, and a "slipping away"
+  segment (`summary.slipping`, `results?segment=slipping`): repeat customers in the top quarter by
+  value with P(alive) below 0.5.
+- **Packaging.** `build_dist.ps1 -Build <dir>` packages from any build folder.
+
+### 2026-10-04 — Customer-ready Windows package, first-run tutorial, sample dataset
+
+- **One-click package.** `packaging/build_dist.ps1` assembles `ParetoNBD/` (and a zip, 206 MB, 616 MB
+  unpacked): `ParetoNBD.exe`, the C++ service, portable PostgreSQL 16 and Redis 5 for Windows, Node, an
+  embedded Python 3.13 with numpy/scipy/pandas (so the high-precision refit works), the ONNX model, the UI
+  and the CDNOW sample. Nothing else has to be installed on the customer's PC; the Visual C++ runtime ships
+  app-local.
+- **`ParetoNBD.exe`** (`cpp/launcher/launcher.cpp`, static CRT, pure Win32): creates its own database on
+  first run, picks free ports on 127.0.0.1, starts postgres, redis, api_server, worker and the web UI in
+  order, waits for each, opens the browser, and stops everything when its window is closed. Data lives in
+  `%LOCALAPPDATA%\ParetoNBD`. Children run in a job object, so even a killed launcher leaves nothing
+  running. One instance per data folder; a second launch opens the running one.
+- **Relocatable service.** `PARETO_MODELS_DIR` overrides the compile-time models directory (the other paths
+  were already configurable).
+- **First-run tutorial.** A five-step dialog shows on first load (what the tool does, the file format,
+  options, reading the results, try the sample). "Don't show this again" is remembered in localStorage;
+  the Help button reopens it. A bug found by driving the real UI: the tutorial's sample button did nothing
+  when the upload page was already open (navigating to the same route does not re-run on-mount code); it
+  now asks the page directly.
+- **Sample data.** "Try the sample data" loads the bundled CDNOW sample (6,919 purchases, 2,357 customers,
+  78 weeks) as if it were picked: 1.1 s to forecast, with a calibrated CLV range and a calibration check;
+  the MCMC refit gives r 0.57, alpha 12.6, s 0.42, beta 11.1 (published Pareto/NBD fits are r 0.55,
+  alpha 10.6).
+- **Tested in the unzipped package, with Docker's containers stopped:** the full smoke script (including a
+  real MCMC refit with the bundled Python), a headless-Edge run of the whole customer flow with
+  screenshots, a restart after a hard kill (4 s, data intact), a clean stop (PostgreSQL "server stopped",
+  no processes left). The smoke script now accepts 403 as well as 415 for a text/plain upload: the
+  production web server's own cross-site check answers first.
+- **Not done / known:** the package is unsigned (Windows SmartScreen will warn), has not been run on a
+  machine without Visual Studio, and the CDNOW file carries no redistribution terms (see
+  `THIRD-PARTY-NOTICES.txt`).
+
+### 2026-10-04 — C++ SaaS app: model-parameter posterior, and fixes from a code review of the retention work
+
+**New: the MCMC posterior is used.** Until now the saved draws were written and never read.
+- `src/mcmc_cli.py` also writes a posterior summary of r, alpha, s and beta (mean, sd, 5% and 95% quantiles).
+- The worker stores it in `jobs.param_summary` in the done-flip statement (schema version 6). An amortized
+  fit has no posterior, so it stores NULL.
+- `GET /jobs/{id}/summary` serves it as `params` (null for an amortized fit, an older job, or a stored value
+  of the wrong shape: `PosteriorSummaryOrNull` validates it).
+- The dashboard shows a "Model parameters" card for MCMC jobs: the four parameters with 90% ranges, and the
+  typical purchase rate (r / alpha per week) and mean lifetime (beta / (s - 1) weeks, only when s > 1).
+
+**Fixed (review findings, all in the new retention code).**
+- **Files outliving a deleted job.** `DeleteJobData` committed the row deletion and then removed the files,
+  so a file that could not be removed (a Windows reader) was left behind for good with no row to find it by.
+  The files are now removed inside the transaction, before the commit; a problem rolls the whole deletion
+  back and the job is still there to retry. A failed attempt (file problem or deadlock) is tried twice more.
+- **Deadlock risk.** The deletion locked `forecast_results` before `customers`, the reverse of the worker's
+  order. It now locks the job, then the customers it first saw (in id order), then the results.
+- **Sweep blocking the reaper.** The retention sweep shares the reaper thread with the lease and requeue
+  sweeps. It now stops starting new jobs after 30 s or when the worker is stopping.
+- **A stuck job starving the batch.** The due-files query ordered by id, so 500 jobs with unremovable files
+  would take every sweep's whole batch. Jobs are now taken most overdue first, and a job whose files cannot
+  be removed is pushed back an hour.
+- **Shared upload leaked.** A source job and its refit released at the same moment could each see the other as
+  still holding the shared upload and neither removed it. `files_deleted_at` is now set before the files are
+  removed, so the last one to look sees the other as released.
+- **Refit racing a release.** The refit INSERT now also requires `files_deleted_at IS NULL` (409 otherwise).
+- **IO thread.** `DELETE /jobs/{id}` ran on the connection's IO thread; it now runs on its own thread and
+  answers 500 with a retry message if nothing could be deleted.
+- **Upload page ignored the server's default.** It always sent `retention_days=30`. The new default choice,
+  "standard period", sends nothing, so an operator's `PARETO_UPLOAD_RETENTION_DAYS` applies.
+- Not changed: the reported `VCPKG_PROVIDED_FORTRAN` in the overlay triplet is a verbatim copy of the stock
+  triplet's line, not an addition.
+- Tests: 298 cases / 18,840 assertions pass (5 new retention tests, 2 posterior validators, worker and
+  summary coverage), 143 frontend tests, live smoke passes. A deadlock found on the way: the delete
+  transaction holds the pool's only connection, so the shared-upload check inside it must use the
+  transaction (it does).
+
+### 2026-10-04 — C++ SaaS app: overlay triplet removes the ONNX "Schema error" noise
+
+- **Cause.** The vcpkg `onnxruntime` port requires the `onnx` port to be built with
+  `ONNX_DISABLE_STATIC_REGISTRATION=ON` (its portfile warns about it), but the stock `onnx` port does not
+  set it. onnx therefore registered its operator schemas at load time and onnxruntime registered them again
+  when a model loaded: about 611 `Schema error: Trying to register schema ... already registered` lines on
+  stderr per full test run, and a Debug-only assertion.
+- **Fix.** Overlay triplets `cpp/triplets/x64-windows.cmake` and `x64-linux.cmake` are copies of the stock
+  triplets plus `-DONNX_DISABLE_STATIC_REGISTRATION=ON` for the `onnx` port. `cpp/CMakePresets.json` sets
+  `VCPKG_OVERLAY_TRIPLETS`, so the `default` preset picks them up from a fresh clone.
+- **Cost.** A triplet file is part of every port's ABI hash, so the first configure rebuilt all 98 ports
+  (about 1.5 hours here, and it needs roughly 30 GB of scratch space in `vcpkg/buildtrees` unless
+  `-DVCPKG_INSTALL_OPTIONS=--clean-buildtrees-after-build` is passed). Later configures reuse the install.
+- **Verified.** `[amortized_model]` prints 0 Schema error lines (was 611 in a full run); the full suite is
+  identical (290 cases, 18,776 assertions, 0 skipped, jobs-row delta 0); api_server and worker start and the
+  live smoke script passes.
+- **Debug builds.** A Debug build with the overlay (configured through `cmake --preset default`, so that
+  command is verified) passes the full suite: 290 cases, 18,776 assertions, 0 Schema errors. The Debug-only
+  abort the old comment in `cpp/CMakeLists.txt` described is gone; Release stays the default build type
+  because an unset type under Ninja means no optimisation.
+
+### 2026-10-04 — C++ SaaS app: data retention and deletion (backend)
+
+- **Per-job choice at upload.** `POST /uploads?retention=keep|delete&retention_days=N`. `keep` (default)
+  stores the file for N days (default `PARETO_UPLOAD_RETENTION_DAYS`, capped by
+  `PARETO_UPLOAD_RETENTION_MAX_DAYS`); `delete` removes the upload, MCMC intermediates and draws as soon as
+  the forecast is done (no refit afterwards). Bad values answer 400.
+- **Enforcement.** The worker sets `files_expire_at` in the same statement that flips the job to done, or
+  deletes the files at once in `delete` mode. A sweep in the reaper loop (`PARETO_RETENTION_SWEEP_S`)
+  deletes expired files and, only if `PARETO_RESULTS_RETENTION_DAYS` > 0, purges whole old jobs. Batches
+  of 500, idempotent, never throws; a failed file removal is retried by the next sweep.
+- **`DELETE /jobs/{id}`** (needs `X-Pareto-Client: ui`): 403 / 400 / 404 / 409 while queued or running /
+  200. One transaction under a row lock, so a worker cannot claim the job mid-delete. Customers another
+  job's results still reference are handed over, never deleted; refits of the deleted job keep their rows
+  with `source_job_id` cleared.
+- **`GET /jobs/{id}`** gains `retention_mode`, `retention_days`, `files_expire_at`, `files_deleted_at`;
+  `can_refit` is false once the files are gone. Legacy rows behave as `keep` with no expiry.
+- Schema bumped (see `kSchemaVersion`); full suite 290 cases / 18,776 assertions pass.
+
+### 2026-10-04 — C++ SaaS app: stable export for any job size (revised after review)
+
+**Schema version 4 (second review).**
+- The schema file changed after the interim v3 of 2ca0415, and a database that applied that v3 would
+  never re-apply it, so the final shape is schema version 4.
+- `kMinWorkerSchemaVersion` stays 3: v4 adds only a function and an index that workers never use, so
+  v3-built workers remain compatible.
+- New partial index `forecast_results_missing_export_key_idx (job_id, customer_id) WHERE
+  external_customer_id IS NULL`:
+  - It is empty once every row has its key (16 KB on the dev table).
+  - The backfill's start-up check and the export's per-job probe are each an Index Only Scan of it: one
+    buffer, about 0.1 ms.
+  - The backfill visits only the rows it has to fill.
+- Export responses carry a `date` header again.
+- Pipelined requests ahead of an export cannot be detected per request: Drogon keeps that state in its
+  internal `HttpRequestParser`. This remains a documented limitation.
+
+**Problem (measured first).** The test job: 100,000 customers in the dev database, 425,000 result rows in all.
+- **Per-page cost.** `EXPLAIN (ANALYZE, BUFFERS)` of the export's page query showed the same plan for every
+  page: two parallel sequential scans (`forecast_results` and `customers`), a hash join and an on-disk sort.
+  The first, middle and last pages took 102.7, 66.3 and 46.3 ms, about 20,000 buffers each. Page cost
+  followed the size of the whole table, not the page.
+- **IO-thread starvation.** Drogon's pull stream runs the page fetch on the connection's IO thread, and
+  trantor keeps calling it until the socket is full. With a fast client, the export held its IO thread for
+  the whole download: a request landing on that thread waited 1.1 s behind a 1.3-1.7 s export.
+- **Silent short files.** A purge of the job's rows mid-export ended the download as a complete-looking
+  short file.
+
+**Index-backed keyset (schema version 3).**
+- `forecast_results.external_customer_id` is a copy of the customer's external id. The worker writes it in
+  the statement that upserts the customer.
+- `forecast_results_export_idx (job_id, external_customer_id, customer_id)` serves the page order.
+- A page is one call of the SQL function `pareto_export_page`. It is a plain statement, not a transaction:
+  Drogon's pool hands a free connection to a waiting transaction before any waiting plain query. An
+  intermediate version ran each page in its own transaction, and a probe then waited 3.8 s behind an
+  export on the single-connection test pool.
+- The function's `SET enable_sort = off` leaves the ordered range scan of the index as the only plan,
+  whatever the statistics say. Without it, the planner chose a bitmap scan plus a sort of all the job's
+  remaining rows for a job that had not been analyzed yet.
+- After: 9.5, 5.0 and 8.3 ms per page in psql. In the test, 487-763 buffers per page as called, and 10,000
+  rows touched per page. CSV row order and bytes are identical (same SHA-256 before and after).
+
+**Two-phase migration.**
+- Applying v3 is metadata-only: it adds the nullable column, the index, the function, and
+  `schema_version.min_worker_version`. It rewrites no row (a test checks that `xmin` and `ctid` stay the
+  same).
+- Rows from before v3 are filled by `BackfillExportKeys`. api_server runs it on a background thread once
+  the listener is up. It works in batches of 5,000 over the `(job_id, customer_id)` index: short
+  autocommit statements with 50 ms pauses. It is idempotent, resumable through its cursor, and logs its
+  progress.
+- Until a job has no NULL key left, its export uses the older join-based page query. The output is
+  byte-identical. The choice is made once, when the export starts.
+- Measured times:
+
+  | Step | 325,000 rows (dev) | 2,000,000 rows (scratch database) |
+  |---|---|---|
+  | Index build | 0.6 s | 2.5 s |
+  | ADD COLUMN | 1 ms | 1 ms |
+  | Backfill | — | 106 s (about 19,000 rows/s) |
+
+- **Very large tables.** Create the index by hand with `CREATE INDEX CONCURRENTLY` before upgrading. The
+  schema apply then finds it already there.
+
+**Storage and write cost.**
+- For 1,000,000 rows, the column and index add 118 MB: 328 MB becomes 446 MB (heap +12 MB, index 106 MB).
+- A worker-style insert of 100,000 rows in 5,000-row statements takes about 17% longer: 3.0 s becomes 3.5 s.
+
+**Mixed-version safety.**
+- api_server raises `schema_version.min_worker_version` to `kMinWorkerSchemaVersion` (3), in the same
+  transaction as the version row. It never lowers it.
+- A worker requires `db.version >= its version >= db.min_worker_version` at startup. It checks again before
+  claiming jobs, with the result cached for 30 s. While incompatible, it claims nothing and logs the reason
+  at every check, so jobs stay queued instead of failing.
+- **v2 binaries predate this guard.** For the v2 to v3 upgrade, the order is: stop all workers, start the
+  new api_server (it migrates), then start the new workers.
+
+**No IO-thread starvation, HTTP/1.1 and HTTP/1.0.** Every export (`CsvExport`) works the same way:
+- It looks up the job status and checks for missing keys asynchronously, counts the rows asynchronously,
+  and fetches every page asynchronously.
+- Pages are formatted on the database client's thread. The IO thread only copies bytes.
+- The response head goes out as a Drogon pass-through response. The body follows on a raw trantor async
+  stream on the same connection: chunk-framed for HTTP/1.1, raw for HTTP/1.0.
+- Back-pressure is 1 MiB, polled every 10 ms.
+- Results:
+  - Whole 100,000-row export: 0.39-0.44 s (was 1.7 s).
+  - Concurrent probes: worst 33 ms (was 1.1 s).
+  - With every page query slowed to 300 ms (test hook): probes worst about 0.4 s over HTTP/1.1 and 1.0.
+  - 12 concurrent 20,000-row exports: done in 1.1 s, worst probe 0.6 s.
+  - A 300 KB/s client: +4 MB peak working set.
+- Drogon's own stream responses cannot do this. The pull stream monopolises the IO thread. The async
+  stream always appends the terminating chunk, and Drogon refuses it for HTTP/1.0.
+
+**Completeness check.**
+- The job's rows are counted when the export starts. The export ends as complete only if exactly that many
+  rows were sent.
+- Otherwise it fails visibly: the chunked body ends without its terminating chunk (HTTP/1.1), or with the
+  `#ERROR` line (HTTP/1.0), and the connection is shut down.
+- A failure before the first page is still a 500, and an unknown or unfinished job a 404.
+- Export responses carry `content-type`, `connection`, `date` and (HTTP/1.1) `transfer-encoding`,
+  but no `server` header.
+
+**Tests.**
+- 100,000-row job, not analyzed: the function body touches at most 1.5 x page size rows per page. The call
+  as sent uses at most 2,000 buffers. The last page costs at most 3 x the first.
+- Byte-correct exports over HTTP/1.1 and HTTP/1.0 with a 300 ms page delay, while probes stay under 1 s.
+  Before the fix, the probes stalled for the whole export.
+- A purge mid-export fails visibly over HTTP/1.1 and HTTP/1.0.
+- Other jobs' churn changes nothing.
+- Legacy rows use the join path with identical bytes. The backfill works in partial batches, then resumes,
+  is idempotent (same `xmin`), and switches the job to the index path.
+- The worker gate and loop leave a job queued while incompatible. Compatibility branches are covered, and
+  `min_worker_version` is never lowered.
+- A load test runs 12 concurrent exports.
+
+### 2026-10-04 — C++ SaaS app: locale-independent lock-timeout detection
+- **Problem.** `ApplySchemaWithRetry` decided whether to retry by finding "lock timeout" in the error text.
+  A server with a non-English `lc_messages` writes, for example, "storniere Anfrage wegen Zeitüberschreitung
+  einer Sperre", so a busy table made `api_server` give up at once instead of retrying.
+- **Why not just read the SQLSTATE.** Drogon 1.9.13's Postgres driver (`PgBatchConnection.cc`, which vcpkg
+  builds since `LIBPQ_SUPPORTS_BATCH_MODE=ON`, and `PgConnection.cc` alike) turns every server error into
+  a plain `drogon::orm::Failure(PQerrorMessage(...))`. It never calls `PQresultErrorField(...,
+  PG_DIAG_SQLSTATE)`. Only the MySQL and SQLite backends construct a `SqlError`, so for Postgres
+  `sqlState()` was never available.
+- **Mechanism.** `ApplySchema` now runs each schema statement (and the `schema_version` insert) through a
+  temporary PL/pgSQL wrapper, `pg_temp.pareto_try_exec(stmt)`. Its exception block catches the error on the
+  server and returns `SQLSTATE` and `SQLERRM` as an ordinary result row. The client then throws a
+  `drogon::orm::SqlError` carrying that SQLSTATE. The wrapper is created and dropped inside the schema
+  transaction. `IsLockTimeoutError` is now just "a `SqlError` whose `sqlState()` is `55P03`" and never reads
+  the message. When every attempt timed out, `ApplySchemaWithRetry` throws a `SqlError` that keeps the
+  55P03, so `SchemaApplyFailureMessage` still adds its long-transaction hint.
+- **Tested against a really German server.** The dev `postgres:16-alpine` image is built without NLS and
+  answers in English whatever `lc_messages` says. A new compose service, `postgres-i18n` (Debian
+  `postgres:16`, `de_DE.UTF-8` generated with `localedef` at start, `lc_messages=de_DE.UTF-8`, tmpfs data,
+  `127.0.0.1:5433`, override with `PARETO_TEST_I18N_DB_CONN`), backs two `[i18n]` tests:
+  - a lock timeout is recognised and retried, and the log contains no English text
+  - a missing file or bad SQL fails fast with no retry
+  The service is opt-in through the compose profile `i18n`, so a plain `docker compose up -d` neither
+  starts nor pulls it. Start it with `docker compose --profile i18n up -d postgres-i18n`. Without it, the
+  `[i18n]` tests skip with a clear message. A unit test checks that the detector reads 55P03 and ignores
+  the message, in both directions.
+- **TEMPORARY privilege.** The wrapper lives in `pg_temp`, so applying the schema needs the `TEMPORARY`
+  privilege on the database (PUBLIC has it by default). `ApplySchema` checks it first with
+  `has_database_privilege`. If it is missing, `ApplySchema` stops before any DDL with "schema apply needs
+  the TEMPORARY privilege on the database '<db>' (GRANT TEMPORARY ON DATABASE <db> TO <role>)" and does
+  not retry. The test for this uses a throwaway role and database. The requirement is documented in
+  `frontend/README.md` under "Schema and upgrades".
+
+### 2026-10-04 — C++ SaaS app: PIT calibration card (frontend)
+- New `PitCard` on the dashboard: a 10-bar PIT histogram (`pitHistogramOptions`, dashed "Expected if
+  calibrated" line at n/10; `Chart.svelte` now registers ECharts' `MarkLineComponent`) with a verdict (KS vs the
+  5% critical value) shown only when n >= 100. The miscalibrated sentence adds "the CLV range is corrected for
+  this" only for conformal jobs (`Dashboard` takes `intervalMethod` from `JobView`). `pit` null or absent
+  (older API) shows a one-line explanation instead. Types: `JobSummary.pit`; smoke script asserts the field
+  (`null` for the 3-customer sample).
+- Limitation: the PITs describe the fast estimator fitted on the earlier window; for MCMC jobs they indicate
+  model-family calibration on the user's data, not the exact MCMC fit.
+
+### 2026-10-03 — C++ SaaS app: PIT calibration diagnostic (backend)
+- **What it is.** The conformal CLV-interval mode already backtests the upload (re-ingest as of
+  `max_date − 26 weeks`, fit with the fast estimator, simulate each customer's purchase count over the next
+  26 weeks, compare with what they actually bought) and computes a randomized PIT per customer. Under a
+  calibrated model those PITs are Uniform(0,1). `ComputeCountIntervals` now also returns a summary of them
+  (`CountIntervals::pit`, from the new pure `SummarizePits`): counts in 10 equal-width bins on [0,1] (bin k is
+  [k/10, (k+1)/10), and u = 1.0 counts in the last bin), `n`, the one-sample Kolmogorov–Smirnov statistic
+  against Uniform(0,1), and its asymptotic 5% critical value **1.36 / √n**.
+- **Raw, pre-warp PITs.** The summary is of the PITs exactly as the backtest produced them, before they are
+  used to warp the band, so it measures the model, not the recalibrated band. It is computed on the same
+  vector after the band is built and never feeds back: the CLV intervals are byte-identical with and without
+  it (tested). A failure in `SummarizePits` only drops the summary, never the interval.
+- **Stored with the done flip.** New column `jobs.pit_summary JSONB` (schema version 1 → 2, pin test
+  updated), written by the worker in the same guarded `UPDATE` as `status = 'done'` and `has_clv`, so a job
+  the reaper failed meanwhile never exposes one.
+- **Served on `/jobs/{id}/summary`** as an additive field `pit`: `{"bins":[10 ints],"n":…,"ks":…,
+  "ks_critical_5pct":…,"calibrated":bool}` with `calibrated = ks <= ks_critical_5pct`, or `null`.
+- **When it is null.** Interval mode `parametric` or `none`; no CLV (no amount column, or the spend model
+  could not be fitted); conformal infeasible and fell back to parametric (history no longer than the 26-week
+  window, fewer than 100 calibration customers or scorable PITs, an invalid as-of date, a failed backtest
+  fit); cohorts above the interval size limit; jobs not done; and jobs finished before the column existed.
+- **Caveat for the UI.** The backtest always uses the fast (amortized) estimator fitted on the earlier
+  window, so the diagnostic checks the model's calibration on the user's earlier history, not the exact
+  production fit (relevant when the job used MCMC).
+- **`api_server` schema-failure message.** The "a long-running transaction may be holding the tables" hint
+  is appended only when the failure was a lock timeout (`IsLockTimeoutError`); a missing schema file or an
+  SQL error is reported as itself (`SchemaApplyFailureMessage`, unit-tested).
+- **Review fixes (2026-10-04).** The backtest now clips its PITs to [0,1] (`ClipPitsToUnitInterval`, as
+  the Python original's `np.clip(u, 0, 1)`). `randomized_pit`'s `below + tie * at` can round a hair past
+  1, which would have made `SummarizePits` throw and silently drop the summary, and would have put a
+  value outside [0,1] into the warp's calibration set. `PitSummaryResponse` returns `null` for a stored
+  value of the wrong shape (bins not exactly 10 non-negative integers, n not a non-negative integer, ks or
+  the critical value not numbers) instead of passing it through. New tests cover:
+  - values within one ulp of every bin edge (some of which naive `floor(10u)` bins wrongly)
+  - a hand-computed KS anchor
+  - a test seam (`SetPitSummaryEnabledForTest`) that proves the conformal band is identical with the
+    summary switched off
+  - the reaped job's `error_reason` and the absence of results
+
+### 2026-10-03 — C++ SaaS app hardening (final-review re-review minors)
+- **Schema retry only on lock timeouts.** `ApplySchemaWithRetry` retries only Postgres lock_not_available
+  (`IsLockTimeoutError`, SQLSTATE 55P03). A missing schema file or an SQL error is rethrown at once instead
+  of after ~31 s of retries. (This entry used to say the "lock timeout" message text was matched as a
+  fallback, which only worked with English server messages. Since 2026-10-04 only the SQLSTATE is read:
+  see "Locale-independent lock-timeout detection" below.)
+- **`schema_version` lookup follows `search_path`.** `CurrentSchemaVersion` uses `to_regclass('schema_version')`
+  (unqualified, like the table's creation in `schema.sql`) instead of `public.schema_version`, so a
+  database whose `search_path` puts another schema first is read consistently (it used to throw).
+- **Export proxy releases its Agent on every outcome.** The private undici `Agent` is closed after a
+  complete body and destroyed when the upstream body fails, when the consumer cancels (the upstream body is
+  cancelled too), or when the API is unreachable. The export request now uses undici's own `fetch` with
+  that Agent, so the two never come from different undici versions.
+- **Node version.** `frontend/package.json` declares `engines.node >= 20.18.1` (undici 7's requirement);
+  only Node 24 has been exercised.
+
+### 2026-10-03 — C++ SaaS app hardening (final-review fixes)
+- **Schema versioning; no DDL on a routine start.** Every `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes an
+  ACCESS EXCLUSIVE lock even when the column exists, and `api_server` re-applied the whole file on every
+  start. Behind a worker's long result transaction that ALTER waited, every later `jobs` statement
+  (heartbeats, claims, the reaper) queued behind it, and past the 120 s lease the reaper failed live jobs.
+  Now a single-row `schema_version` table records the applied version (`kSchemaVersion` in `db.hpp`, bump
+  it whenever `db/schema.sql` changes, and a test pins the file to it). `ApplySchema` checks it with a plain
+  `SELECT` and runs no DDL when the database is current. When it must apply, it sets `lock_timeout` to 5 s
+  and records the version in the same transaction, and `api_server` retries up to 6 times (1, 2, 4, 8, 16 s
+  backoff) before exiting with a message saying a long transaction is holding the tables.
+- **Only `api_server` applies the schema; the worker checks it.** The worker refuses to start (exit 1,
+  "schema is out of date ... start api_server first") while `schema_version` is older than its own. Earlier
+  entries and a `db/schema.sql` comment said a worker start applied the schema: it never did (both
+  corrected, the CHANGELOG one in the Task 6b entry). **Upgrade order:** stop all old workers, start the new `api_server` (it applies the schema), then
+  start the new workers. A new worker started first simply exits until `api_server` has run.
+- **Refit button follows `can_refit` (audit M1, UI half).** `JobInfo` gains `n_customers` and `can_refit`;
+  the "Refit with high-precision MCMC" button is shown only when the API says `can_refit: true` (an older API
+  that omits it gets no button), so a job too large for MCMC or with a refit pending no longer offers one.
+- **CLV tile needs a covered customer.** The Total CLV tile and the CLV histogram also require
+  `quality_counts.ok > 0`: a Gamma-Gamma-fitted job whose repeat customers are all `clv_unavailable` shows
+  "No customer has a usable spend estimate, so no lifetime-value figures." instead of "$0.00, covers 0 of N".
+- **Upload cap default.** `PARETO_MAX_CONCURRENT_UPLOADS` defaults to IO threads - 1, at least 1 and at
+  most 4, so upload validation can never occupy every IO thread (`/healthz` and polling stay responsive).
+- **Export through the proxy uses its own connection.** Each `/api/jobs/{id}/export.csv` request goes
+  through a private single-connection undici `Agent` (new dependency `undici`), so the export socket the API
+  closes is never handed to another request; the pooled-socket reuse race noted below cannot hit the next
+  request any more. Other requests use the default pool as before.
+- **Worker startup.** Starting the reaper and lane threads is wrapped: a failure stops and joins whatever
+  started and exits 1 (no `std::terminate` on a joinable thread). A comment in `worker.cpp` pins the
+  no-deadlock dependency of the result write on ingest's sorted customer order.
+- **ONNX "Schema error ... already registered" lines (corrected explanation).** The vcpkg `onnx` port
+  registers the ONNX operator schemas statically, and ONNX Runtime registers them again explicitly into the
+  same single registry; the second registration of each is rejected with that message and the first one
+  wins, so behaviour is identical and there is no ODR problem. The fix is an overlay triplet that builds
+  `onnx` with `-DONNX_DISABLE_STATIC_REGISTRATION=ON` and rebuilds `onnxruntime`; deferred as a follow-up.
+
+### 2026-10-03 — C++ SaaS app hardening (Task 6b review fixes)
+- **Redis host must be an IP literal.** `ParseRedisUri` checks the host with `inet_pton` (IPv6 when
+  bracketed, else IPv4) and rejects anything else, e.g. `redis://localhost`, `redis://cache.internal:6379`
+  or `redis://10.0.0.5/0` (whose host used to parse as `10.0.0.5/0`). trantor does not resolve names and
+  silently turned such a host into `0.0.0.0`, i.e. possibly the local Redis. The error names the host, never
+  the password.
+- **Redacted Redis URIs in logs.** `RedactRedisUri` replaces the credentials with `***`; the worker's
+  "Redis unreachable at ..." line uses it (the only place a URI was logged).
+- **Every export closes its connection**, also over HTTP/1.0: an HTTP/1.0 keep-alive client used to get a
+  length-less body that only ended at the idle timeout.
+- **`Connection` header tokens.** A request whose `Connection` header lists `close` among other tokens
+  (`keep-alive, close`, any case) is treated as asking for close.
+- **Keep-alive trade-off.** Because an HTTP/1.1 export says `connection: keep-alive` but the server closes
+  afterwards, a pooling client (undici) can occasionally reuse the socket before it sees the close; that one
+  follow-up request then fails. The proxy does not retry it (a retry would have to buffer or replay the
+  request and could not tell this case from a real API failure reliably), so this is a documented
+  trade-off.
+- **`PARETO_LOG_LEVEL`** (`trace|debug|info|warn|error`, any case; default `info`) sets `api_server`'s log
+  level; an invalid value warns on stderr and uses `info`.
+- **Known build issue (not hidden):** the first ONNX Runtime environment creation prints about 611
+  `Schema error: Trying to register schema ... already registered` lines on stderr. *(Explanation corrected
+  in the final-review fixes below.)*
+
+### 2026-10-03 — C++ SaaS app hardening (Task 6b): export failure contract, strict Redis URI, proxy origin check, notes
+- **Export failures are visible as failed downloads.** `GET /jobs/{id}/export.csv` used to end an export
+  whose database read failed after the first page with an in-band `#ERROR: export interrupted` line inside
+  an otherwise well-formed (complete-looking) chunked response. Drogon 1.9.13 cannot abort its own chunked
+  stream (a 0 return always appends the terminating chunk; an exception kills the event loop), so for
+  HTTP/1.1 the export now frames its own chunks and Drogon closes the connection after it: on a failure the
+  stream stops without the terminating zero-length chunk and the server closes the connection, which curl
+  (error 18), browsers and Node's `fetch()` report as an incomplete transfer. The SvelteKit proxy streams the
+  body through, so the browser download fails the same way. The response header still says
+  `connection: keep-alive` (unless the client sent `Connection: close`): with `connection: close`, Node's
+  fetch (undici, the proxy) treats the server's close as the end of the body and would accept the cut-short
+  file as complete. HTTP/1.0 clients (no chunked framing) still get the `#ERROR` line. Every export
+  connection is closed after the download (no reuse). This also fixes a latent bug: a client that sent
+  `Connection: close` used to get a `transfer-encoding: chunked` header with an unframed body.
+- **Export cost.** (Superseded on 2026-10-04 by "stable export for any job size": every page is now an
+  index range scan, measured 5-9 ms per page on a 100,000-row job, flat from first to last page.)
+- **Strict `PARETO_REDIS_URI` parsing.** The port must be an integer in 1..65535 with nothing after it
+  (`6379abc`, `99999`, `6379/0` are rejected; they used to become 6379, 34463 and 6379), the password is
+  percent-decoded (`%40` = `@`), IPv6 hosts are accepted in brackets (`redis://[::1]:6379`), and another
+  scheme or an empty host is an error. An invalid URI is reported on stderr with the reason (the password
+  is never echoed), and `api_server`/`worker` exit 1 as before.
+- **`PARETO_MAX_CONCURRENT_UPLOADS`.** A value that is not a positive integer still falls back to 4, but now
+  logs a warning on stderr naming the bad value. `PARETO_API_HOST` must be an IP literal (documented).
+- **Proxy same-origin check.** When the browser sends `Sec-Fetch-Site`, it alone decides whether the proxy
+  marks a request `X-Pareto-Client: ui` (`same-origin`/`none` yes, anything else no); `Origin` is compared
+  with the request URL only when `Sec-Fetch-Site` is absent. A production adapter-node build behind a
+  TLS-terminating or host-rewriting proxy needs `ORIGIN` (or `PROTOCOL_HEADER`/`HOST_HEADER`) set (see
+  `frontend/README.md`).
+- **Frontend.** The CLV-range column is gated in one place (`CustomerTable`: `hasClv && hasClvInterval`);
+  `Dashboard` passes the API's raw `has_clv_interval`.
+- **Known limitation: legacy jobs.** A job finished before `jobs.has_clv` existed (`has_clv` NULL) whose
+  upload had no amount column still shows a $0 Total CLV: the legacy fallback infers `has_clv` from "at
+  least one row is `ok`", and such rows are `ok` with 0 CLV placeholders. A refit creates a new job, which
+  records `has_clv`.
+- **Notes on Task 6a changes.** (i) The new `forecast_results(customer_id)` index is built inside
+  `ApplySchema`'s single transaction while `jobs` is locked, so the first `api_server` start on a
+  large existing database blocks the API and workers until the build finishes. (ii) A `p_alive` that comes
+  back NaN without throwing is now `forecast_unavailable` instead of being written as a scored NaN row.
+  (iii) The requeue-sweep cost statement in the 6a entry below is corrected (four timeouts per job before,
+  at most one per sweep now). `MarkJobFailed`'s comment now says that a timed-out UPDATE keeps its pooled
+  DB connection until the row lock clears.
+- **Logging and tests.** `api_server` (and the test server) log at INFO: the vcpkg Drogon build defaulted to
+  DEBUG and printed a line per CSV export. The export test reads its raw socket to the end instead of
+  closing it mid-stream, which removes the trantor `FATAL ... errno=10053` line each full test run printed.
+  Mid-file `#include`s moved to the top in `test_db.cpp`, `test_queue.cpp` and `test_export_endpoint.cpp`;
+  the test cleanup helper only looks at the test's own customers when re-pointing shared ones.
+
+### 2026-10-03 — C++ SaaS app hardening (Task 6a): engine guards, single model load, sweep and cleanup fixes
+- **Legacy jobs and `interval_mode`.** Job rows created before the `interval_mode` column existed got the
+  column's default, `auto`, when the schema was applied. A refit of such a legacy job therefore copies
+  `auto` and now produces a CLV interval (conformal or parametric), which the original job never had.
+- **Simulator guards.** `SimulatePredictiveCounts` returns all-zero draws when `x`, `T`, the horizon or
+  P(alive) is not finite, or when `r + x`, `alpha + T`, `s` or `beta + T` is not positive, instead of handing
+  `std::gamma_distribution` an invalid parameter (undefined behaviour: on MSVC some of these hung forever).
+  Poisson draws use a 64-bit count (a large mean overflowed the 32-bit `long` on Windows), and a non-finite
+  mean draws 0.
+- **One ONNX load and one P(alive) pass per job.** The worker loads the amortized model once per job, on
+  first use, and shares it between the cohort fit and the interval backtest's calibration fit (it used to be
+  loaded per fit). P(alive) for the final cohort is computed once (`AliveProbabilities`) and passed to both
+  `ComputeCountIntervals` and `ComputeCohortForecast`; results are identical.
+- **Interval notes.** A cohort whose as-of date is malformed or empty now falls back to the parametric range
+  with a note naming the invalid as-of date (it was reported as an ingest failure of the backtest window).
+- **Impossible dates.** `ShiftIsoDate` and `ingest_csv(path, as_of)` reject dates such as `2024-02-30`
+  (previously silently normalised to the next month) with `IngestError`; pre-1970 dates work on Windows.
+- **Ingest wording.** A bad amount is reported by **data row** (`... in data row 2`), counted without the
+  header and blank lines, which Arrow skips; it was a misleading file "row" number.
+- **Requeue sweep.** The first queue-membership check Redis cannot answer, or the first failed re-push, now
+  ends the sweep (the next sweep retries), so a stalled Redis costs at most one 5-second timeout per sweep;
+  the old code could spend up to four per remaining job (`LPOS`, then `LRANGE`, on each of the two lane
+  lists). *(Corrected in 6b: this line used to say "two".)*
+  `IsInQueue` falls back from `LPOS` to `LRANGE` only when Redis rejects `LPOS` with an error reply, never
+  after a timeout or a broken connection. The sweep checks the worker's stop flag between jobs.
+- **Bounded failure marking.** Marking a job failed waits at most 30 s for its UPDATE (logged if it gives
+  up), so a lane thread can no longer block forever on a row lock or a stalled database.
+- **Schema lock order.** `db/schema.sql` now changes `jobs` before `forecast_results` (the worker's result
+  transaction locks them in that order), so applying the schema while a worker writes results cannot
+  deadlock. New index `forecast_results(customer_id)`: without it every deleted customer row costs a full
+  scan of `forecast_results` for the foreign-key check.
+- **Storage.** `Put`'s temp file and `ResolveUploadDir`'s write probe are named with the process id plus a
+  random tag and a counter, so an `api_server` and a `worker` sharing the upload directory cannot collide.
+  The upload handler's orphan-file guard can no longer throw from its destructor. MCMC cleanup retries a
+  delete that did not take (3 tries, 100 ms apart), since a child killed on timeout can briefly keep its
+  Windows handle on the draws file.
+- **Summary consistency.** `GET /jobs/{id}/summary` reports `has_clv_interval: false` whenever `has_clv`
+  is false.
+- **Tests clean up after themselves.** Tests that insert jobs (worker, refit, jobs, uploads, results,
+  summary, export, integration) delete them, with their refits, results and customers, through a
+  `ScopedJobCleanup` helper, also when an assertion fails; the requeue tests only ever consider the rows
+  they created. A full `unit_tests` run no longer leaves job rows behind in the shared dev database.
+
+### 2026-10-03 — C++ SaaS app hardening (Task 4): CLV semantics end to end
+- **Non-positive spend (audit I3, worker side).** A repeat customer (`x > 0`) whose mean spend `m_bar` is
+  `<= 0` (refund-heavy, e.g. 50, -80, 10) is now `data_quality = 'clv_unavailable'` with `0.0` CLV
+  placeholders (point, lower, upper), instead of a negative CLV flagged `ok`. `insufficient_history` and
+  `forecast_unavailable` still win when they apply. The Gamma-Gamma fit still excludes `m_bar <= 0` customers.
+- **Job-level `has_clv` (audit I6).** New idempotent column `jobs.has_clv BOOLEAN`, set by the worker in the
+  same transaction as the `done` flip (true only when the upload had an amount column AND Gamma-Gamma was
+  fitted), so a rolled-back or reaped job never reports it. `GET /jobs/{id}` gains `has_clv`
+  (`true`/`false` once done, `null` while queued/running/failed). Legacy done rows (`has_clv` NULL) are
+  reported as "at least one row is `ok`", which is what the frontend used to infer.
+- **Summary shape for jobs without CLV.** `GET /jobs/{id}/summary` gains `has_clv`. When it is `false`:
+  `total_clv` is `null` (was `0`) and `histograms.clv_point` is `null` (was a histogram of zeros). Rows keep
+  `clv_* = 0.0` and their quality; every other field is unchanged. When `has_clv` is `true` the response has
+  exactly the previous field names and types plus `has_clv`.
+- **Summary statistics (audit M7).** Mean P(alive), total expected purchases and their histograms now use
+  every row except `forecast_unavailable` (previously `clv_unavailable` rows were also dropped, although
+  their forecast is real). Total CLV and the CLV histogram still count `ok` rows only.
+- **Frontend.** The tile is "Total CLV (repeat customers)". Two captions say what each statistic leaves out
+  (forecast statistics: customers whose forecast could not be computed; CLV total: one-time buyers, repeat
+  customers without a usable spend estimate, customers without a forecast). When `has_clv` is false the
+  Total CLV tile, CLV histogram, CLV column and CLV range column are hidden and one line explains "No spend
+  data in this upload, so no lifetime-value figures." The old "N customers have limited data" caption is
+  replaced by the two per-statistic captions.
+
+### 2026-10-03 — C++ SaaS app hardening (Task 3): API paging, streamed export, network exposure, request guards
+- **Bounded paging (audit I5).** `GET /jobs/{id}/results` clamps `page_size` to 1-500 and `page` to a
+  bound where the offset still fits int64; the offset is computed in int64 and bound as `bigint`, and the
+  response echoes the clamped values. `page=3&page_size=1500000000` (previously a 500 from a negative
+  OFFSET) now returns 200 with `page_size: 500`. Non-numeric, zero or negative `page`/`page_size` return
+  400 `"page and page_size must be positive integers"` instead of silently falling back to the defaults.
+- **Streamed export (audit M2).** `GET /jobs/{id}/export.csv` is sent with Drogon's `newStreamResponse`
+  (chunked transfer) and reads keyset pages of 10,000 rows ordered by `(external_customer_id, customer
+  id)`, so neither the whole result set nor the whole CSV is held in memory. The bytes are unchanged
+  (header, quoting, formula-injection prefix). A database failure after the first page cannot become an
+  HTTP error any more; the file then ends with an `#ERROR: export interrupted` line.
+- **Upload memory and concurrency (audit M3).** `UploadStorage::Put` takes a `std::string_view`, and
+  `POST /uploads` writes straight from Drogon's view of the body (no second full copy). At most
+  `PARETO_MAX_CONCURRENT_UPLOADS` (default 4) uploads store and validate at once; beyond that the API
+  answers 429 `"too many uploads in progress, retry shortly"`.
+- **Loopback-only defaults and env config (audit I7).** `docker-compose.yml` publishes Postgres and
+  Redis on `127.0.0.1` only (recreate the containers with `docker compose up -d` to apply). `api_server`
+  listens on `PARETO_API_HOST` (default `127.0.0.1`) : `PARETO_API_PORT` (default 8080). Both binaries
+  read `PARETO_DB_CONN` and `PARETO_REDIS_URI` (defaults: the dev values), and the Redis URI may carry a
+  password (`redis://:<password>@host:port`). The frontend proxy default target is now
+  `http://127.0.0.1:8080`. **Security note:** the dev Redis has no password and the dev Postgres
+  password is fixed; for any deployment where either is reachable beyond loopback, set Redis
+  `requirepass` (and pass it in `PARETO_REDIS_URI`) and a real Postgres password (`PARETO_DB_CONN`).
+- **CSRF-style request guards (audit I7).** `POST /uploads` requires `Content-Type: text/csv` (415
+  otherwise) and `POST /jobs/{id}/refit` requires `X-Pareto-Client: ui` (403 otherwise). A cross-origin
+  page cannot send either without a CORS preflight, which the API never answers. `api.ts` adds the
+  header to every request; the SvelteKit proxy adds it to same-origin requests and strips it from any
+  request the browser marks as cross-site (`Origin` / `Sec-Fetch-Site`). The smoke script checks both
+  guards.
+- **API minors.** Over-long SQL lines re-wrapped and the refit handler's indentation fixed; new tests
+  for the slow-lane 503 path and the refit "only a finished job can be refit" message; `.gitignore`
+  covers `data/uploads/` and `data/test_*uploads*/`.
+
+### 2026-10-03 — C++ SaaS app hardening (Task 2): job lifecycle, transactional writes, lane config
+- **Atomic claim (audit I1).** The worker claims a job with
+  `UPDATE jobs SET status='running', started_at=now(), heartbeat_at=now() WHERE id=$1 AND status='queued' RETURNING ...`.
+  A job that is not `queued` (a duplicate queue delivery, a job the API already marked failed after an
+  enqueue timeout, a finished job) is skipped untouched, so a failed job can no longer turn into `done`
+  and an id pushed twice is processed once. Failure marking now only touches a job that is still `running`.
+- **Heartbeat and reaper (audit C1).** New `jobs.started_at` / `jobs.heartbeat_at`. While a job runs, a
+  heartbeat thread refreshes `heartbeat_at` every 30 s (`PARETO_HEARTBEAT_S`); it is joined before the
+  final status update on every exit path. The `worker` sweeps once at startup and then every 30 s (every
+  quarter lease if `PARETO_JOB_LEASE_S` is shorter than 120 s): a `running` job whose last sign of life is
+  older than the lease (120 s, `PARETO_JOB_LEASE_S`) becomes `failed` with
+  "worker interrupted, please resubmit" and its partial results are deleted. A killed worker therefore no
+  longer leaves a job (or the refit gate) stuck forever. Live check: a refit killed mid-MCMC with a 10 s
+  lease was failed 11 s after the kill, and a new refit of the same job was then accepted and finished.
+- **Transactional, batched result writes (audit I8).** `ScoreCohortAndWriteResults` now computes every
+  row first (`ComputeCohortForecast`, the unchanged per-customer data_quality / CLV / interval logic) and
+  then writes in ONE transaction, 5,000 customers per statement (`unnest` arrays: customer upsert plus
+  result insert in one round trip). A failure leaves no partial result set. In `ProcessOneJob` the
+  results and the `done` flip commit together, and only while the job is still `running`, so a job the
+  reaper failed keeps no results. Values reach Postgres bit-for-bit as before (shortest round-trip text).
+- **Refit race and hopeless refits (audit M1).** Partial unique index `jobs_one_pending_refit` (one
+  `queued`/`running` refit per source job); the refit handler turns its violation into the existing 409
+  "a refit of this job is already in progress" (the old SELECT pre-check is gone). Duplicate pending
+  refits left by the old race are marked failed before the index is built. `jobs.n_customers` is stored at
+  upload time (copied onto refits); a refit of a cohort above 20,000 customers returns 409
+  "this cohort is too large for the high-precision fit". `GET /jobs/{id}` adds `n_customers` and
+  `can_refit` (done, not already MCMC, within the size limit, no refit pending).
+- **Lane configuration (audit I2).** `PARETO_FAST_WORKERS` and `PARETO_SLOW_WORKERS` are both clamped to
+  1-16 (junk falls back to the defaults 2 and 1). This supersedes the worker-lanes entry below: `0` no
+  longer disables the slow lane, which used to leave every refit and mid-sized auto upload `queued` forever.
+- **Lane plumbing.** Lane threads are started by `StartLanes` (tested end to end on the test queues) and
+  all worker log lines go through `LogLine`, serialised by a process-wide mutex.
+- **Lost queued jobs are re-enqueued (review follow-up).** A job can stay `queued` with no queue entry: a
+  worker popped it and died before claiming it, the API died between the INSERT and the RPUSH, or Redis
+  was restarted or flushed. Each reaper sweep now also takes up to 500 `queued` jobs older than
+  `PARETO_REQUEUE_AFTER_S` (default 180 s) and RPUSHes those found on neither list (checked with `LPOS`;
+  an `LRANGE` scan is used if `LPOS` is rejected) onto the lane the API would pick. A legacy job without
+  `n_customers` goes to the slow lane only when `fit_mode` is `mcmc`. New `jobs.requeued_at` limits this to
+  one push per job per interval. A duplicate delivery is harmless because the claim is atomic. The reaper
+  uses its own Redis client. Note: on a shared dev database, old `queued` rows left by test runs are
+  pushed onto the production queues the first time the worker starts, and then fail or finish normally.
+- **Other review fixes.** `completed_at` on the done flip uses `clock_timestamp()` (wall time of the
+  update, not the transaction start). The refit handler, when its INSERT fails, also asks the database
+  whether a refit is pending if the error does not name the index (`IsPendingRefitConflict`; the index
+  name is the shared constant `kPendingRefitIndex`). A source row that vanished mid-request now returns
+  404 instead of 500. When the schema resolves old duplicate pending refits, it keeps a running refit over
+  a queued one. The heartbeat thread body can no longer throw. A commit that is never confirmed is
+  logged as "commit result unknown", and the job is marked failed only if it is still running.
+  `ApplySchema` runs in one transaction with `client_min_messages = warning`, so idempotent re-applies no
+  longer print `NOTICE ... already exists, skipping`.
+
+### 2026-10-03 — C++ SaaS app: MCMC file hygiene and refit upload check
+- **Closes two Phase 6 caveats.** (1) `mcmc/<job>_cohort.csv` and `mcmc/<job>_fit.json` were never
+  deleted; `RunMcmcFit` now removes both on every exit path (success, timeout, non-zero exit, bad
+  JSON, no output, internal error) via an RAII guard, and also removes a partial
+  `mcmc/<job>_draws.npz` on every failure. Cleanup is best-effort and never throws. (2)
+  `POST /jobs/{id}/refit` now returns 409 `{"error":"the original upload is no longer available"}`
+  when the source upload is gone, before inserting a job or enqueuing anything.
+- **Draws kept on purpose.** On success the draws file is retained: `jobs.mcmc_draws_path` points at
+  it for future use. No retention or expiry policy is added here.
+- **`UploadStorage::Remove(key)`** (pure virtual; `LocalDiskStorage` ignores a missing file and
+  filesystem errors, and refuses absolute keys or keys with a `..` component).
+- **Tests.** Storage remove (including no root escape); intermediates gone after each MCMC path
+  (new fixtures `failing_`, `badjson_`, `nooutput_mcmc_cli.py`); refit 409 with no row and an empty
+  slow queue. The existing refit tests now store their upload in the test server's storage.
+
+### 2026-10-03 — C++ SaaS app: worker lanes (fast jobs no longer wait behind MCMC)
+- **Two lanes.** The API routes a job at upload time to the fast queue (`kJobQueueKey`) or the slow
+  queue (`kSlowJobQueueKey`, every MCMC fit and every refit); the `worker` binary now runs one
+  `RunWorkerLoop` thread per lane slot, each with its own Redis client and a shared Postgres client.
+  This removes the old "worker is single-threaded, so a high-precision (MCMC) job blocks every job
+  queued behind it" Phase 6 caveat (a run can last up to `PARETO_MCMC_TIMEOUT_S`, 600 s by default).
+- **Env vars.** `PARETO_FAST_WORKERS` (default 2, at least 1) and `PARETO_SLOW_WORKERS` (default 1;
+  0 disables the slow lane; every MCMC fit and refit then stays `queued` indefinitely, because the
+  API still routes them to the slow queue), both clamped to 0-16.
+- **Measured.** With the real MCMC CLI on an 80-customer cohort (about 6 s end to end), a tiny fast
+  upload submitted just after the MCMC job began running finished 1.1 s after submission, while the MCMC job
+  was still running and finished about 3.7 s after that.
+- **Tests.** `RunWorkerLoop` processes a job and exits on stop; a fast job completes while a
+  slow-lane job (10 s sleepy fake CLI) is still `running`; a malformed queue entry does not end the loop.
+- `LocalDiskStorage` is stateless apart from its root path (`create_directories`/`ofstream`/`exists`
+  only), so one instance is safely shared by all lane threads.
+
+### 2026-10-03 — C++ SaaS app: CLV interval modes
+- **`interval_mode` = auto | conformal | parametric | none** on `POST /uploads?interval_mode=`
+  (default `auto`; refit inherits it). `GET /jobs/{id}` now also reports `interval_mode`,
+  `interval_method` (what was actually produced, null for `none`) and `interval_note`. The upload
+  page has a "CLV range" selector (hidden without an `amount` column) and the job page shows a
+  "Calibrated" or "Model-based" badge plus any note.
+- **Method.** A C++ simulator takes the population parameters (r, alpha, s, beta) as plug-in point
+  estimates and, per customer, draws `kIntervalDraws = 500` replicates of (alive, lambda, mu, life, N);
+  CLV bands are quantiles of simulated future purchase counts times expected spend (`parametric`).
+  `conformal` first runs a temporal backtest on the upload itself (fit on an early window with the
+  fast estimator, score the later one), turns the resulting PITs into a monotone warp of the quantile
+  levels, and applies the warp to the final forecast so the 90% band is calibrated on the user's own
+  history. The pooled warp gives marginal (population-wide), not per-customer, coverage; the
+  simulator counts transactions while the backtest outcome counts distinct purchase days; and
+  calibration only covers customers acquired more than one horizon before the as-of date.
+  Cohorts with no `amount` column (or no fittable spend model) get no interval at all.
+- **Fallbacks.** `auto` uses `conformal` when the history allows and otherwise falls back to
+  `parametric` with an `interval_note` (e.g. history not longer than 26 weeks, or fewer than
+  `kMinCalibrationCustomers = 100` customers with pre-backtest history); explicit `conformal` falls back the same way; above
+  `kIntervalMaxCustomers = 100000` no interval is fitted.
+- **Limits.** Spend uncertainty is excluded (expected spend is a point value), and so is parameter
+  uncertainty (population parameters are plug-in point estimates); the backtest always
+  uses the fast estimator, so with `fit_mode=mcmc` the warp is approximate for the MCMC-fitted
+  forecasts; the backtest PITs could later feed the deferred PIT diagnostic.
+- **Measured** (live stack; ad-hoc runs outside `smoke.mjs`, wall-clock upload to done).
+  `smoke.mjs` uploads the 3-customer `models/ingest_sample.csv`, so it only ever exercises the
+  parametric fallback (the 26-week rule: `auto` gave `parametric` with "Calibrated range unavailable:
+  the upload does not contain more than 26 weeks of history...") and never `conformal`. Conformal was
+  checked ad hoc on the 1,525-customer `data/groceryElog.csv` plus a synthetic `amount` column, with
+  `fit_mode=fast` (`fit_method=amortized` on every run), two passes: `none` 10.2 / 9.3 s,
+  `parametric` 8.5 / 9.2 s, `conformal` 9.4 / 10.4 s (`interval_method` as requested, no note). So the
+  interval stage adds roughly 0-1 s over `none`, within run-to-run noise, and `kIntervalDraws = 500`
+  stays; the ~9 s is the fast fit/job pipeline itself at this size (a 50-customer job takes 0.5 s). The
+  default `fit_mode=auto` picks MCMC here (`fit_method=mcmc`, 15.9 s with `interval_mode=none`).
+  A 50-customer ad-hoc upload (`conformal`) hit the `kMinCalibrationCustomers` check (fewer than 100 customers with history before the backtest
+  window): `parametric` with "too few customers (50) had history before the 26-week backtest window",
+  0.5 s. That branch is now also covered by a unit test; the sibling "too few scorable customers"
+  branch (after PIT filtering) is not exercised. Suite: C++ 109 test cases / 9564 assertions, frontend 76 tests;
+  `smoke.mjs` gained a parametric-interval leg and a bogus `interval_mode` 400 leg.
+
+### 2026-10-02 — C++ SaaS app: spec phase 6, high-precision MCMC path
+- **Optional MCMC fit via a Python subprocess** (branch `worktree-amortized-onnx-cpp-inference`).
+  `src/mcmc_cli.py` wraps `estimate.fit_mcmc` (cohort CSV in, posterior-mean `r, alpha, s, beta`
+  JSON + a draws `.npz` out). The worker (`cpp/src/mcmc_fit.cpp`, `subprocess.cpp`) spawns it with
+  a kill-on-timeout, then scores with the existing closed-form C++ code using those parameters.
+- **One setting, three triggers.** `jobs.fit_mode` in {auto, fast, mcmc}: a precision dropdown on the
+  upload page (`POST /uploads?fit_mode=`), `auto` choosing MCMC for 50-2000 customers
+  (`cpp/src/fit_policy.cpp`), and `POST /jobs/{id}/refit` + a "Refit with high-precision MCMC"
+  button on a finished job. `GET /jobs/{id}` now reports `fit_mode, fit_method, fit_note,
+  source_job_id`.
+- **MCMC never fails a job.** No Python, timeout (`PARETO_MCMC_TIMEOUT_S`, default 600), non-zero
+  exit or bad output falls back to the amortized fit and sets `fit_note`. An explicit `mcmc` request
+  above 20000 customers is also downgraded with a note. Env overrides: `PARETO_PYTHON`,
+  `PARETO_MCMC_CLI`.
+- **Posterior draws are kept** (`mcmc/<job>_draws.npz`, path in `jobs.mcmc_draws_path`) for the
+  upcoming conformal CLV interval; nothing reads them yet.
+- **Measured** (live smoke, 400-customer synthetic log): MCMC refit 5.1 s; `auto` picked MCMC.
+  Suite: C++ 90 test cases / 1981 assertions, frontend 69 tests, pytest `test_mcmc_cli` 3.
+
 ### 2026-09-25 — research-paper-tracker: full review + rework, new Coverage page
 - **Full read-through of `research-paper-tracker/`** (`src/`, `tools/curate.py`,
   `tools/genealogy/`, the three config files, the GUI) produced 16 findings — correctness
