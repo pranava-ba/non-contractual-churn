@@ -42,7 +42,7 @@ describe('upload page', () => {
     expect(select.value).toBe('auto');
     await fireEvent.change(select, { target: { value: 'mcmc' } });
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
-    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'mcmc', 'auto', undefined));
+    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'mcmc', 'auto', undefined, 'log'));
   });
 
   it('sends interval_mode none when the file has no amount column', async () => {
@@ -50,15 +50,15 @@ describe('upload page', () => {
     render(Page);
     await pick(new File(['customer_id,transaction_date\n1,2024-01-01\n'], 'log.csv', { type: 'text/csv' }));
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
-    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'none', undefined));
+    await waitFor(() => expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'none', undefined, 'log'));
   });
 
   it('offers the CLV-range selector only when the file has an amount column', async () => {
     render(Page);
     await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'a.csv', { type: 'text/csv' }));
-    expect(await screen.findByLabelText(/clv range/i)).toBeInTheDocument();
+    expect(await screen.findByLabelText(/value range/i)).toBeInTheDocument();
     await pick(new File(['customer_id,transaction_date\n1,2024-01-01\n'], 'b.csv', { type: 'text/csv' }));
-    await waitFor(() => expect(screen.queryByLabelText(/clv range/i)).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText(/value range/i)).toBeNull());
     expect(await screen.findByLabelText(/precision/i)).toBeInTheDocument();
   });
 
@@ -86,21 +86,49 @@ describe('upload page', () => {
   it('defaults data retention to the server\'s standard period', async () => {
     render(Page);
     await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'log.csv', { type: 'text/csv' }));
-    const select = (await screen.findByLabelText(/data retention/i)) as HTMLSelectElement;
+    const select = (await screen.findByLabelText(/keep my file/i)) as HTMLSelectElement;
     expect(select.value).toBe('default');
-    expect(screen.getByRole('option', { name: /keep my uploaded file for the standard period/i })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: /keep my uploaded file for 7 days/i })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: /keep my uploaded file for 90 days/i })).toBeInTheDocument();
+    for (const name of ['Standard period', '7 days', '30 days', '90 days', 'Delete after forecasting']) {
+      expect(screen.getByRole('option', { name })).toBeInTheDocument();
+    }
+    expect(screen.getByText('Your file is kept for the standard period.')).toBeInTheDocument();
+    await fireEvent.change(select, { target: { value: '7' } });
+    expect(screen.getByText('Your file is kept for 7 days.')).toBeInTheDocument();
+    await fireEvent.change(select, { target: { value: 'delete' } });
+    expect(screen.getByText('Your file is deleted as soon as the forecast is ready.')).toBeInTheDocument();
+  });
+
+  it('names the forecast after the file and sends an edited name', async () => {
+    uploadCsv.mockResolvedValue({ job_id: 'job-n' });
+    render(Page);
+    await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'q3_sales.csv', { type: 'text/csv' }));
+    const name = (await screen.findByLabelText('Name')) as HTMLInputElement;
+    expect(name.value).toBe('q3_sales');
+    await fireEvent.input(name, { target: { value: 'Autumn' } });
+    await fireEvent.click(screen.getByRole('button', { name: /forecast/i }));
+    await waitFor(() =>
+      expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'auto', undefined, 'Autumn')
+    );
+  });
+
+  it('keeps the technical settings in a closed Advanced options section', async () => {
+    render(Page);
+    await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'log.csv', { type: 'text/csv' }));
+    const details = (await screen.findByText('Advanced options')).closest('details') as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    for (const label of [/precision/i, /value range/i, /keep my file/i]) {
+      expect(details).toContainElement(screen.getByLabelText(label));
+    }
   });
 
   it('passes the chosen retention days to the upload', async () => {
     uploadCsv.mockResolvedValue({ job_id: 'job-9' });
     render(Page);
     await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'log.csv', { type: 'text/csv' }));
-    await fireEvent.change(await screen.findByLabelText(/data retention/i), { target: { value: '90' } });
+    await fireEvent.change(await screen.findByLabelText(/keep my file/i), { target: { value: '90' } });
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
     await waitFor(() =>
-      expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'auto', { mode: 'keep', days: 90 })
+      expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'auto', { mode: 'keep', days: 90 }, 'log')
     );
   });
 
@@ -108,11 +136,11 @@ describe('upload page', () => {
     uploadCsv.mockResolvedValue({ job_id: 'job-10' });
     render(Page);
     await pick(new File(['customer_id,transaction_date,amount\n1,2024-01-01,5\n'], 'log.csv', { type: 'text/csv' }));
-    await fireEvent.change(await screen.findByLabelText(/data retention/i), { target: { value: 'delete' } });
+    await fireEvent.change(await screen.findByLabelText(/keep my file/i), { target: { value: 'delete' } });
     expect(screen.getByText(/no high-precision refit/i)).toBeInTheDocument();
     await fireEvent.click(await screen.findByRole('button', { name: /forecast/i }));
     await waitFor(() =>
-      expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'auto', { mode: 'delete' })
+      expect(uploadCsv).toHaveBeenCalledWith(expect.any(File), 'auto', 'auto', { mode: 'delete' }, 'log')
     );
   });
 

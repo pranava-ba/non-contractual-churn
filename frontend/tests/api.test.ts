@@ -152,3 +152,16 @@ describe('listJobs', () => {
     expect((fetchFn.mock.calls[0] as unknown as [string])[0]).toBe('/api/jobs?page=1&page_size=50');
   });
 });
+
+describe('uploadCsv name', () => {
+  it('sends a non-blank name URL-encoded and leaves a blank one out', async () => {
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ job_id: 'j' })));
+    const api = createApi(fetchFn as unknown as typeof fetch);
+    const file = new File(['x'], 'a.csv');
+    await api.uploadCsv(file, 'auto', 'auto', undefined, ' D\u00e9c & co ');
+    await api.uploadCsv(file, 'auto', 'auto', undefined, '   ');
+    const urls = (fetchFn.mock.calls as unknown as [string][]).map((c) => c[0]);
+    expect(urls[0]).toBe('/api/uploads?fit_mode=auto&interval_mode=auto&name=D%C3%A9c%20%26%20co');
+    expect(urls[1]).toBe('/api/uploads?fit_mode=auto&interval_mode=auto');
+  });
+});

@@ -51,12 +51,14 @@ export function createApi(fetchFn: typeof fetch = (...a) => fetch(...a)) {
       file: File,
       fitMode: FitMode = 'auto',
       intervalMode: IntervalMode = 'auto',
-      retention?: Retention
+      retention?: Retention,
+      name?: string
     ) => {
       // No retention argument: the server applies its own default.
       let query = `fit_mode=${fitMode}&interval_mode=${intervalMode}`;
       if (retention?.mode === 'keep') query += `&retention=keep&retention_days=${retention.days}`;
       else if (retention?.mode === 'delete') query += '&retention=delete';
+      if (name?.trim()) query += `&name=${encodeURIComponent(name.trim())}`;
       return call<{ job_id: string }>(`/api/uploads?${query}`, {
         method: 'POST',
         headers: { 'content-type': 'text/csv' },

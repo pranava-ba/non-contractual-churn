@@ -35,14 +35,14 @@
 <style>
   .zone {
     border: 2px dashed var(--line);
-    border-radius: 12px;
+    border-radius: var(--radius);
     padding: 2.5rem 1rem;
     text-align: center;
     background: var(--card);
   }
   .zone.over {
     border-color: var(--accent);
-    background: #eff4ff;
+    background: var(--side);
   }
   .pick {
     color: var(--accent);

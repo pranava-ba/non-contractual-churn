@@ -12,6 +12,7 @@
   let hasAmount = $state(true);
   let serverError = $state('');
   let busy = $state(false);
+  let name = $state('');
   let fitMode = $state<FitMode>('auto');
   let intervalMode = $state<IntervalMode>('auto');
   // 'default' sends nothing, so the server applies its own default period (an operator may have
@@ -23,13 +24,24 @@
     return retentionChoice === 'delete' ? { mode: 'delete' } : { mode: 'keep', days: Number(retentionChoice) };
   };
 
+  const retentionLine = $derived(
+    retentionChoice === 'delete'
+      ? 'Your file is deleted as soon as the forecast is ready.'
+      : retentionChoice === 'default'
+        ? 'Your file is kept for the standard period.'
+        : `Your file is kept for ${retentionChoice} days.`
+  );
+
   async function onselect(f: File) {
     file = null;
     serverError = '';
     const check = await validateFile(f);
     problems = check.errors;
     hasAmount = check.hasAmount;
-    if (check.ok) file = f;
+    if (check.ok) {
+      file = f;
+      name = f.name.replace(/\.csv$/i, '');
+    }
   }
 
   let sampleError = $state('');
@@ -60,7 +72,7 @@
     busy = true;
     serverError = '';
     try {
-      const { job_id } = await api.uploadCsv(file, fitMode, hasAmount ? intervalMode : 'none', retention());
+      const { job_id } = await api.uploadCsv(file, fitMode, hasAmount ? intervalMode : 'none', retention(), name);
       await goto(`/jobs/${job_id}`);
     } catch (e) {
       serverError = e instanceof ApiError ? e.message : 'Upload failed';
@@ -70,10 +82,10 @@
   }
 </script>
 
-<h1>Upload a transaction log</h1>
+<h1>New forecast</h1>
 <p class="lede">
   One row per purchase, with columns <code>customer_id</code>, <code>transaction_date</code> and (optional)
-  <code>amount</code>. You get per-customer purchase, retention and lifetime-value forecasts back.
+  <code>amount</code>. You get per-customer forecasts of who is still active, what they will buy and what they are worth.
 </p>
 
 <Dropzone {onselect} disabled={busy} />
@@ -92,46 +104,56 @@
 {/if}
 
 {#if file}
-  <div class="ready">
+  <div class="ready card">
     <p><strong>{file.name}</strong> ({(file.size / 1024).toFixed(0)} KB)</p>
     {#if !hasAmount}
       <p class="note">
         No <code>amount</code> column — purchase forecasts only, no lifetime-value (CLV) figures.
       </p>
     {/if}
-    <label class="precision">
-      Precision
-      <select bind:value={fitMode} disabled={busy}>
-        <option value="auto">Automatic (high-precision for small cohorts)</option>
-        <option value="fast">Fast</option>
-        <option value="mcmc">High-precision (MCMC, slower)</option>
-      </select>
-    </label>
-    {#if hasAmount}
-      <label class="precision">
-        CLV range
-        <select bind:value={intervalMode} disabled={busy}>
-          <option value="auto">Automatic (calibrated when the data allows)</option>
-          <option value="conformal">Calibrated (backtest on your history)</option>
-          <option value="parametric">Model-based (fast, uncalibrated)</option>
-          <option value="none">None (point estimates only)</option>
+    <label class="field">Name <input type="text" bind:value={name} maxlength="120" disabled={busy} /></label>
+    <details>
+      <summary>Advanced options</summary>
+      <label class="field">
+        Precision
+        <select bind:value={fitMode} disabled={busy}>
+          <option value="auto">Automatic</option>
+          <option value="fast">Fast</option>
+          <option value="mcmc">High precision (slower)</option>
         </select>
       </label>
-    {/if}
-    <label class="precision">
-      Data retention
-      <select bind:value={retentionChoice} disabled={busy}>
-        <option value="default">Keep my uploaded file for the standard period (lets you re-run the high-precision refit)</option>
-        <option value="7">Keep my uploaded file for 7 days (lets you re-run the high-precision refit)</option>
-        <option value="30">Keep my uploaded file for 30 days (lets you re-run the high-precision refit)</option>
-        <option value="90">Keep my uploaded file for 90 days (lets you re-run the high-precision refit)</option>
-        <option value="delete">Delete my file as soon as the forecast is ready</option>
-      </select>
-    </label>
+      <p class="help">Automatic uses high precision (MCMC) for small customer lists.</p>
+      {#if hasAmount}
+        <label class="field">
+          Value range
+          <select bind:value={intervalMode} disabled={busy}>
+            <option value="auto">Automatic</option>
+            <option value="conformal">Calibrated on your history</option>
+            <option value="parametric">Model-based</option>
+            <option value="none">None</option>
+          </select>
+        </label>
+        <p class="help">
+          Calibrated ranges are backtested on your history; model-based ones are faster and uncalibrated.
+        </p>
+      {/if}
+      <label class="field">
+        Keep my file
+        <select bind:value={retentionChoice} disabled={busy}>
+          <option value="default">Standard period</option>
+          <option value="7">7 days</option>
+          <option value="30">30 days</option>
+          <option value="90">90 days</option>
+          <option value="delete">Delete after forecasting</option>
+        </select>
+      </label>
+      <p class="help">Keeping the file lets you re-run the high-precision refit.</p>
+    </details>
+    <p class="help">{retentionLine}</p>
     {#if retentionChoice === 'delete'}
       <p class="note">No high-precision refit will be possible later; your forecast results are kept.</p>
     {/if}
-    <button onclick={submit} disabled={busy}>{busy ? 'Uploading…' : 'Upload and forecast'}</button>
+    <button class="primary" onclick={submit} disabled={busy}>{busy ? 'Uploading…' : 'Upload and forecast'}</button>
   </div>
 {/if}
 
@@ -162,22 +184,27 @@
   }
   .ready {
     margin-top: 1rem;
+    max-width: 34rem;
   }
-  .precision {
-    display: block;
-    margin: 0.75rem 0;
+  .field {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    margin: 0.75rem 0 0.25rem;
   }
-  button {
-    background: var(--accent);
-    color: #fff;
-    border: 0;
-    border-radius: 8px;
-    padding: 0.6rem 1.2rem;
-    font-size: 1rem;
+  .field input,
+  .field select {
+    width: 16rem;
+    max-width: 65%;
+  }
+  .help {
+    color: var(--muted);
+    font-size: 0.85rem;
+    margin: 0.25rem 0 0.5rem;
+  }
+  summary {
     cursor: pointer;
-  }
-  button:disabled {
-    opacity: 0.6;
-    cursor: wait;
+    margin: 0.75rem 0;
   }
 </style>
