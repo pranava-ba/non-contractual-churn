@@ -43,7 +43,7 @@ be active. It is a description, not a claim that an offer would change what they
 |---|---|---|
 | `api_server` | `cpp/` | HTTP API, applies the database schema |
 | `worker` | `cpp/` | Fits the models and writes results |
-| Web interface | `frontend/` | SvelteKit; see [its README](https://github.com/pranava-ba/pareto-nbd-extension/blob/main/frontend/README.md) |
+| Web interface | `frontend/` | SvelteKit; see [its README](https://github.com/pranava-ba/non-contractual-churn/blob/main/frontend/README.md) |
 | PostgreSQL, Redis | portable or Docker | Storage and job queue |
 
 ## API
