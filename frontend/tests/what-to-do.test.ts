@@ -53,8 +53,8 @@ describe('WhatToDo', () => {
   it.each([
     ['The forecast matched your past data', base.pit],
     ['The forecast did not match your past data well', { ...base.pit!, calibrated: false }],
-    ['Not enough history to check the forecast', null],
-    ['Not enough history to check the forecast', { ...base.pit!, n: 40 }]
+    ['The forecast was not checked against your past data', null],
+    ['The forecast was not checked against your past data', { ...base.pit!, n: 40 }]
   ])('says "%s"', (text, pit) => {
     show({ pit });
     expect(screen.getByText(text)).toBeInTheDocument();
@@ -70,5 +70,13 @@ describe('WhatToDo', () => {
   it('does not report 0% when no forecast could be computed', () => {
     show({ quality_counts: { forecast_unavailable: 100 }, mean_p_alive: 0, has_clv: false, total_clv: null });
     expect(screen.getByTestId('headline')).toHaveTextContent('No forecast could be computed for these customers.');
+  });
+});
+
+describe('WhatToDo without a check', () => {
+  it('does not claim history is the reason, or that a test ran', () => {
+    show({ pit: null });
+    expect(screen.getByText('The forecast was not checked against your past data')).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/not enough history|based on testing/i);
   });
 });

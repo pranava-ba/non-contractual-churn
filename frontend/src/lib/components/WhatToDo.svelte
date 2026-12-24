@@ -14,7 +14,7 @@
   const slipping = $derived(summary.slipping && summary.slipping.count > 0 ? summary.slipping : null);
   const verdict = $derived(
     !pit
-      ? { text: 'Not enough history to check the forecast', short: 'Not checked' }
+      ? { text: 'The forecast was not checked against your past data', short: 'Not checked' }
       : pit.calibrated
         ? { text: 'The forecast matched your past data', short: 'Matched' }
         : { text: 'The forecast did not match your past data well', short: 'Did not match' }
@@ -53,7 +53,9 @@
 <div class="card action">
   <div>
     <strong>{verdict.text}</strong>
-    <p class="muted">Based on testing the forecast against your own earlier history.</p>
+    <p class="muted">
+      {pit ? 'Based on testing the forecast against your own earlier history.' : 'Model health says what the check needs.'}
+    </p>
   </div>
   <a href="?tab=health">Model health</a>
 </div>

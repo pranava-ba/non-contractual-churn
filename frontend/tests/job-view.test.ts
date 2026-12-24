@@ -228,3 +228,30 @@ describe('JobView tabs', () => {
     expect(goto).toHaveBeenCalledWith('?tab=customers', expect.anything());
   });
 });
+
+describe('JobView slipping filter on the Customers tab', () => {
+  const summary = (count: number) =>
+    ({ quality_counts: { ok: 9 }, has_clv: true, has_clv_interval: false, slipping: { count, total_clv: 1 } }) as never;
+  beforeEach(() => {
+    getJob.mockReset();
+    goto.mockReset();
+    getResults.mockClear();
+    getJob.mockResolvedValue(job('job-1'));
+  });
+
+  it('can be switched on there, and the download says it is not filtered', async () => {
+    getSummary.mockResolvedValueOnce(summary(3));
+    render(JobView, { id: 'job-1', tab: 'customers' });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Show slipping away (3)' }));
+    await waitFor(() => expect(getResults.mock.lastCall?.[1]).toHaveProperty('segment', 'slipping'));
+    expect(goto).toHaveBeenCalledWith('?tab=customers&segment=slipping', expect.anything());
+    expect(screen.getByRole('link', { name: 'Download all customers (CSV)' })).toBeInTheDocument();
+  });
+
+  it('is not offered when nobody is slipping away', async () => {
+    getSummary.mockResolvedValueOnce(summary(0));
+    render(JobView, { id: 'job-1', tab: 'customers' });
+    await screen.findByRole('link', { name: 'Download all customers (CSV)' });
+    expect(screen.queryByRole('button', { name: /show slipping away/i })).toBeNull();
+  });
+});

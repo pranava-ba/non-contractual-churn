@@ -73,3 +73,14 @@ describe('Sidebar', () => {
     expect(menu).toHaveAttribute('aria-expanded', 'true');
   });
 });
+
+describe('Sidebar tour', () => {
+  it('keeps the tour and its button outside the part that narrow screens collapse', async () => {
+    localStorage.clear();
+    listJobs.mockReturnValue(reply([]));
+    render(Sidebar);
+    const collapsible = document.getElementById('sidebar-body')!;
+    expect(collapsible).not.toContainElement(await screen.findByRole('dialog'));
+    expect(collapsible).not.toContainElement(screen.getByRole('button', { name: /open the tutorial/i }));
+  });
+});

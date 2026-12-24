@@ -33,6 +33,10 @@
     slipping = false;
     show(`?tab=${next}`);
   }
+  function showSlipping() {
+    slipping = true;
+    show('?tab=customers&segment=slipping');
+  }
   function clearSegment() {
     slipping = false;
     show('?tab=customers');
@@ -145,6 +149,10 @@
             <button type="button" onclick={clearSegment} aria-label="Remove the slipping away filter">
               Slipping away ✕
             </button>
+          </p>
+        {:else if summary.slipping && summary.slipping.count > 0}
+          <p>
+            <button type="button" onclick={showSlipping}>Show slipping away ({summary.slipping.count})</button>
           </p>
         {/if}
         {#key `${id}/${slipping}`}

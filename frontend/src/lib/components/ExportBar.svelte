@@ -11,7 +11,7 @@
 </script>
 
 <div class="bar">
-  <a class="primary" href={exportUrl(jobId)} download={`forecasts-${jobId}.csv`}>Download CSV</a>
+  <a class="primary" href={exportUrl(jobId)} download={`forecasts-${jobId}.csv`}>Download all customers (CSV)</a>
   {#if flagged.length}
     <details>
       <summary>About data-quality flags</summary>

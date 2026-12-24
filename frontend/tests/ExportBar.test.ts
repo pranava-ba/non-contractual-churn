@@ -5,7 +5,7 @@ import ExportBar from '../src/lib/components/ExportBar.svelte';
 describe('ExportBar', () => {
   it('links to the CSV export for the job', () => {
     render(ExportBar, { props: { jobId: 'abc', qualityCounts: { ok: 10 } } });
-    const link = screen.getByRole('link', { name: /download csv/i });
+    const link = screen.getByRole('link', { name: /download all customers/i });
     expect(link).toHaveAttribute('href', '/api/jobs/abc/export.csv');
     expect(link).toHaveAttribute('download', 'forecasts-abc.csv');
   });

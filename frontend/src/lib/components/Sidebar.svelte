@@ -49,9 +49,9 @@
 <aside>
   <div class="top">
     <a href="/" class="brand">CLV Forecasts</a>
-    <button type="button" class="menu" aria-expanded={open} onclick={() => (open = !open)}>Menu</button>
+    <button type="button" class="menu" aria-expanded={open} aria-controls="sidebar-body" onclick={() => (open = !open)}>Menu</button>
   </div>
-  <div class="body" class:open>
+  <div class="body" id="sidebar-body" class:open>
     <a href="/" class="primary">+ New forecast</a>
     <nav aria-label="Your forecasts">
       <h2>Your forecasts</h2>
@@ -71,8 +71,8 @@
         {#if total > jobs.length}<button type="button" onclick={older}>Show older</button>{/if}
       {/if}
     </nav>
-    <div class="foot"><HelpTour /></div>
   </div>
+  <div class="foot"><HelpTour /></div>
 </aside>
 
 <style>
@@ -101,7 +101,6 @@
     display: flex;
     flex-direction: column;
     gap: 1rem;
-    flex: 1;
   }
   .primary {
     text-align: center;
