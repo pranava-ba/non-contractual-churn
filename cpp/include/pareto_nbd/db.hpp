@@ -45,7 +45,8 @@ drogon::orm::DbClientPtr ConnectDb(const std::string& conn_str, size_t pool_size
 // re-applied a changed v3 file). 5: retention -- jobs.retention_mode, retention_days,
 // files_expire_at, files_deleted_at, and the indexes jobs_upload_path_idx and
 // customers_first_seen_job_id_idx. 6: jobs.param_summary (MCMC posterior summary).
-inline constexpr int kSchemaVersion = 6;
+// 7: jobs.name and jobs_created_at_idx (GET /jobs).
+inline constexpr int kSchemaVersion = 7;
 
 // The oldest worker schema version that may run against a database this binary has migrated.
 // ApplySchema raises schema_version.min_worker_version to it (never lowers it). 3: a worker built

@@ -80,6 +80,12 @@ inline constexpr int kExportPageRows = 10000;
 // uuid) key of the last row already sent -- kExportStartExternalId/kExportStartCustomerId for
 // the first page, which sort before every real key.
 std::string ExportPageSql(int page_rows);
+
+// A user's forecast name made safe to store: control characters dropped, surrounding spaces
+// trimmed, cut to kMaxJobNameBytes on a character boundary. "" (meaning: use the dated default)
+// for an empty result or for bytes that are not valid UTF-8.
+inline constexpr size_t kMaxJobNameBytes = 120;
+std::string CleanJobName(std::string_view raw);
 inline constexpr const char* kExportStartExternalId = "";
 inline constexpr const char* kExportStartCustomerId = "00000000-0000-0000-0000-000000000000";
 

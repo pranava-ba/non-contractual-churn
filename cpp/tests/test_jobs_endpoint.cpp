@@ -7,6 +7,7 @@
 
 #include <string>
 
+#include "pareto_nbd/api_routes.hpp"
 #include "pareto_nbd/db.hpp"
 #include "pareto_nbd/storage.hpp"
 #include "job_cleanup.hpp"
@@ -341,4 +342,68 @@ TEST_CASE("DELETE /jobs/{id} removes a finished job, its results and its upload"
                 .as<int64_t>() == 0);
     // Deleting it again: it is gone.
     REQUIRE(DeleteJob(id)->getStatusCode() == drogon::k404NotFound);
+}
+
+namespace {
+drogon::HttpResponsePtr ListJobs(const std::string& query) {
+    auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Get);
+    req->setPathEncode(false);
+    req->setPath("/jobs" + query);
+    auto [result, response] = client->sendRequest(req, 5.0);
+    REQUIRE(result == drogon::ReqResult::Ok);
+    return response;
+}
+}  // namespace
+
+TEST_CASE("CleanJobName trims, drops controls, caps at 120 bytes and rejects bad UTF-8",
+          "[api][jobs][names]") {
+    using pareto_nbd::CleanJobName;
+    REQUIRE(CleanJobName("  Q3 sales\n") == "Q3 sales");
+    REQUIRE(CleanJobName("   ") == "");
+    REQUIRE(CleanJobName("\xff\xfe") == "");
+    REQUIRE(CleanJobName("\xc3") == "");
+    REQUIRE(CleanJobName("\xed\xa0\x80") == "");  // a UTF-16 surrogate
+    std::string accents;
+    for (int i = 0; i < 100; ++i) accents += "\xc3\xa9";
+    REQUIRE(CleanJobName(accents) == accents.substr(0, 120));
+    REQUIRE(CleanJobName("a" + accents) == "a" + accents.substr(0, 118));
+    REQUIRE(CleanJobName("\xf0\x9f\x93\x88 up") == "\xf0\x9f\x93\x88 up");
+}
+
+TEST_CASE("GET /jobs lists forecasts newest first with names", "[api][jobs][names]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    // Far-future timestamps keep these three at the top of a shared dev database.
+    auto insert = [&](const std::string& name, const std::string& created) {
+        return cleanup.Track(db->execSqlSync(
+            "INSERT INTO jobs (business_id, status, upload_path, name, created_at) VALUES "
+            "($1::uuid, 'done', 'x', NULLIF($2, ''), $3::timestamptz) RETURNING id",
+            pareto_nbd::kDefaultBusinessId, name, created)[0]["id"].as<std::string>());
+    };
+    const auto oldest = insert("oldest", "2999-01-01T00:00:00Z");
+    const auto unnamed = insert("", "2999-01-02T00:00:00Z");
+    const auto newest = insert("newest", "2999-01-03T00:00:00Z");
+
+    auto response = ListJobs("?page_size=2");
+    REQUIRE(response->getStatusCode() == drogon::k200OK);
+    auto body = nlohmann::json::parse(response->getBody());
+    REQUIRE(body["total"].get<int64_t>() >= 3);
+    REQUIRE(body["jobs"].size() == 2);
+    REQUIRE(body["jobs"][0]["id"] == newest);
+    REQUIRE(body["jobs"][0]["name"] == "newest");
+    REQUIRE(body["jobs"][0]["status"] == "done");
+    REQUIRE(body["jobs"][0]["created_at"] == "2999-01-03T00:00:00Z");
+    REQUIRE(body["jobs"][0]["n_customers"].is_null());
+    REQUIRE(body["jobs"][1]["id"] == unnamed);
+    REQUIRE(body["jobs"][1]["name"] == "Forecast 2999-01-02");
+
+    auto page2 = nlohmann::json::parse(ListJobs("?page_size=2&page=2")->getBody());
+    REQUIRE(page2["jobs"][0]["id"] == oldest);
+    REQUIRE(nlohmann::json::parse(GetJob(unnamed)->getBody())["name"] == "Forecast 2999-01-02");
+    REQUIRE(ListJobs("?page=0")->getStatusCode() == drogon::k400BadRequest);
+    REQUIRE(ListJobs("?page_size=x")->getStatusCode() == drogon::k400BadRequest);
 }

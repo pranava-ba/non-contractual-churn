@@ -346,3 +346,20 @@ TEST_CASE("A refit inherits its source's retention choice", "[api][refit][retent
     REQUIRE(row[0]["retention_mode"].as<std::string>() == "keep");
     REQUIRE(row[0]["retention_days"].as<int>() == 12);
 }
+
+TEST_CASE("a refit is named after its source", "[api][refit][names]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    StoreUpload("uploads/x.csv");
+    const std::string src = InsertJob(db, cleanup, "done");
+    db->execSqlSync("UPDATE jobs SET name = 'A' WHERE id = $1::uuid", src);
+    auto resp = PostRefit(src);
+    REQUIRE(resp->getStatusCode() == drogon::k200OK);
+    const std::string id = nlohmann::json::parse(resp->getBody())["job_id"];
+    REQUIRE(db->execSqlSync("SELECT name FROM jobs WHERE id = $1::uuid", id)[0]["name"]
+                .as<std::string>() == "A (high precision)");
+    pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestSlowJobQueueKey);
+}

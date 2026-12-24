@@ -166,7 +166,52 @@ bool ConcurrencyLimiter::TryAcquire() {
 
 void ConcurrencyLimiter::Release() { in_use_.fetch_sub(1); }
 
+std::string CleanJobName(std::string_view raw) {
+    std::string out;
+    size_t i = 0;
+    while (i < raw.size()) {
+        const auto lead = static_cast<unsigned char>(raw[i]);
+        const size_t len = lead < 0x80 ? 1
+                           : (lead >= 0xC2 && lead <= 0xDF) ? 2
+                           : (lead >= 0xE0 && lead <= 0xEF) ? 3
+                           : (lead >= 0xF0 && lead <= 0xF4) ? 4
+                                                            : 0;
+        if (len == 0 || i + len > raw.size()) return "";
+        for (size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(raw[i + k]) & 0xC0) != 0x80) return "";
+        }
+        if (len > 2) {  // overlong forms, UTF-16 surrogates and code points above U+10FFFF
+            const auto second = static_cast<unsigned char>(raw[i + 1]);
+            if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) ||
+                (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F)) {
+                return "";
+            }
+        }
+        const bool control = len == 1 && (lead < 0x20 || lead == 0x7F);
+        if (!control) out.append(raw.substr(i, len));
+        i += len;
+    }
+    const size_t first = out.find_first_not_of(' ');
+    if (first == std::string::npos) return "";
+    out.erase(0, first);
+    if (out.size() > kMaxJobNameBytes) {
+        size_t cut = kMaxJobNameBytes;
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
+        out.resize(cut);
+    }
+    out.erase(out.find_last_not_of(' ') + 1);
+    return out;
+}
+
 namespace {
+
+// A jobs row's display name as SQL (see CleanJobName for what is stored).
+constexpr const char* kJobNameSql =
+    "COALESCE(name, 'Forecast ' || to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD'))";
+
+// GET /jobs page sizes.
+constexpr int64_t kDefaultJobsPageSize = 50;
+constexpr int64_t kMaxJobsPageSize = 200;
 
 // /jobs/{id}/results paging bounds. kMaxPage keeps (page - 1) * page_size inside int64 for any
 // page_size up to kMaxPageSize, so the OFFSET can never overflow.
@@ -968,12 +1013,13 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             // refuse an MCMC refit that could never run (above kMcmcMaxCustomers).
             auto rows = db->execSqlSync(
                 "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode, "
-                "n_customers, retention_mode, retention_days) VALUES ($1::uuid, 'queued', $2, $3, "
-                "$4, $5::bigint, $6, NULLIF($7, '')::int) RETURNING id",
+                "n_customers, retention_mode, retention_days, name) VALUES ($1::uuid, 'queued', $2, $3, "
+                "$4, $5::bigint, $6, NULLIF($7, '')::int, NULLIF($8, '')) RETURNING id",
                 pareto_nbd::kDefaultBusinessId, key, pareto_nbd::ToString(*mode),
                 pareto_nbd::ToString(*imode), static_cast<int64_t>(n_customers),
                 retention_choice.mode,
-                retention_choice.days ? std::to_string(*retention_choice.days) : std::string());
+                retention_choice.days ? std::to_string(*retention_choice.days) : std::string(),
+                CleanJobName(req->getParameter("name")));
             file_guard.armed = false;
             std::string job_id = rows[0]["id"].as<std::string>();
 
@@ -989,6 +1035,51 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             callback(JsonResponse({{"job_id", job_id}}, drogon::k200OK));
         },
         {drogon::Post});
+
+    // GET /jobs: every forecast of the (single) business, newest first. page and page_size follow
+    // the /results rules: positive integers or 400, page_size clamped.
+    drogon::app().registerHandler(
+        "/jobs",
+        [db](const drogon::HttpRequestPtr& req,
+             std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+            int64_t page = 1;
+            int64_t page_size = kDefaultJobsPageSize;
+            const std::string page_param = req->getParameter("page");
+            const std::string page_size_param = req->getParameter("page_size");
+            if ((!page_param.empty() && !ParsePositiveInt(page_param, page)) ||
+                (!page_size_param.empty() && !ParsePositiveInt(page_size_param, page_size))) {
+                callback(JsonResponse({{"error", "page and page_size must be positive integers"}},
+                                      drogon::k400BadRequest));
+                return;
+            }
+            page_size = (std::min)(page_size, kMaxJobsPageSize);
+            page = (std::min)(page, kMaxPage);
+            const auto count = db->execSqlSync(
+                "SELECT count(*) AS n FROM jobs WHERE business_id = $1::uuid", kDefaultBusinessId);
+            const auto rows = db->execSqlSync(
+                "SELECT id::text AS id, " + std::string(kJobNameSql) + " AS name, status, " +
+                    IsoUtcSql("created_at") +
+                    " AS created_at, n_customers FROM jobs WHERE business_id = $1::uuid "
+                    "ORDER BY jobs.created_at DESC, jobs.id LIMIT $2::bigint OFFSET $3::bigint",
+                kDefaultBusinessId, page_size, (page - 1) * page_size);
+            nlohmann::json jobs = nlohmann::json::array();
+            for (const auto& row : rows) {
+                jobs.push_back({{"id", row["id"].as<std::string>()},
+                                {"name", row["name"].as<std::string>()},
+                                {"status", row["status"].as<std::string>()},
+                                {"created_at", row["created_at"].as<std::string>()},
+                                {"n_customers", row["n_customers"].isNull()
+                                                    ? nlohmann::json(nullptr)
+                                                    : nlohmann::json(
+                                                          row["n_customers"].as<int64_t>())}});
+            }
+            callback(JsonResponse({{"total", count[0]["n"].as<int64_t>()},
+                                   {"page", page},
+                                   {"page_size", page_size},
+                                   {"jobs", jobs}},
+                                  drogon::k200OK));
+        },
+        {drogon::Get});
 
     // GET /jobs/{id}: status lookup for a previously-created job. `{id}` is a Drogon
     // path-parameter placeholder -- any non-numeric name in braces binds positionally to the
@@ -1014,7 +1105,8 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 IsoUtcSql("j.files_deleted_at") + " AS files_deleted_at, " +
                 std::string(kHasClvSql) + " AS has_clv, "
                 "EXISTS (SELECT 1 FROM jobs r WHERE r.source_job_id = j.id "
-                "        AND r.status IN ('queued','running')) AS refit_pending "
+                "        AND r.status IN ('queued','running')) AS refit_pending, " +
+                std::string(kJobNameSql) + " AS name "
                 "FROM jobs j WHERE j.id = $1::uuid",
                 id);
             if (rows.empty()) {
@@ -1022,6 +1114,7 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
             nlohmann::json body{{"id", id}, {"status", rows[0]["status"].as<std::string>()}};
+            body["name"] = rows[0]["name"].as<std::string>();
             body["error_reason"] = rows[0]["error_reason"].isNull()
                                         ? nlohmann::json(nullptr)
                                         : nlohmann::json(rows[0]["error_reason"].as<std::string>());
@@ -1140,9 +1233,10 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 auto ins = db->execSqlSync(
                     // The refit reads the same upload, so it inherits the source's retention.
                     "INSERT INTO jobs (business_id, status, upload_path, fit_mode, interval_mode, "
-                    "source_job_id, n_customers, retention_mode, retention_days) "
+                    "source_job_id, n_customers, retention_mode, retention_days, name) "
                     "SELECT $1::uuid, 'queued', upload_path, 'mcmc', interval_mode, id, "
-                    "n_customers, retention_mode, retention_days FROM jobs WHERE id = $2::uuid "
+                    "n_customers, retention_mode, retention_days, " +
+                    std::string(kJobNameSql) + " || ' (high precision)' FROM jobs WHERE id = $2::uuid "
                     // Released (retention) between the check above and now: no refit of a file
                     // that is going or gone.
                     "AND files_deleted_at IS NULL "

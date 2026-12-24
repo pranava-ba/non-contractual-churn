@@ -541,3 +541,37 @@ TEST_CASE("POST /uploads rejects an invalid retention choice before storing anyt
     REQUIRE(UploadFileCount() == before);
     REQUIRE_FALSE(pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestJobQueueKey).has_value());
 }
+
+TEST_CASE("POST /uploads stores the forecast name, with a dated fallback", "[api][uploads][names]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    auto redis = pareto_nbd::ConnectRedis(pareto_nbd::kTestRedisUri);
+    if (!db || !redis) { SKIP("Postgres/Redis not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    const std::string csv =
+        "customer_id,transaction_date,amount\nA,2024-01-01,10.0\nA,2024-01-08,5.0\n";
+    // setPath would percent-encode the query, so the name goes in as a parameter.
+    auto upload = [&](const std::string* name) {
+        auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Post);
+        req->setPathEncode(false);
+        req->setPath("/uploads" + (name ? "?name=" + *name : std::string()));
+        req->setContentTypeString("text/csv");
+        req->setBody(csv);
+        auto [result, response] = client->sendRequest(req, 5.0);
+        REQUIRE(result == drogon::ReqResult::Ok);
+        REQUIRE(response->getStatusCode() == drogon::k200OK);
+        const std::string id =
+            cleanup.Track(nlohmann::json::parse(response->getBody())["job_id"].get<std::string>());
+        pareto_nbd::DequeueJob(redis, 2, pareto_nbd::kTestJobQueueKey);
+        pareto_nbd::DequeueJob(redis, 1, pareto_nbd::kTestSlowJobQueueKey);
+        return db->execSqlSync("SELECT COALESCE(name, '<null>') AS n FROM jobs WHERE id = $1::uuid",
+                               id)[0]["n"].as<std::string>();
+    };
+    const std::string encoded = "D%C3%A9cembre%202024";
+    const std::string bad = "%FF%FE";
+    REQUIRE(upload(&encoded) == "D\xc3\xa9" "cembre 2024");
+    REQUIRE(upload(&bad) == "<null>");
+    REQUIRE(upload(nullptr) == "<null>");
+}

@@ -140,6 +140,11 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS files_deleted_at TIMESTAMPTZ;
 -- Deleting a job's upload first checks that no other job (a refit) still reads the same file.
 CREATE INDEX IF NOT EXISTS jobs_upload_path_idx ON jobs (upload_path);
 
+-- Forecast names (schema version 7). NULL reads as a dated default, so older rows and uploads
+-- without a name need no backfill. The index serves GET /jobs, newest first.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS name TEXT;
+CREATE INDEX IF NOT EXISTS jobs_created_at_idx ON jobs (business_id, created_at DESC, id);
+
 -- Deleting a job (DELETE /jobs/{id} or the retention purge) deletes the customers it first saw.
 -- Without this index that lookup scans the whole customers table. customers is locked after jobs
 -- and before forecast_results, the order the worker's result transaction takes them in (see
