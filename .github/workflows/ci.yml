@@ -8,7 +8,8 @@ on:
 jobs:
   test:
     name: test (py${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    # setup-python has no 3.9 build for Ubuntu 26.04 (today's ubuntu-latest)
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
