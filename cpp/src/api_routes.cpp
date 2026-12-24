@@ -209,6 +209,15 @@ namespace {
 constexpr const char* kJobNameSql =
     "COALESCE(name, 'Forecast ' || to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD'))";
 
+// "Slipping away", as SQL over a forecast_results row aliased `fr` of job $1: a repeat customer
+// with a usable value in the top quarter of the job's values and P(alive) below one half. Used by
+// both /summary and /results, so the card and the filtered list cannot disagree. A job without
+// CLV has only 0.0 placeholders there, so callers must also check has_clv.
+constexpr const char* kSlippingSql =
+    "fr.data_quality = 'ok' AND fr.p_alive < 0.5 AND fr.clv_point >= "
+    "(SELECT percentile_cont(0.75) WITHIN GROUP (ORDER BY q.clv_point) FROM forecast_results q "
+    "WHERE q.job_id = $1::uuid AND q.data_quality = 'ok')";
+
 // GET /jobs page sizes.
 constexpr int64_t kDefaultJobsPageSize = 50;
 constexpr int64_t kMaxJobsPageSize = 200;
@@ -1385,8 +1394,15 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
                 return;
             }
             const std::string search = req->getParameter("q");
+            const std::string segment = req->getParameter("segment");
+            if (!segment.empty() && segment != "slipping") {
+                callback(JsonResponse({{"error", "invalid segment"}}, drogon::k400BadRequest));
+                return;
+            }
 
-            auto job_rows = db->execSqlSync("SELECT status FROM jobs WHERE id = $1::uuid", id);
+            auto job_rows = db->execSqlSync("SELECT j.status, " + std::string(kHasClvSql) +
+                                                " AS has_clv FROM jobs j WHERE j.id = $1::uuid",
+                                            id);
             if (job_rows.empty() || job_rows[0]["status"].as<std::string>() != "done") {
                 callback(
                     JsonResponse({{"error", "job not found or not done"}}, drogon::k404NotFound));
@@ -1395,9 +1411,14 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
 
             // $2 = quality, $3 = search; an empty string means "no filter". position(lower(x) in
             // lower(y)) is a plain substring test, so no LIKE-wildcard escaping to get wrong.
-            const std::string where =
+            std::string where =
                 "fr.job_id = $1::uuid AND ($2::text = '' OR fr.data_quality = $2::text) "
                 "AND position(lower($3::text) in lower(c.external_customer_id)) > 0";
+            if (!segment.empty()) {
+                where += job_rows[0]["has_clv"].as<bool>()
+                             ? " AND " + std::string(kSlippingSql)
+                             : std::string(" AND false");
+            }
 
             auto count_rows = db->execSqlSync(
                 "SELECT count(*) FROM forecast_results fr "
@@ -1522,6 +1543,16 @@ void RegisterApiRoutes(std::shared_ptr<UploadStorage> storage,
             // Calibration diagnostic (raw backtest PITs): null when the backtest did not run,
             // and for jobs finished before jobs.pit_summary existed. A stored value of the wrong
             // shape (only the worker writes it) is reported as null rather than failing the page.
+            body["slipping"] = nullptr;
+            if (has_clv) {
+                const auto slip = db->execSqlSync(
+                    "SELECT count(*)::bigint AS n, COALESCE(sum(fr.clv_point), 0)::float8 AS v "
+                    "FROM forecast_results fr WHERE fr.job_id = $1::uuid AND " +
+                        std::string(kSlippingSql),
+                    id);
+                body["slipping"] = {{"count", slip[0]["n"].as<int64_t>()},
+                                    {"total_clv", slip[0]["v"].as<double>()}};
+            }
             body["pit"] = nullptr;
             if (!job_rows[0]["pit_summary"].isNull()) {
                 try {

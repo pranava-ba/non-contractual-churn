@@ -441,3 +441,50 @@ TEST_CASE("summary serves the stored posterior summary as params, or null", "[ap
         REQUIRE(nlohmann::json::parse(response->getBody())["params"].is_null());
     }
 }
+
+namespace {
+// Eight ok rows worth 10..80 (top quarter: 70 and 80) plus a low-history row that must never count.
+std::string MakeSlippingJob(const drogon::orm::DbClientPtr& db,
+                            pareto_nbd::test::ScopedJobCleanup& cleanup) {
+    const std::string job_id = MakeDoneJob(db, cleanup);
+    for (int i = 1; i <= 8; ++i) {
+        const double clv = 10.0 * i;
+        const double p_alive = (i == 7 || i == 1) ? 0.2 : (i == 8 ? 0.5 : 0.9);
+        AddRow(db, job_id, i, 1.0, p_alive, clv, clv, clv, "ok");
+    }
+    AddRow(db, job_id, 9, 1.0, 0.1, 999.0, 999.0, 999.0, "insufficient_history");
+    return job_id;
+}
+}  // namespace
+
+TEST_CASE("slipping away is top-quarter value with P(alive) below a half, in summary and results",
+          "[api][summary][slipping]") {
+    auto db = pareto_nbd::ConnectDb(pareto_nbd::kTestConnString);
+    if (!db) { SKIP("Postgres not reachable"); }
+    pareto_nbd::ApplySchema(db, std::string(PROJECT_ROOT_DIR) + "/db/schema.sql");
+    pareto_nbd::test::ScopedJobCleanup cleanup(db);
+    const std::string job_id = MakeSlippingJob(db, cleanup);
+
+    auto body = nlohmann::json::parse(GetSummary(job_id)->getBody());
+    REQUIRE(body["slipping"]["count"] == 1);
+    REQUIRE(body["slipping"]["total_clv"].get<double>() == Catch::Approx(70.0));
+
+    auto results = [&](const std::string& segment) {
+        auto client = drogon::HttpClient::newHttpClient(pareto_nbd::test::TestServerBaseUrl());
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setPath("/jobs/" + job_id + "/results");
+        req->setParameter("segment", segment);
+        auto [result, response] = client->sendRequest(req, 5.0);
+        REQUIRE(result == drogon::ReqResult::Ok);
+        return response;
+    };
+    auto page = nlohmann::json::parse(results("slipping")->getBody());
+    REQUIRE(page["total"] == 1);
+    REQUIRE(page["customers"].size() == 1);
+    REQUIRE(page["customers"][0]["clv_point"].get<double>() == Catch::Approx(70.0));
+    REQUIRE(results("x")->getStatusCode() == drogon::k400BadRequest);
+
+    db->execSqlSync("UPDATE jobs SET has_clv = false WHERE id = $1::uuid", job_id);
+    REQUIRE(nlohmann::json::parse(GetSummary(job_id)->getBody())["slipping"].is_null());
+    REQUIRE(nlohmann::json::parse(results("slipping")->getBody())["total"] == 0);
+}
